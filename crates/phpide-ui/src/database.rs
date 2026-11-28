@@ -6,11 +6,10 @@ use std::thread::JoinHandle;
 
 use eframe::egui;
 use phpide_db::console::split_statements;
+use phpide_db::datasource::{connection_url, password_key, DataSource, DataSourceStore};
 use phpide_db::edit::{self, CellChange, PendingChanges};
 use phpide_db::grid::{paginate, GridPage};
-use phpide_db::secrets::{
-    open_secret_store, redact, resolve_url, DataSource, DataSourceStore, SecretStore,
-};
+use phpide_db::secrets::{open_secret_store, SecretStore};
 use phpide_db::{DbSession, DriverKind, ExecResult, QueryOptions, SchemaMeta, Value};
 
 use crate::PhpIdeApp;
@@ -246,62 +245,48 @@ impl DatabaseState {
     /// SQL dialect of the selected data source (statement splitting).
     fn dialect(&self) -> DriverKind {
         self.selected_source()
-            .and_then(|source| DriverKind::from_name(&source.driver))
+            .map(|source| source.driver)
             .unwrap_or(DriverKind::Sqlite)
     }
 
     fn selected_source(&self) -> Option<DataSource> {
-        self.store
-            .list
-            .iter()
-            .find(|source| Some(&source.id) == self.selected_id.as_ref())
+        self.selected_id
+            .as_deref()
+            .and_then(|id| self.store.find(id))
             .cloned()
     }
 
     fn sync_form(&mut self) {
         if let Some(source) = self.selected_source() {
+            self.form_url = source.url(self.store.root());
             self.form_name = source.name;
-            self.form_url = source.url;
             self.form_password.clear();
         }
     }
 
     fn save_source(&mut self) {
-        let (kind, _) = match phpide_db::parse_url(&self.form_url) {
-            Ok(parsed) => parsed,
+        let root = self.store.root().to_path_buf();
+        let mut source = self
+            .selected_source()
+            .unwrap_or_else(|| DataSource::new(&self.form_name, DriverKind::Sqlite));
+        let password_in_url = match source.apply_url(&self.form_url, &root) {
+            Ok(password) => password,
             Err(error) => {
                 self.status = error.to_string();
                 return;
             }
         };
-        let mut source = match self.selected_source() {
-            Some(source) => source,
-            None => match DataSource::new(&self.form_name, kind, &self.form_url) {
-                Ok(source) => source,
-                Err(error) => {
-                    self.status = error.to_string();
-                    return;
-                }
-            },
-        };
         source.name = self.form_name.trim().to_string();
-        source.url = self.form_url.trim().to_string();
-        if let Err(error) = DataSource::new(&source.name, kind, &source.url) {
-            self.status = error.to_string();
-            return;
-        }
-        if !self.form_password.is_empty() {
-            let secret_ref = format!("datasource-{}", source.id);
-            let credential = if self.form_url.contains("://") && !self.form_password.contains(':') {
-                format!(":{}", self.form_password)
-            } else {
-                self.form_password.clone()
-            };
-            if let Err(error) = self.secrets.set(&secret_ref, &credential) {
+        let password = if self.form_password.is_empty() {
+            password_in_url
+        } else {
+            Some(self.form_password.clone())
+        };
+        if let Some(password) = password.filter(|password| !password.is_empty()) {
+            if let Err(error) = self.secrets.set(&password_key(&source.id), &password) {
                 self.status = error.to_string();
                 return;
             }
-            source.secret_ref = Some(secret_ref);
         }
         if let Err(error) = self.store.save(source.clone()) {
             self.status = error.to_string();
@@ -321,9 +306,7 @@ impl DatabaseState {
                 self.status = error.to_string();
                 return;
             }
-            if let Some(secret_ref) = source.secret_ref {
-                let _ = self.secrets.delete(&secret_ref);
-            }
+            let _ = self.secrets.delete(&password_key(&source.id));
             self.selected_id = self.store.list.first().map(|source| source.id.clone());
             self.shutdown();
             self.schema = None;
@@ -337,7 +320,7 @@ impl DatabaseState {
             self.status = "Salve e selecione um data source".into();
             return;
         };
-        let url = match resolve_url(&source, &*self.secrets) {
+        let url = match connection_url(&source, self.store.root(), &*self.secrets) {
             Ok(url) => url,
             Err(error) => {
                 self.status = error.to_string();
@@ -353,7 +336,7 @@ impl DatabaseState {
             let _ = sender.send(Event::Test(id, result));
         });
         self.running = true;
-        self.status = format!("Testando {} sem abrir console...", redact(&source));
+        self.status = format!("Testando {} sem abrir console...", source.name);
     }
 
     fn connect(&mut self) {
@@ -361,7 +344,7 @@ impl DatabaseState {
             self.status = "Selecione um data source".into();
             return;
         };
-        let url = match resolve_url(&source, &*self.secrets) {
+        let url = match connection_url(&source, self.store.root(), &*self.secrets) {
             Ok(url) => url,
             Err(error) => {
                 self.status = error.to_string();
@@ -706,7 +689,7 @@ fn show_form(state: &mut DatabaseState, ui: &mut egui::Ui) {
         ui.text_edit_singleline(&mut state.form_name);
         ui.label("URL");
         ui.add(egui::TextEdit::singleline(&mut state.form_url).desired_width(280.0));
-        ui.label("Credencial (opcional)");
+        ui.label("Senha (opcional)");
         ui.add(
             egui::TextEdit::singleline(&mut state.form_password)
                 .password(true)
@@ -872,9 +855,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             }
             if ui.button("Preview DML").clicked() && !state.pending.is_empty() {
                 if let Some(source) = state.selected_source() {
-                    if let Some(kind) = DriverKind::from_name(&source.driver) {
-                        state.preview = Some(edit::preview_dml(&state.pending, kind));
-                    }
+                    state.preview = Some(edit::preview_dml(&state.pending, source.driver));
                 }
             }
             if ui.button("Revert").clicked() {
@@ -1031,18 +1012,11 @@ mod tests {
             .unwrap();
         let mut state = DatabaseState::with_secret_store(dir.path(), Box::<SessionOnly>::default());
         state.form_name = "remote".into();
-        let (scheme, rest) = url.split_once("://").unwrap();
-        if let Some((auth, host)) = rest.split_once('@') {
-            state.form_url = format!("{scheme}://{host}");
-            state.form_password = if auth.contains(':') {
-                auth.into()
-            } else {
-                format!("{auth}:")
-            };
-        } else {
-            state.form_url = url.clone();
-        }
+        // The password in the URL goes to the keyring, never to the file.
+        state.form_url = url.clone();
         state.save_source();
+        let saved = std::fs::read_to_string(dir.path().join(".phpide/datasources.json")).unwrap();
+        assert!(!saved.contains('@'), "{saved}");
         state.connect();
         wait_for(&mut state, |state| state.schema.is_some());
         state.select_table("phpide_ui_gate".into());

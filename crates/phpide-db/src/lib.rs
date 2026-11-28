@@ -7,7 +7,9 @@
 pub mod catalog_cache;
 pub mod console;
 pub mod contracts;
+pub mod datasource;
 pub mod edit;
+pub mod env_detect;
 pub mod grid;
 pub mod introspect;
 pub mod secret_service;
@@ -27,9 +29,9 @@ pub mod drivers {
 
 pub use console::{ConsoleSession, History};
 pub use contracts::*;
+pub use datasource::{DataSource, DataSourceStore};
 pub use edit::{preview_dml, PendingChanges};
 pub use grid::{paginate, GridPage};
-pub use secrets::{DataSource, DataSourceStore};
 pub use statements::{split_statements, statement_at, statement_ranges};
 pub use value::Value;
 
@@ -380,15 +382,18 @@ mod tests {
             for sql in &setup {
                 admin.execute(sql, &QueryOptions::default()).unwrap();
             }
-            // Same URL without the credentials, as stored in datasources.json.
+            // The URL without credentials, as stored in datasources.json; the
+            // user in the local file and the password in the keyring.
             let (scheme, rest) = admin_url.split_once("://").unwrap();
             let host = rest.split_once('@').map(|(_, host)| host).unwrap_or(rest);
-            let mut ds = DataSource::new("enc", kind, &format!("{scheme}://{host}")).unwrap();
-            ds.secret_ref = Some("enc".into());
+            let root = std::path::Path::new("/");
+            let mut ds = DataSource::new("enc", kind);
+            ds.apply_url(&format!("{scheme}://{host}"), root).unwrap();
+            ds.user = "phpide_enc".into();
             let mut store = Mem::default();
-            secrets::SecretStore::set(&mut store, "enc", &format!("phpide_enc:{PASSWORD}"))
+            secrets::SecretStore::set(&mut store, &datasource::password_key(&ds.id), PASSWORD)
                 .unwrap();
-            let url = secrets::resolve_url(&ds, &store).unwrap();
+            let url = datasource::connection_url(&ds, root, &store).unwrap();
             let result = driver.test(&url);
             admin.execute(cleanup, &QueryOptions::default()).unwrap();
             let version = result.unwrap_or_else(|error| panic!("{variable}: {error:?}"));
