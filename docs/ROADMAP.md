@@ -14,9 +14,11 @@ not count.
   rope as source of truth, only visible lines rendered, grouped undo,
   multi-cursor, incremental tree-sitter highlighting.
 - **Scope until v1.0:** PHP editing, intelligence, run/debug/test, Git.
-  Database Tools, frontend language servers, Services, Remote Host,
-  Deployment, frameworks, HTTP client, Docker and AI are frozen behind the
-  `experimental` Cargo feature. The code is kept, not deleted.
+  Frontend language servers, Services, Remote Host, Deployment,
+  frameworks, HTTP client, Docker and AI are frozen behind the
+  `experimental` Cargo feature. The code is kept, not deleted. (The
+  Database tool window was frozen too; it left with the Phase 15 gate,
+  see 2.x.)
 - **Design system first:** tokens, bundled fonts (Inter and JetBrains Mono,
   both OFL 1.1), [Tabler Icons](https://tabler.io/icons) (MIT) and shared
   components before any new screen.
@@ -609,9 +611,13 @@ CI run.
 - [ ] **Database tools: a complete manager and modeler,** with the
       features and look of the JetBrains database tools
       (<https://www.jetbrains.com/help/webstorm/2026.3/relational-databases.html>).
-      `phpide-db` already has SQLite, PostgreSQL and MySQL drivers behind
-      the `experimental` feature; this item gives them the new UI and
-      completes them.
+      `phpide-db` has SQLite, PostgreSQL and MySQL drivers; this item
+      gives them the new UI and completes them. Plan in phases 14–24
+      (`PLANO-2X.md`). **Progress:** Phase 14 (driver fixes, keyring,
+      TLS, SSH tunnel, data grid, CI with real servers) and Phase 15
+      (data sources in format 2 with `.env` detection, catalog
+      introspection, Database Explorer, table data tabs) are done; the
+      Database tool window is out of `experimental`.
   - Data sources: connection dialog per driver (host, port, user,
     password from the system keyring, database, SSL/TLS, SSH tunnel),
     test connection, drivers for MySQL/MariaDB, PostgreSQL, SQLite,

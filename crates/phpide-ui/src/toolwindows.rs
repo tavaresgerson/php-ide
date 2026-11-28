@@ -184,13 +184,12 @@ impl ToolWindow {
         }
     }
 
-    /// Whether the tool window belongs to the v1.0 scope. Frozen windows are
-    /// only reachable with the `experimental` feature.
+    /// Whether the tool window belongs to the build. Frozen windows are
+    /// only reachable with the `experimental` feature (Database left it with
+    /// the Phase 15 gate, D16).
     pub fn is_available(self) -> bool {
         match self {
-            ToolWindow::Services | ToolWindow::Database | ToolWindow::RemoteHost => {
-                crate::scope::EXPERIMENTAL
-            }
+            ToolWindow::Services | ToolWindow::RemoteHost => crate::scope::EXPERIMENTAL,
             _ => true,
         }
     }
@@ -428,16 +427,14 @@ mod tests {
     #[test]
     fn frozen_tool_windows_only_open_with_experimental_feature() {
         let mut tw = ToolWindows::default();
-        for frozen in [
-            ToolWindow::Services,
-            ToolWindow::Database,
-            ToolWindow::RemoteHost,
-        ] {
+        for frozen in [ToolWindow::Services, ToolWindow::RemoteHost] {
             tw.set_visible(frozen, true);
             assert_eq!(tw.is_visible(frozen), crate::scope::EXPERIMENTAL);
         }
-        tw.set_visible(ToolWindow::Terminal, true);
-        assert!(tw.is_visible(ToolWindow::Terminal));
+        for available in [ToolWindow::Terminal, ToolWindow::Database] {
+            tw.set_visible(available, true);
+            assert!(tw.is_visible(available));
+        }
     }
 
     #[test]

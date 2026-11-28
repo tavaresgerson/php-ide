@@ -111,7 +111,7 @@ fn add_source(app: &mut crate::PhpIdeApp, root: &Path, url: &str, name: &str) ->
 /// Review images of the Database tool window
 /// (`target/snapshots/database-*.png`), against the PostgreSQL of
 /// `scripts/db-test-servers.sh`:
-/// `cargo test -p phpide-ui --features experimental -- --ignored database_screenshots`.
+/// `cargo test -p phpide-ui -- --ignored database_screenshots`.
 #[test]
 #[ignore = "writes review images"]
 fn database_screenshots() {
@@ -226,4 +226,299 @@ fn database_screenshots() {
         image.write_png(&out.join(format!("database-dialog-{label}.png")));
     }
     h.state_mut().db.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// The gate: everything through the window (clicks, typing and keys).
+
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::Harness;
+
+use crate::PhpIdeApp;
+
+fn type_text(h: &mut Harness<'static, PhpIdeApp>, text: &str) {
+    for c in text.chars() {
+        h.event(egui::Event::Text(c.to_string()));
+    }
+    h.run_steps(2);
+}
+
+/// Replaces the text of the field named `label`.
+fn fill(h: &mut Harness<'static, PhpIdeApp>, label: &str, text: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    type_text(h, text);
+}
+
+/// Clicks the button named `label` drawn last (the dialog over the window).
+fn button(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
+    let node = h
+        .get_all_by_label(label)
+        .rfind(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+        .unwrap_or_else(|| panic!("no button {label}"));
+    node.click();
+    h.run_steps(3);
+}
+
+/// Selects the tree row `label` and presses `key` on it.
+fn row_key(h: &mut Harness<'static, PhpIdeApp>, label: &str, key: egui::Key) {
+    h.get_by_label(label).click();
+    h.run_steps(2);
+    h.key_press(key);
+    h.run_steps(3);
+}
+
+fn value_of(h: &Harness<'static, PhpIdeApp>, label: &str) -> String {
+    h.get_by_label(label)
+        .accesskit_node()
+        .value()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn active_text(app: &PhpIdeApp) -> Option<(String, String)> {
+    let buffer = app.ws.active_buffer()?;
+    Some((buffer.name(), buffer.document.rope().to_string()))
+}
+
+/// SQLite from the project's `.env`: the offer, Test Connection, Save, the
+/// tree down to a column and a foreign key, DDL (Ctrl+B) and data (F4).
+#[test]
+fn gate_database_sqlite_from_env_through_the_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("database")).unwrap();
+    let file = root.join("database/database.sqlite");
+    let mut setup =
+        phpide_db::drivers::remote::connect(&format!("sqlite://{}", file.display())).unwrap();
+    for sql in [
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), \
+         total REAL CHECK (total >= 0))",
+        "CREATE INDEX orders_customer ON orders (customer_id)",
+        "INSERT INTO customers VALUES (1, 'ana@example.com', 'Ana'), (2, 'bia@example.com', NULL)",
+        "INSERT INTO orders VALUES (1, 1, 10.5), (2, 1, 20), (3, 2, 7.25)",
+    ] {
+        setup.execute(sql, &QueryOptions::default()).unwrap();
+    }
+    drop(setup);
+    std::fs::write(root.join(".env"), "APP_NAME=Shop\nDB_CONNECTION=sqlite\n").unwrap();
+    let keyring = FakeKeyring::default();
+    let mut h = harness(&root, Vec::new());
+    database(h.state_mut(), &root, &keyring);
+
+    // The .env offer opens the dialog filled in.
+    step_until(&mut h, "the .env offer", |h| {
+        h.query_by_label_contains("found in .env (Laravel)")
+            .is_some()
+    });
+    button(&mut h, "Add Data Source");
+    assert!(h
+        .query_by_label_contains("Settings read from .env (Laravel)")
+        .is_some());
+    let unnamed = crate::gate_a11y::unnamed(&h);
+    assert!(
+        unnamed.is_empty(),
+        "controls without a name in the dialog: {unnamed:#?}"
+    );
+    button(&mut h, "Test Connection");
+    step_until(&mut h, "the connection test", |h| {
+        h.query_by_label_contains("Connected: SQLite 3.").is_some()
+    });
+    button(&mut h, "Save");
+    assert!(h.state().db.dialog.is_none(), "{}", h.state().db.status);
+    assert!(
+        h.query_by_label_contains("found in .env").is_none(),
+        "the offer goes away"
+    );
+    let shared = std::fs::read_to_string(root.join(".phpide/datasources.json")).unwrap();
+    assert!(
+        shared.contains("\"database\": \"database/database.sqlite\""),
+        "{shared}"
+    );
+
+    // Down to a column and a foreign key, with the keyboard.
+    row_key(&mut h, "database.sqlite", egui::Key::ArrowRight);
+    step_until(&mut h, "the tables", |h| {
+        h.query_by_label("tables").is_some()
+    });
+    row_key(&mut h, "tables", egui::Key::ArrowRight);
+    row_key(&mut h, "orders", egui::Key::ArrowRight);
+    row_key(&mut h, "columns", egui::Key::ArrowRight);
+    assert!(value_of(&h, "customer_id").contains("INTEGER · not null"));
+    row_key(&mut h, "foreign keys", egui::Key::ArrowRight);
+    assert_eq!(
+        value_of(&h, "foreign key 1"),
+        "(customer_id) → customers(id)"
+    );
+    row_key(&mut h, "checks", egui::Key::ArrowRight);
+    assert_eq!(value_of(&h, "check 1"), "(total >= 0)");
+
+    // Generate DDL (Ctrl+B) opens the statements in the editor.
+    h.get_by_label("orders").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    step_until(&mut h, "the DDL tab", |h| {
+        active_text(h.state()).is_some_and(|(name, _)| name == "main.orders.sql")
+    });
+    let (_, ddl) = active_text(h.state()).unwrap();
+    assert!(ddl.contains("CREATE TABLE orders"), "{ddl}");
+    assert!(ddl.contains("CREATE INDEX orders_customer"), "{ddl}");
+
+    // Open Data (F4): a tab with the rows in the grid.
+    row_key(&mut h, "orders", egui::Key::F4);
+    step_until(&mut h, "the data tab", |h| {
+        h.state()
+            .db
+            .tabs
+            .active_tab()
+            .is_some_and(|tab| tab.data.is_some())
+    });
+    assert!(h.query_by_label("Data of orders").is_some());
+    assert!(h.query_by_label("orders [database.sqlite]").is_some());
+    assert_eq!(
+        h.state()
+            .db
+            .tabs
+            .active_tab()
+            .unwrap()
+            .data
+            .as_ref()
+            .unwrap()
+            .rows
+            .len(),
+        3
+    );
+    let unnamed = crate::gate_a11y::unnamed(&h);
+    assert!(
+        unnamed.is_empty(),
+        "controls without a name in the tree and data tab: {unnamed:#?}"
+    );
+    // Ctrl+F4 closes the data tab and the editor is back.
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .dispatch_command(crate::commands::Command::CloseTab, &ctx);
+    h.run_steps(2);
+    assert!(h.state().db.tabs.active.is_none());
+    h.state_mut().db.shutdown();
+}
+
+/// PostgreSQL typed as a URL: the password moves to the keyring and never
+/// reaches the files; Test Connection; browse; drop with confirmation.
+#[test]
+fn gate_database_postgres_through_the_ui() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_POSTGRES_URL") else {
+        eprintln!("BLOCKED: PHPIDE_TEST_POSTGRES_URL missing; the PostgreSQL gate did not run");
+        return;
+    };
+    let mut setup = phpide_db::drivers::remote::connect(&url).unwrap();
+    for sql in [
+        "DROP TABLE IF EXISTS phpide_gate_orders",
+        "DROP TABLE IF EXISTS phpide_gate_customers",
+        "CREATE TABLE phpide_gate_customers (id integer PRIMARY KEY, email text NOT NULL)",
+        "CREATE TABLE phpide_gate_orders (id integer PRIMARY KEY, \
+         customer_id integer NOT NULL REFERENCES phpide_gate_customers(id) ON DELETE CASCADE, total numeric(10,2))",
+    ] {
+        setup.execute(sql, &QueryOptions::default()).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let keyring = FakeKeyring::default();
+    let mut h = harness(&root, Vec::new());
+    database(h.state_mut(), &root, &keyring);
+    h.run_steps(3);
+
+    // New data source from the empty state; the URL fills the fields.
+    button(&mut h, "New Data Source…");
+    assert!(h
+        .query_by_label_contains("New PostgreSQL Data Source")
+        .is_some());
+    // The modal settles its size and position in its first frames.
+    h.run_steps(5);
+    fill(&mut h, "URL", &url);
+    fill(&mut h, "Name", "main pg");
+    let (_, rest) = url.split_once("://").unwrap();
+    let (userinfo, _) = rest.split_once('@').unwrap();
+    let (user, password) = userinfo.split_once(':').unwrap();
+    {
+        let dialog = h.state().db.dialog.as_ref().unwrap();
+        assert_eq!(dialog.source.user, user);
+        assert_eq!(
+            dialog.password, password,
+            "the URL's password goes to the field"
+        );
+        assert!(
+            !dialog.url.contains(password),
+            "and leaves the URL: {}",
+            dialog.url
+        );
+    }
+    button(&mut h, "Test Connection");
+    step_until(&mut h, "the connection test", |h| {
+        h.query_by_label_contains("Connected: PostgreSQL").is_some()
+    });
+    button(&mut h, "Save");
+    assert!(h.state().db.dialog.is_none(), "{}", h.state().db.status);
+    let id = h.state().db.store.list[0].id.clone();
+    step_until(&mut h, "the password in the keyring", |_| {
+        keyring
+            .get(&phpide_db::datasource::password_key(&id))
+            .unwrap()
+            .as_deref()
+            == Some(password)
+    });
+    let shared = std::fs::read_to_string(root.join(".phpide/datasources.json")).unwrap();
+    // Neither the password nor the user (which lives in the local file).
+    assert!(!shared.contains(password), "{shared}");
+    assert!(
+        !shared.contains("\"user\"") && !shared.contains(&format!("{user}@")),
+        "{shared}"
+    );
+    let local = std::fs::read_to_string(root.join(".phpide/datasources.local.json")).unwrap();
+    assert!(local.contains(user) && !local.contains(password), "{local}");
+    let ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(
+        ignore.contains("/.phpide/datasources.local.json"),
+        "{ignore}"
+    );
+
+    // Browse: the default schema opens on connect.
+    row_key(&mut h, "main pg", egui::Key::ArrowRight);
+    step_until(&mut h, "the public tables", |h| {
+        h.query_by_label("tables").is_some()
+    });
+    let version = value_of(&h, "main pg");
+    assert!(
+        version.starts_with("PostgreSQL 1"),
+        "the server version: {version}"
+    );
+    row_key(&mut h, "tables", egui::Key::ArrowRight);
+    row_key(&mut h, "phpide_gate_orders", egui::Key::ArrowRight);
+    row_key(&mut h, "columns", egui::Key::ArrowRight);
+    assert!(value_of(&h, "customer_id").starts_with("integer · not null"));
+    row_key(&mut h, "foreign keys", egui::Key::ArrowRight);
+    assert_eq!(
+        value_of(&h, "phpide_gate_orders_customer_id_fkey"),
+        "(customer_id) → phpide_gate_customers(id) · on delete cascade"
+    );
+
+    // Drop with confirmation (Delete).
+    row_key(&mut h, "phpide_gate_orders", egui::Key::Delete);
+    assert!(h
+        .query_by_label_contains("Drop table \"phpide_gate_orders\"?")
+        .is_some());
+    assert!(h
+        .query_by_label_contains("DROP TABLE \"public\".\"phpide_gate_orders\"")
+        .is_some());
+    button(&mut h, "Drop");
+    step_until(&mut h, "the table gone", |h| {
+        h.query_by_label("phpide_gate_orders").is_none()
+    });
+    h.state_mut().db.shutdown();
+    setup
+        .execute("DROP TABLE phpide_gate_customers", &QueryOptions::default())
+        .unwrap();
 }

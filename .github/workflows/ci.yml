@@ -95,9 +95,9 @@ jobs:
           dbus-run-session -- bash -o pipefail -c '
             printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             cargo test -p phpide-db --locked -- --nocapture 2>&1 | tee db.log'
-      - name: Database controller (phpide-ui) against the servers
+      - name: Database tool window (controller and UI gate) against the servers
         shell: bash
-        run: cargo test -p phpide-ui --locked controller_flow -- --nocapture 2>&1 | tee -a db.log
+        run: cargo test -p phpide-ui --locked database -- --nocapture 2>&1 | tee -a db.log
       - name: No test skipped for lack of a server
         shell: bash
         run: |

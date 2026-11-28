@@ -19,6 +19,7 @@ pub struct TextInput<'a> {
     enabled: bool,
     invalid: bool,
     password: bool,
+    label: Option<String>,
     forced: Option<State>,
 }
 
@@ -34,6 +35,7 @@ impl<'a> TextInput<'a> {
             enabled: true,
             invalid: false,
             password: false,
+            label: None,
             forced: None,
         }
     }
@@ -75,6 +77,12 @@ impl<'a> TextInput<'a> {
     /// Marks the value as invalid (error border).
     pub fn invalid(mut self, invalid: bool) -> Self {
         self.invalid = invalid;
+        self
+    }
+
+    /// Accessible name, for a field whose label is drawn beside it.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -127,6 +135,10 @@ impl<'a> TextInput<'a> {
             edit = edit.id_salt(id);
         }
         let mut response = ui.put(inner, edit);
+        if let Some(label) = &self.label {
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_label(label.clone()));
+        }
         if show_clear {
             let clear_rect = egui::Rect::from_min_max(
                 egui::pos2(inner.right(), rect.top()),

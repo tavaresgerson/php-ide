@@ -36,7 +36,7 @@ fn interactive(role: Role) -> bool {
 }
 
 /// Interactive nodes without a name: `"Role at (x, y)"`.
-fn unnamed(h: &Harness<'static, PhpIdeApp>) -> Vec<String> {
+pub(crate) fn unnamed(h: &Harness<'static, PhpIdeApp>) -> Vec<String> {
     let mut out = Vec::new();
     for node in h.root().children_recursive() {
         let ak = node.accesskit_node();
@@ -105,6 +105,7 @@ fn every_control_has_a_name_on_the_main_screens() {
         ToolWindow::Terminal,
         ToolWindow::Bookmarks,
         ToolWindow::Notifications,
+        ToolWindow::Database,
     ] {
         h.state_mut().tw.set_visible(tw, true);
         audit(&mut h, tw.title(), &mut findings);

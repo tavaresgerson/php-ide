@@ -1217,6 +1217,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             ui.add_space(space::S3);
             let width = ui.available_width() - space::S3;
             TextInput::search(&mut app.db.tree.filter)
+                .label("Filter")
                 .hint("Filter (type in the tree)")
                 .id_salt("db-filter")
                 .width(width)
@@ -1249,7 +1250,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     if app.db.store.list.is_empty() {
         if EmptyState::new(IconId::Database, "No data sources")
             .description("Add a PostgreSQL, MySQL or SQLite data source to browse its schemas.")
-            .action("New Data Source")
+            .action("New Data Source…")
             .show(ui)
         {
             actions.push(Action::New(DriverKind::PostgreSql));

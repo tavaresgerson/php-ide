@@ -179,8 +179,16 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 /// Text field filling the row; `changed` records edits.
-fn text(ui: &mut egui::Ui, value: &mut String, hint: &str, salt: &str, changed: &mut bool) {
+fn text(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    salt: &str,
+    changed: &mut bool,
+) {
     let response = TextInput::new(value)
+        .label(label)
         .hint(hint)
         .id_salt(("db-dialog", salt))
         .show(ui);
@@ -215,6 +223,7 @@ fn body(
             } else {
                 hint
             })
+            .label("Name")
             .id_salt(("db-dialog", "name"))
             .show(ui);
         if dialog.source.name.is_empty() && response.lost_focus() {
@@ -249,6 +258,7 @@ fn body(
             let width = ui.available_width() - 120.0;
             let response = TextInput::new(&mut dialog.source.host)
                 .hint("localhost")
+                .label("Host")
                 .id_salt(("db-dialog", "host"))
                 .width(width)
                 .show(ui);
@@ -262,6 +272,7 @@ fn body(
                 !dialog.port.trim().is_empty() && dialog.port.trim().parse::<u16>().is_err();
             let response = TextInput::new(&mut dialog.port)
                 .hint(default)
+                .label("Port")
                 .id_salt(("db-dialog", "port"))
                 .invalid(invalid)
                 .show(ui);
@@ -270,6 +281,7 @@ fn body(
         field(ui, "Database", |ui| {
             text(
                 ui,
+                "File",
                 &mut dialog.source.database,
                 "",
                 "database",
@@ -277,7 +289,14 @@ fn body(
             )
         });
         field(ui, "User", |ui| {
-            text(ui, &mut dialog.source.user, "", "user", &mut changed)
+            text(
+                ui,
+                "User",
+                &mut dialog.source.user,
+                "",
+                "user",
+                &mut changed,
+            )
         });
         field(ui, "Password", |ui| {
             let hint = if dialog.editing && !dialog.password_touched {
@@ -288,6 +307,7 @@ fn body(
             let response = TextInput::new(&mut dialog.password)
                 .hint(hint)
                 .password(true)
+                .label("Password")
                 .id_salt(("db-dialog", "password"))
                 .show(ui);
             if response.changed() {
@@ -298,6 +318,7 @@ fn body(
         field(ui, "File", |ui| {
             text(
                 ui,
+                "File",
                 &mut dialog.source.database,
                 "database/database.sqlite",
                 "file",
@@ -307,11 +328,17 @@ fn body(
     }
     field(ui, "URL", |ui| {
         let response = TextInput::new(&mut dialog.url)
+            .label("URL")
             .id_salt(("db-dialog", "url"))
             .invalid(dialog.url_error.is_some())
             .show(ui);
         if response.changed() {
             dialog.sync_from_url(root);
+        }
+        // Once left, the URL is written again from the fields: a password
+        // typed in it moves to the password field and leaves the URL.
+        if response.lost_focus() && dialog.url_error.is_none() {
+            dialog.url = dialog.source.url(root);
         }
     });
     if let Some(error) = &dialog.url_error {
@@ -368,6 +395,7 @@ fn body(
             field(ui, label, |ui| {
                 let mut path = value.clone().unwrap_or_default();
                 let response = TextInput::new(&mut path)
+                    .label(label)
                     .hint("PEM file (optional)")
                     .id_salt(("db-dialog", salt))
                     .show(ui);
@@ -394,13 +422,21 @@ fn body(
                 let width = ui.available_width() - 120.0;
                 let response = TextInput::new(&mut dialog.ssh_settings.host)
                     .hint("Host or ~/.ssh/config alias")
+                    .label("SSH host")
                     .id_salt(("db-dialog", "ssh-host"))
                     .width(width)
                     .show(ui);
                 changed |= response.changed();
                 ui.add_space(space::S3);
                 ui.label(egui::RichText::new("Port").color(p.text_secondary));
-                text(ui, &mut dialog.ssh_port, "22", "ssh-port", &mut changed);
+                text(
+                    ui,
+                    "SSH port",
+                    &mut dialog.ssh_port,
+                    "22",
+                    "ssh-port",
+                    &mut changed,
+                );
             });
             for (label, value, salt, hint) in [
                 (
@@ -419,6 +455,7 @@ fn body(
                 field(ui, label, |ui| {
                     let mut current = value.clone().unwrap_or_default();
                     let response = TextInput::new(&mut current)
+                        .label(label)
                         .hint(hint)
                         .id_salt(("db-dialog", salt))
                         .show(ui);
