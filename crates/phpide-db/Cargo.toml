@@ -12,10 +12,14 @@ serde_json = "1"
 bytes = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 postgres = { version = "0.19.14", features = ["with-time-0_3", "with-uuid-1"] }
-mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust"] }
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
 mysql_common = "0.37.3"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 uuid = "1"
+# TLS for PostgreSQL and MySQL: rustls with the ring backend (no C build).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+tokio-postgres-rustls = "0.13"
 # Secret Service (desktop keyring) over D-Bus; already in the tree through
 # eframe's accessibility (accesskit_unix), so this adds the blocking API only.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use mysql::prelude::Queryable;
-use mysql::{Conn, Opts};
+use mysql::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts};
 use mysql_common::constants::ColumnType;
 
 use phpide_core::{Component, ErrorKind, IdeError};
 
 use crate::contracts::*;
+use crate::tls::{TlsMode, TlsOptions};
 use crate::value::Value;
 
 pub struct MysqlDriver;
@@ -75,9 +76,45 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
     .with_detail(detail)
 }
 
+/// Connects with the TLS options of the URL (see [`crate::tls`]).
 fn connect(url: &str) -> Result<Conn, IdeError> {
-    let opts = Opts::from_url(url).map_err(|error| db_error("mysql.url", error))?;
-    Conn::new(opts).map_err(|error| db_error("mysql.connect", error))
+    let (url, tls) = TlsOptions::from_url(url)?;
+    let opts = Opts::from_url(&url).map_err(|error| db_error("mysql.url", error))?;
+    if tls.mode == TlsMode::Disable {
+        return Conn::new(opts).map_err(|error| db_error("mysql.connect", error));
+    }
+    // Same checks as the PostgreSQL driver: nothing for prefer/require, the
+    // chain for verify-ca, chain and host name for verify-full.
+    let mut ssl = SslOpts::default()
+        .with_danger_accept_invalid_certs(!tls.mode.verifies())
+        .with_danger_skip_domain_validation(tls.mode != TlsMode::VerifyFull);
+    if let Some(root) = tls.root_cert.clone() {
+        ssl = ssl.with_root_cert_path(Some(root));
+    }
+    match (tls.client_cert.clone(), tls.client_key.clone()) {
+        (Some(cert), Some(key)) => {
+            ssl = ssl.with_client_identity(Some(ClientIdentity::new(cert, key)));
+        }
+        (None, None) => {}
+        _ => {
+            return Err(IdeError::new(
+                Component::Db,
+                "mysql.tls",
+                ErrorKind::InvalidConfig,
+                "sslcert and sslkey go together",
+                "set both, or neither",
+            ))
+        }
+    }
+    let secured = OptsBuilder::from_opts(opts.clone()).ssl_opts(Some(ssl));
+    match Conn::new(secured) {
+        Err(mysql::Error::DriverError(mysql::DriverError::TlsNotSupported))
+            if tls.mode == TlsMode::Prefer =>
+        {
+            Conn::new(opts).map_err(|error| db_error("mysql.connect", error))
+        }
+        other => other.map_err(|error| db_error("mysql.connect", error)),
+    }
 }
 
 impl Driver for MysqlDriver {

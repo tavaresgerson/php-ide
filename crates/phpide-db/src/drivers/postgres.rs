@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use phpide_core::{Component, ErrorKind, IdeError};
 use postgres::types::{IsNull, ToSql, Type};
 use postgres::{Client, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::tls::{TlsMode, TlsOptions};
 
 use crate::contracts::*;
 use crate::value::Value;
@@ -12,6 +15,8 @@ pub struct PostgresDriver;
 pub struct PostgresSession {
     client: Client,
     cancel: postgres::CancelToken,
+    /// The TLS connector of the session, reused to send cancel requests.
+    tls: Option<MakeRustlsConnect>,
     in_tx: bool,
 }
 
@@ -51,8 +56,26 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
     .with_detail(detail)
 }
 
-fn connect(url: &str) -> Result<Client, IdeError> {
-    Client::connect(url, NoTls).map_err(|error| {
+/// Connects with the TLS options of the URL (see [`crate::tls`]); returns
+/// the connector too, for cancel requests.
+fn connect(url: &str) -> Result<(Client, Option<MakeRustlsConnect>), IdeError> {
+    let (url, tls) = TlsOptions::from_url(url)?;
+    // rust-postgres only knows disable/prefer/require: certificate checks are
+    // done by the rustls configuration.
+    let sslmode = match tls.mode {
+        TlsMode::Disable => "disable",
+        TlsMode::Prefer => "prefer",
+        TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => "require",
+    };
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}sslmode={sslmode}");
+    let result = if tls.mode == TlsMode::Disable {
+        Client::connect(&url, NoTls).map(|client| (client, None))
+    } else {
+        let connector = MakeRustlsConnect::new(tls.client_config()?);
+        Client::connect(&url, connector.clone()).map(|client| (client, Some(connector)))
+    };
+    result.map_err(|error| {
         let mut detail = error.to_string();
         let mut source = std::error::Error::source(&error);
         while let Some(cause) = source {
@@ -63,13 +86,20 @@ fn connect(url: &str) -> Result<Client, IdeError> {
     })
 }
 
+fn send_cancel(token: &postgres::CancelToken, tls: &Option<MakeRustlsConnect>) {
+    let _ = match tls {
+        Some(connector) => token.cancel_query(connector.clone()),
+        None => token.cancel_query(NoTls),
+    };
+}
+
 impl Driver for PostgresDriver {
     fn kind(&self) -> DriverKind {
         DriverKind::PostgreSql
     }
 
     fn test(&self, url: &str) -> Result<String, IdeError> {
-        let mut client = connect(url)?;
+        let (mut client, _) = connect(url)?;
         client
             .query_one("SELECT version()", &[])
             .map_err(|error| db_error("postgresql.test", error))?
@@ -78,7 +108,7 @@ impl Driver for PostgresDriver {
     }
 
     fn connect(&self, url: &str) -> Result<Box<dyn DbSession>, IdeError> {
-        let mut client = connect(url)?;
+        let (mut client, tls) = connect(url)?;
         let cancel = client.cancel_token();
         client
             .simple_query("SELECT 1")
@@ -86,6 +116,7 @@ impl Driver for PostgresDriver {
         Ok(Box::new(PostgresSession {
             client,
             cancel,
+            tls,
             in_tx: false,
         }))
     }
@@ -520,18 +551,16 @@ impl DbSession for PostgresSession {
     }
 
     fn cancel(&self) {
-        let _ = self.cancel.cancel_query(NoTls);
+        send_cancel(&self.cancel, &self.tls);
     }
 
     fn cancellation_callback(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
         let token = self.cancel.clone();
+        let tls = self.tls.clone();
         Some(std::sync::Arc::new(move || {
-            std::thread::spawn({
-                let token = token.clone();
-                move || {
-                    let _ = token.cancel_query(NoTls);
-                }
-            });
+            let token = token.clone();
+            let tls = tls.clone();
+            std::thread::spawn(move || send_cancel(&token, &tls));
         }))
     }
 

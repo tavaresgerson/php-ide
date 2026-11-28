@@ -161,18 +161,43 @@ impl SecretServiceStore {
         }
     }
 
+    /// Where new items go: the `default` alias, else the `login` collection
+    /// (a fresh profile or a headless session may have no alias yet), else a
+    /// new default collection — as libsecret does. Creating one shows the
+    /// desktop's prompt to choose its password.
     fn default_collection(&self) -> Result<OwnedObjectPath, IdeError> {
-        let collection: OwnedObjectPath =
-            self.call(SERVICE_PATH, SERVICE, "ReadAlias", &("default",))?;
-        if collection.as_str() == "/" {
-            return Err(keyring_error(
+        for alias in ["default", "login"] {
+            let collection: OwnedObjectPath =
+                self.call(SERVICE_PATH, SERVICE, "ReadAlias", &(alias,))?;
+            if collection.as_str() != "/" {
+                return Ok(collection);
+            }
+        }
+        let properties: HashMap<&str, Value> = HashMap::from([(
+            "org.freedesktop.Secret.Collection.Label",
+            Value::from("Default keyring"),
+        )]);
+        let (collection, prompt): (OwnedObjectPath, OwnedObjectPath) = self.call(
+            SERVICE_PATH,
+            SERVICE,
+            "CreateCollection",
+            &(properties, "default"),
+        )?;
+        if collection.as_str() != "/" {
+            return Ok(collection);
+        }
+        let created = self
+            .complete(&prompt)?
+            .and_then(|value| OwnedObjectPath::try_from(value).ok())
+            .filter(|path| path.as_str() != "/");
+        created.ok_or_else(|| {
+            keyring_error(
                 "default collection",
                 ErrorKind::NotFound,
                 "the keyring has no default collection",
                 "create a default keyring in the desktop's passwords app",
-            ));
-        }
-        Ok(collection)
+            )
+        })
     }
 }
 
