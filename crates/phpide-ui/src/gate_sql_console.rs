@@ -192,3 +192,211 @@ fn sql_console_screenshots() {
     h.state_mut().db.shutdown();
     setup(&url, &["DROP SCHEMA shop CASCADE"]);
 }
+
+// ---------------------------------------------------------------------------
+// Through the window.
+
+fn text_of(h: &Harness<'static, PhpIdeApp>, path: &Path) -> String {
+    let buffer = h
+        .state()
+        .ws
+        .buffers
+        .iter()
+        .find(|b| b.path.as_deref() == Some(path))
+        .unwrap();
+    buffer.document.rope().to_string()
+}
+
+/// Replaces the text of `path`'s buffer and puts the caret at `|`.
+fn set_text(h: &mut Harness<'static, PhpIdeApp>, path: &Path, with_caret: &str) {
+    let caret = with_caret.find('|').expect("caret");
+    let text = with_caret.replace('|', "");
+    let app = h.state_mut();
+    let index = app
+        .ws
+        .buffers
+        .iter()
+        .position(|b| b.path.as_deref() == Some(path))
+        .unwrap();
+    app.ws.active = index;
+    let buffer = &mut app.ws.buffers[index];
+    let len = buffer.document.len_chars();
+    buffer.edit(
+        phpide_core::ChangeSet::single(0, len, text.clone()),
+        phpide_core::EditKind::Other,
+        Vec::new(),
+        Vec::new(),
+    );
+    let at = text[..caret].chars().count();
+    app.editors.set_caret(&mut app.ws, at);
+    app.cursor_char = at;
+    app.editors.request_focus();
+    h.run_steps(3);
+}
+
+fn type_text(h: &mut Harness<'static, PhpIdeApp>, typed: &str) {
+    for c in typed.chars() {
+        h.event(egui::Event::Text(c.to_string()));
+        h.run_steps(1);
+    }
+    h.run_steps(1);
+}
+
+fn keys(h: &mut Harness<'static, PhpIdeApp>, modifiers: egui::Modifiers, key: egui::Key) {
+    h.key_press_modifiers(modifiers, key);
+    h.run_steps(2);
+}
+
+fn offered(h: &Harness<'static, PhpIdeApp>) -> Vec<String> {
+    h.state()
+        .completion
+        .visible()
+        .into_iter()
+        .map(|item| item.label.clone())
+        .collect()
+}
+
+/// 16.3 through the window, against SQLite: typing completes tables and
+/// columns (aliases resolved, joins from foreign keys), unknown names are
+/// underlined, Ctrl+B shows the table in the explorer and Ctrl+Q its
+/// columns; completion answers in under 50 ms with 500 tables.
+#[test]
+fn sql_completion_checks_and_navigation_through_the_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let url = format!("sqlite://{}", root.join("app.db").display());
+    let mut statements = vec![
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT)"
+            .to_string(),
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL \
+         REFERENCES customers(id), total REAL)"
+            .to_string(),
+    ];
+    for n in 0..500 {
+        let columns: Vec<String> = (0..15).map(|c| format!("column_{c:02} INTEGER")).collect();
+        statements.push(format!(
+            "CREATE TABLE table_{n:03} ({})",
+            columns.join(", ")
+        ));
+    }
+    let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
+    setup(&url, &statements);
+    let script = root.join("report.sql");
+    std::fs::write(&script, "").unwrap();
+    let mut h = harness(&root, Vec::new());
+    let id = {
+        let app = h.state_mut();
+        app.db = DatabaseState::with_secret_store(&root, Box::<SessionOnly>::default());
+        let mut source = DataSource::new("app", DriverKind::Sqlite);
+        source.database = "app.db".into();
+        let id = source.id.clone();
+        app.db.save_source(source, PasswordChange::Keep).unwrap();
+        app.db.bind_sql(&script, Some(id.clone()), None);
+        app.open_file_tab(&script, false);
+        id
+    };
+    // The file asks for the catalog by itself.
+    step_until(&mut h, "the catalog", |h| {
+        h.state()
+            .db
+            .catalogs
+            .get(&id)
+            .is_some_and(|c| c.schemas.get("main").is_some_and(|m| m.tables.len() == 502))
+    });
+
+    // A table: the first letter opens the popup, typing filters, Enter takes it.
+    set_text(&mut h, &script, "SELECT * FROM |");
+    type_text(&mut h, "ord");
+    assert!(h.state().completion.open);
+    assert_eq!(offered(&h)[0], "orders");
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    assert_eq!(text_of(&h, &script), "SELECT * FROM orders");
+
+    // Columns through an alias defined after the caret.
+    set_text(&mut h, &script, "SELECT o.| FROM orders o");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Space);
+    assert_eq!(offered(&h), ["id", "customer_id", "total"]);
+    type_text(&mut h, "tot");
+    assert_eq!(offered(&h), ["total"]);
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    assert_eq!(text_of(&h, &script), "SELECT o.total FROM orders o");
+
+    // `.` opens it too.
+    set_text(&mut h, &script, "SELECT c| FROM customers c");
+    type_text(&mut h, ".");
+    assert_eq!(offered(&h), ["id", "name", "city"]);
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+
+    // A join from the foreign key.
+    set_text(&mut h, &script, "SELECT * FROM orders o JOIN |");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Space);
+    assert_eq!(offered(&h)[0], "customers c ON c.id = o.customer_id");
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    assert_eq!(
+        text_of(&h, &script),
+        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id"
+    );
+
+    // Unknown names are underlined.
+    set_text(
+        &mut h,
+        &script,
+        "SELECT o.totl FROM orders o JOIN custmers c ON true|",
+    );
+    h.run_steps(3);
+    let warnings: Vec<String> = h
+        .state()
+        .ws
+        .diagnostics_for(&script)
+        .map(|d| d.message.clone())
+        .collect();
+    assert_eq!(
+        warnings,
+        ["Unknown column totl in orders", "Unknown table custmers"]
+    );
+
+    // Ctrl+B: the table in the explorer.
+    set_text(&mut h, &script, "SELECT o.total FROM ord|ers o");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::B);
+    assert_eq!(
+        h.state().db.tree.selected,
+        Some(Node::Object(
+            id.clone(),
+            "main".into(),
+            crate::database::ObjectKind::Table,
+            "orders".into()
+        ))
+    );
+    assert!(h.state().tw.is_visible(ToolWindow::Database));
+
+    // Ctrl+Q: the column and the table's columns.
+    set_text(&mut h, &script, "SELECT o.tot|al FROM orders o");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Q);
+    let doc = h
+        .state()
+        .intel
+        .hover
+        .shown
+        .as_ref()
+        .and_then(|popup| popup.text.clone())
+        .expect("documentation");
+    assert!(doc.starts_with("**orders.total** — REAL"), "{doc}");
+    assert!(
+        doc.contains("customer_id  INTEGER  → customers.id"),
+        "{doc}"
+    );
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+
+    // Under 50 ms with 500 tables, from the keypress to the items.
+    set_text(&mut h, &script, "SELECT t.| FROM table_250 t JOIN ");
+    let mut worst = std::time::Duration::ZERO;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        h.state_mut().start_sql_completion(true);
+        worst = worst.max(started.elapsed());
+        assert_eq!(offered(&h).len(), 15);
+    }
+    eprintln!("SQL completion in the window with 500 tables: worst {worst:?}");
+    assert!(worst < std::time::Duration::from_millis(50), "{worst:?}");
+    h.state_mut().db.shutdown();
+}

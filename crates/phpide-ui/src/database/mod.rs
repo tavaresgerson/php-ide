@@ -15,6 +15,7 @@ mod console;
 mod data_tabs;
 mod dialog;
 mod explorer;
+mod sql_assist;
 mod sql_pane;
 mod worker;
 
@@ -62,6 +63,9 @@ pub(crate) struct Catalog {
     pub schemas: BTreeMap<String, Schema>,
     pub loading: HashSet<String>,
     pub failed: BTreeMap<String, String>,
+    /// Bumped whenever the list or a schema changes (SQL completion
+    /// rebuilds its model then).
+    pub revision: u64,
 }
 
 enum Background {
@@ -642,6 +646,7 @@ impl DatabaseState {
                     for (name, schema) in cached.schemas {
                         catalog.schemas.entry(name).or_insert(schema);
                     }
+                    catalog.revision += 1;
                 }
                 Background::SecretSaved(Err(error)) => {
                     self.notice = Some(format!("The password was not saved: {error}"))
@@ -695,6 +700,7 @@ impl DatabaseState {
                 let catalog = self.catalogs.entry(id.to_string()).or_default();
                 let known: Vec<String> = catalog.schemas.keys().cloned().collect();
                 catalog.list = Some(list);
+                catalog.revision += 1;
                 // Cached schemas are read again, and so are the ones chosen
                 // in "Schemas"; the default one is opened.
                 let mut to_load = known;
@@ -733,6 +739,7 @@ impl DatabaseState {
                         }
                         catalog.failed.remove(&name);
                         catalog.schemas.insert(name, schema);
+                        catalog.revision += 1;
                         self.save_cache(id);
                     }
                     Err(error) => {

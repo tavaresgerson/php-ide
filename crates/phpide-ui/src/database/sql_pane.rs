@@ -241,6 +241,7 @@ impl PhpIdeApp {
         self.editors
             .syntax(&self.ws.buffers[index])
             .set_sql_dialect(dialect);
+        self.sql_check(index, &path);
         let area = ui.available_rect_before_wrap();
         let toolbar = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), TOOLBAR_HEIGHT));
         let body = egui::Rect::from_min_max(egui::pos2(area.left(), toolbar.bottom()), area.max);

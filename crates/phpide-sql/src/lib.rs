@@ -4,8 +4,11 @@
 //! drivers in.
 
 pub mod analysis;
+pub mod catalog;
+pub mod complete;
 pub mod lexer;
 pub mod params;
+pub mod scope;
 pub mod statements;
 
 pub use statements::{caret_target, split_statements, statement_at, statement_ranges, CaretTarget};

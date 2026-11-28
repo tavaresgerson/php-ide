@@ -163,6 +163,8 @@ pub(crate) struct TreeState {
     pub filter: String,
     /// The tree takes the keyboard: a row was clicked last.
     pub active: bool,
+    /// Scroll the selected row into view (Go to Declaration from SQL).
+    pub reveal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1306,6 +1308,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                         shown = shown.label_color(tint_color(&theme, row.tint));
                     }
                     let shown = shown.show(ui);
+                    if selected && app.db.tree.reveal {
+                        shown.response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     if shown.toggled {
                         actions.push(Action::Toggle(row.node.clone()));
                     } else if shown.response.double_clicked() {
@@ -1318,6 +1323,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                         .context_menu(|ui| context_menu(&app.db, ui, &row.node, &mut actions));
                 }
             });
+        app.db.tree.reveal = false;
         // A click elsewhere takes the keyboard away from the tree.
         let pressed_outside = ctx.input(|input| {
             input.pointer.any_pressed()

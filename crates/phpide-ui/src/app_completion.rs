@@ -24,6 +24,10 @@ impl PhpIdeApp {
     /// Asks the language server for completions at the caret. `explicit`
     /// reports missing servers in the status bar.
     pub(crate) fn start_completion(&mut self, trigger: Option<char>, explicit: bool) {
+        // SQL files complete from the database catalog, not a server.
+        if self.start_sql_completion(explicit) {
+            return;
+        }
         self.sync_documents();
         let Some(buf) = self.ws.active_buffer() else {
             return;
@@ -93,6 +97,12 @@ impl PhpIdeApp {
             .all(|(i, c)| c.is_alphanumeric() || c == '_' || c == '\\' || (i == 0 && c == '$'));
         if !same_line || !word_ok {
             self.close_completion();
+            return;
+        }
+        if self.completion.local {
+            if !self.completion.poll_local(typed) {
+                self.close_completion();
+            }
             return;
         }
         let changed = typed != self.completion.query;
@@ -407,6 +417,9 @@ impl PhpIdeApp {
         let Some(last) = typed.chars().last() else {
             return;
         };
+        if self.sql_typed(last) {
+            return;
+        }
         let Some(buf) = self.ws.active_buffer() else {
             return;
         };
@@ -551,6 +564,13 @@ fn kind_badge(kind: u64, p: &crate::design::tokens::Palette) -> (&'static str, e
         14 => ("k", p.text_secondary),
         15 => ("s", p.text_secondary),
         21 => ("C", p.warning),
+        // SQL (database::sql_assist).
+        101 => ("T", p.success),
+        102 => ("V", p.success),
+        103 => ("c", p.warning),
+        104 => ("S", p.text_secondary),
+        105 => ("J", p.accent),
+        106 => ("a", p.info),
         _ => ("·", p.text_secondary),
     }
 }

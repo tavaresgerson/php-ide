@@ -927,6 +927,10 @@ impl PhpIdeApp {
     }
 
     pub(crate) fn request_definition(&mut self) {
+        // SQL: the object in the Database explorer.
+        if self.sql_goto_declaration() {
+            return;
+        }
         self.request_locations("definition", |lsp, path, line, col| {
             lsp.definition(path, line, col)
         });

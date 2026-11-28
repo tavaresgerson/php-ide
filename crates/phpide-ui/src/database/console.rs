@@ -144,6 +144,8 @@ pub(crate) struct SqlFile {
     pending_transaction: Option<&'static str>,
     /// Close the tab once the transaction ended (closing asked for it).
     pub close_when_done: bool,
+    /// Text revision and catalog last checked for unknown names.
+    pub checked: Option<(u64, usize)>,
 }
 
 impl SqlFile {
@@ -214,8 +216,19 @@ pub(crate) struct SqlFiles {
     pub history: Option<HistoryView>,
     /// A tab closed with a transaction open: Commit, Rollback or keep it.
     pub close_guard: Option<PathBuf>,
+    /// Completion models by data source, with the catalog revision and
+    /// search path they were built for.
+    pub(crate) catalogs: CompletionModels,
     next_id: u64,
 }
+
+pub(crate) type CompletionModels = HashMap<
+    String,
+    (
+        (u64, Vec<String>),
+        std::sync::Arc<phpide_sql::catalog::Catalog>,
+    ),
+>;
 
 impl SqlFiles {
     pub fn new(store: Option<ConsoleStore>) -> Self {
@@ -231,6 +244,7 @@ impl SqlFiles {
             param_values: BTreeMap::new(),
             history: None,
             close_guard: None,
+            catalogs: HashMap::new(),
             next_id: 0,
         }
     }

@@ -346,6 +346,24 @@ impl PhpIdeApp {
             .map(|r| r.left_bottom() + egui::vec2(0.0, 4.0))
             .unwrap_or(egui::pos2(200.0, 200.0));
         let diagnostics = self.diagnostics_at(&path, caret);
+        // SQL: the table or column from the database catalog.
+        if let Some(text) = self.sql_documentation() {
+            if text.is_none() && diagnostics.is_empty() {
+                self.ws.message = "No documentation found".to_string();
+                return;
+            }
+            self.intel.hover.shown = Some(HoverPopup {
+                path,
+                at: caret,
+                revision,
+                anchor,
+                text,
+                diagnostics,
+                keyboard: true,
+            });
+            self.intel.hover.pending = None;
+            return;
+        }
         let rx = self
             .running_lsp()
             .filter(|lsp| lsp.capabilities().hover_provider)

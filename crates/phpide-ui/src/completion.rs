@@ -31,6 +31,8 @@ pub struct CompletionState {
     resolved: std::collections::HashSet<usize>,
     /// The server said the list is incomplete: ask again as the user types.
     incomplete: bool,
+    /// Items computed by the IDE (SQL), not asked of a language server.
+    pub local: bool,
 }
 
 impl Default for CompletionState {
@@ -55,7 +57,31 @@ impl CompletionState {
             resolving: None,
             resolved: Default::default(),
             incomplete: false,
+            local: false,
         }
+    }
+
+    /// Shows items computed by the IDE itself (SQL completion).
+    pub fn begin_local(
+        &mut self,
+        path: &Path,
+        word_start: usize,
+        query: String,
+        items: Vec<CompletionItem>,
+    ) {
+        self.rx = None;
+        self.request_id = None;
+        self.resolving = None;
+        self.resolved.clear();
+        self.word_start = word_start;
+        self.query = query;
+        self.items = items;
+        self.selected = 0;
+        self.open = true;
+        self.request_path = Some(path.to_path_buf());
+        self.incomplete = false;
+        self.local = true;
+        self.refilter();
     }
 
     pub fn loading(&self) -> bool {
@@ -80,6 +106,7 @@ impl CompletionState {
         trigger: Option<char>,
     ) {
         self.cancel_request(lsp);
+        self.local = false;
         let reopen = self.open && self.word_start == word_start;
         self.word_start = word_start;
         self.query = query;
@@ -244,6 +271,13 @@ impl CompletionState {
         self.query.clear();
         self.request_path = None;
         self.incomplete = false;
+        self.local = false;
+    }
+
+    /// Local items: filters by `query`; false when nothing is left.
+    pub fn poll_local(&mut self, query: String) -> bool {
+        self.set_query(query);
+        !self.visible.is_empty()
     }
 }
 
