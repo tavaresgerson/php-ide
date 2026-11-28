@@ -128,8 +128,8 @@ fn conflict(table: &str, affected: u64) -> IdeError {
         Component::Db,
         "db.edit",
         ErrorKind::Other,
-        format!("conflito em {table}: {affected} linha(s) afetada(s), esperado exatamente 1"),
-        "a linha mudou no banco ou a chave não é única; recarregue a grade antes de editar",
+        format!("conflict in {table}: {affected} row(s) affected, expected exactly 1"),
+        "the row changed in the database or the key is not unique; reload the grid before editing",
     )
 }
 
@@ -154,10 +154,8 @@ pub fn apply(session: &mut dyn DbSession, changes: &PendingChanges) -> Result<us
             if started_transaction {
                 if let Err(error) = session.commit() {
                     let rollback = session.rollback();
-                    return Err(error.with_detail(format!(
-                        "commit falhou; rollback executado: {}",
-                        rollback.is_ok()
-                    )));
+                    return Err(error
+                        .with_detail(format!("commit failed; rolled back: {}", rollback.is_ok())));
                 }
             }
             Ok(applied)
@@ -166,16 +164,16 @@ pub fn apply(session: &mut dyn DbSession, changes: &PendingChanges) -> Result<us
             if started_transaction {
                 match session.rollback() {
                     Ok(()) => Err(error.with_detail(format!(
-                        "lote revertido após {applied} update(s); nenhuma mudança do lote persistiu"
+                        "batch rolled back after {applied} update(s); none of its changes were kept"
                     ))),
                     Err(rollback) => Err(error.with_detail(format!(
-                        "falha parcial após {applied} update(s); rollback também falhou: {}",
+                        "failed after {applied} update(s); the rollback failed too: {}",
                         rollback.log_line()
                     ))),
                 }
             } else {
                 Err(error.with_detail(format!(
-                    "falha após {applied} update(s) na transação ativa; execute Rollback para descartar o lote"
+                    "failed after {applied} update(s) in the open transaction; run Rollback to discard the batch"
                 )))
             }
         }

@@ -27,8 +27,8 @@ fn io(op: &str, e: impl std::fmt::Display) -> IdeError {
         Component::Db,
         op.to_string(),
         ErrorKind::Io,
-        format!("SQLite falhou em {op}"),
-        "verifique o caminho do arquivo e as permissões",
+        format!("SQLite failed in {op}"),
+        "check the file path and permissions",
     )
     .with_detail(e.to_string())
 }
@@ -47,7 +47,7 @@ impl Driver for SqliteDriver {
                 if !dir.exists() {
                     return Err(io(
                         "test",
-                        format!("diretório inexistente: {}", dir.display()),
+                        format!("directory does not exist: {}", dir.display()),
                     ));
                 }
             }
@@ -213,8 +213,8 @@ impl DbSession for SqliteSession {
                 Component::Db,
                 "sqlite.update",
                 ErrorKind::InvalidInput,
-                "edição exige chave e ao menos uma coluna",
-                "selecione uma linha pela chave primária",
+                "an edit needs a key and at least one column",
+                "select a row by its primary key",
             ));
         }
         let table = crate::grid::quote_ident(DriverKind::Sqlite, &update.table);

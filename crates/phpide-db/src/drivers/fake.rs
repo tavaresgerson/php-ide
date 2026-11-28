@@ -129,8 +129,8 @@ impl DbSession for FakeSession {
                 Component::Db,
                 "fake.execute",
                 ErrorKind::InvalidInput,
-                "SQL inválido simulado",
-                "corrija o statement",
+                "simulated invalid SQL",
+                "fix the statement",
             ));
         }
         if sql.trim().to_ascii_lowercase().starts_with("select") {
@@ -180,8 +180,8 @@ impl DbSession for FakeSession {
                 Component::Db,
                 "fake.rollback",
                 ErrorKind::Io,
-                "falha de rollback simulada",
-                "feche a sessão e descarte a transação",
+                "simulated rollback failure",
+                "close the session and discard the transaction",
             ));
         }
         if let Some(snapshot) = self.snapshot.take() {
@@ -274,7 +274,7 @@ mod tests {
             &change(Value::Text("ana".into()), Value::Text("carla".into())),
         )
         .unwrap_err();
-        assert!(error.message.contains("conflito"));
+        assert!(error.message.contains("conflict"));
         edit::apply(
             &mut *a,
             &change(Value::Text("bia".into()), Value::Text("carla".into())),
@@ -292,6 +292,6 @@ mod tests {
             &change(Value::Text("ana".into()), Value::Text("bia".into())),
         )
         .unwrap_err();
-        assert!(error.message.contains("esperado exatamente 1"));
+        assert!(error.message.contains("expected exactly 1"));
     }
 }

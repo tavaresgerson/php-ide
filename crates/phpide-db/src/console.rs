@@ -8,63 +8,7 @@ use phpide_core::{Component, ErrorKind, IdeError};
 
 use crate::contracts::{Driver, ExecResult, QueryOptions};
 
-pub fn split_statements(sql: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = sql.chars().peekable();
-    let mut quote = None;
-    while let Some(character) = chars.next() {
-        if let Some(active) = quote {
-            current.push(character);
-            if character == active {
-                if chars.peek() == Some(&active) {
-                    current.push(chars.next().unwrap());
-                } else {
-                    quote = None;
-                }
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => {
-                quote = Some(character);
-                current.push(character);
-            }
-            '-' if chars.peek() == Some(&'-') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        current.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    previous = next;
-                }
-            }
-            ';' => {
-                let statement = current.trim();
-                if !statement.is_empty() {
-                    out.push(statement.to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(character),
-        }
-    }
-    let statement = current.trim();
-    if !statement.is_empty() {
-        out.push(statement.to_string());
-    }
-    out
-}
+pub use crate::statements::split_statements;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
@@ -180,7 +124,7 @@ impl ConsoleSession {
         let summary = match &result {
             Ok(ExecResult::Rows { rows, .. }) => format!("{} linha(s)", rows.len()),
             Ok(ExecResult::Affected { count, message }) => {
-                format!("{count} afetada(s) — {message}")
+                format!("{count} affected — {message}")
             }
             Err(error) => format!("erro: {error}"),
         };
@@ -197,13 +141,16 @@ impl ConsoleSession {
         sql: &str,
         policy: ScriptPolicy,
     ) -> Result<ScriptReport, IdeError> {
-        let statements = split_statements(sql);
+        let statements = split_statements(sql, self.session.kind());
         let transactional = policy.transactional && !statements.is_empty();
         if transactional && !self.session.in_transaction() {
             self.session.begin()?;
         }
-        let implicit_commit_warning = (transactional && self.session.kind() == crate::DriverKind::MySql)
-            .then(|| "MySQL/MariaDB pode fazer commit implícito em DDL; atomicidade não é garantida para esses statements".to_string());
+        let implicit_commit_warning =
+            (transactional && self.session.kind() == crate::DriverKind::MySql).then(|| {
+                "MySQL/MariaDB commits implicitly on DDL; those statements are not atomic"
+                    .to_string()
+            });
         let mut report = ScriptReport {
             statements: Vec::with_capacity(statements.len()),
             transactional,
@@ -221,7 +168,7 @@ impl ConsoleSession {
                     status: ScriptStatementStatus::Skipped,
                     result: None,
                     duration: Duration::ZERO,
-                    error: Some("ignorado após falha anterior".into()),
+                    error: Some("skipped after an earlier failure".into()),
                 });
                 continue;
             }
@@ -332,7 +279,7 @@ impl CancelHandle {
                     Component::Db,
                     "console.wait",
                     ErrorKind::Timeout,
-                    "timeout aguardando execução; cancelamento confirmado",
+                    "timed out waiting for the query; it was cancelled",
                     "ajuste a consulta ou aumente o prazo",
                 )
                 .with_detail(format!("worker finalizado: {outcome:?}")))
@@ -342,7 +289,7 @@ impl CancelHandle {
                 "console.wait",
                 ErrorKind::Other,
                 "worker terminou sem resultado",
-                "verifique o log do driver",
+                "check the driver log",
             )),
         }
     }
@@ -359,8 +306,8 @@ fn cancelled_err() -> IdeError {
         Component::Db,
         "console.cancel",
         ErrorKind::Cancelled,
-        "execução cancelada pelo usuário",
-        "ajuste a consulta e tente de novo",
+        "query cancelled by the user",
+        "edit the query and run it again",
     )
 }
 
@@ -420,17 +367,6 @@ mod tests {
             Value::Int(value) => value,
             _ => panic!("integer"),
         }
-    }
-
-    #[test]
-    fn splits_respecting_quotes_and_comments() {
-        let sql =
-            "select ';' as x; -- comentário; fim\nselect 'it''s;ok'; /* bloco; */ select `a;b`";
-        let statements = split_statements(sql);
-        assert_eq!(statements.len(), 3, "{statements:?}");
-        assert_eq!(statements[1], "select 'it''s;ok'");
-        assert_eq!(statements[2], "select `a;b`");
-        assert!(split_statements("").is_empty());
     }
 
     #[test]

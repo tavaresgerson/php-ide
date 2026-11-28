@@ -60,8 +60,8 @@ pub fn paginate(
             Component::Db,
             "grid.paginate",
             ErrorKind::InvalidInput,
-            format!("paginação inesperada: {other:?}"),
-            "verifique o nome da tabela",
+            format!("unexpected page result: {other:?}"),
+            "check the table name",
         )),
     }
 }
@@ -108,8 +108,8 @@ fn filter_sql(
                 Component::Db,
                 "grid.filter",
                 ErrorKind::InvalidInput,
-                "filtro numérico não finito",
-                "informe um número finito",
+                "numeric filter is not finite",
+                "enter a finite number",
             ))
         }
         Value::Bool(value) => value.to_string(),
@@ -123,8 +123,8 @@ fn filter_sql(
                     Component::Db,
                     "grid.filter",
                     ErrorKind::InvalidInput,
-                    "decimal inválido",
-                    "informe um decimal válido",
+                    "invalid decimal",
+                    "enter a valid decimal",
                 )
             })?,
         Value::Bytes(value) => format!(

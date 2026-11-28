@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use phpide_core::{Component, ErrorKind, IdeError};
-use postgres::types::{FromSql, IsNull, ToSql, Type};
+use postgres::types::{IsNull, ToSql, Type};
 use postgres::{Client, NoTls};
 
 use crate::contracts::*;
@@ -30,22 +30,22 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
     {
         (
             ErrorKind::PermissionDenied,
-            "verifique usuário e senha do data source",
+            "check the data source user and password",
         )
     } else if lower.contains("connection") || lower.contains("connect") || lower.contains("timeout")
     {
         (
             ErrorKind::Io,
-            "verifique host, porta e se o PostgreSQL está aceitando conexões",
+            "check host, port and that PostgreSQL accepts connections",
         )
     } else {
-        (ErrorKind::Other, "verifique o SQL e o estado da conexão")
+        (ErrorKind::Other, "check the SQL and the connection")
     };
     IdeError::new(
         Component::Db,
         operation.to_string(),
         kind,
-        format!("PostgreSQL falhou em {operation}"),
+        format!("PostgreSQL failed in {operation}"),
         action,
     )
     .with_detail(detail)
@@ -98,13 +98,17 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
+/// Binary NUMERIC decoder; checks [`encode_numeric`] in the tests (reads go
+/// through the text format).
+#[cfg(test)]
 #[derive(Debug)]
 struct PgNumeric(String);
 
-impl FromSql<'_> for PgNumeric {
+#[cfg(test)]
+impl postgres::types::FromSql<'_> for PgNumeric {
     fn from_sql(_ty: &Type, raw: &[u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         if raw.len() < 8 {
-            return Err("NUMERIC curto".into());
+            return Err("NUMERIC too short".into());
         }
         let count = i16::from_be_bytes(raw[0..2].try_into()?) as isize;
         let weight = i16::from_be_bytes(raw[2..4].try_into()?) as isize;
@@ -114,7 +118,7 @@ impl FromSql<'_> for PgNumeric {
             return Ok(Self("NaN".into()));
         }
         if raw.len() != 8 + count as usize * 2 {
-            return Err("NUMERIC com tamanho inválido".into());
+            return Err("NUMERIC with an invalid length".into());
         }
         let mut groups = Vec::new();
         for index in 0..count as usize {
@@ -174,7 +178,7 @@ fn encode_numeric(text: &str) -> Result<Vec<u8>, String> {
         .map(|value| (true, value))
         .unwrap_or((false, text));
     if unsigned.contains(['e', 'E']) {
-        return Err("NUMERIC com expoente ainda não é aceito para bind".into());
+        return Err("NUMERIC with an exponent cannot be sent yet".into());
     }
     let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if integer.is_empty()
@@ -182,7 +186,7 @@ fn encode_numeric(text: &str) -> Result<Vec<u8>, String> {
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())
         || fraction.len() > u16::MAX as usize
     {
-        return Err(format!("NUMERIC inválido: {text}"));
+        return Err(format!("invalid NUMERIC: {text}"));
     }
     let combined = format!("{integer}{fraction}");
     let left_pad = (4 - integer.len() % 4) % 4;
@@ -226,6 +230,51 @@ enum PgBind {
     Text(String),
     Bytes(Vec<u8>),
     Decimal(String),
+    Json(String),
+}
+
+/// Parses the date/time texts PostgreSQL itself prints (and ISO 8601 with
+/// `T`), with optional fractional seconds and, for `timestamptz`, an offset
+/// such as `+00`, `-03` or `+05:30`. Values read from the server can be sent
+/// back unchanged.
+mod pg_time {
+    use time::format_description::FormatItem;
+    use time::macros::format_description;
+
+    const DATE: &[FormatItem<'_>] = format_description!("[year]-[month]-[day]");
+    const TIME: &[FormatItem<'_>] =
+        format_description!("[hour]:[minute]:[second][optional [.[subsecond]]]");
+    const DATETIME: &[FormatItem<'_>] = format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]"
+    );
+    const DATETIME_TZ: &[FormatItem<'_>] = format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]][offset_hour sign:mandatory][optional [:[offset_minute]]]"
+    );
+
+    fn normalize(text: &str) -> String {
+        text.trim().replacen('T', " ", 1)
+    }
+
+    pub fn date(text: &str) -> Result<time::Date, time::error::Parse> {
+        time::Date::parse(text.trim(), DATE)
+    }
+
+    pub fn time(text: &str) -> Result<time::Time, time::error::Parse> {
+        time::Time::parse(text.trim(), TIME)
+    }
+
+    pub fn timestamp(text: &str) -> Result<time::PrimitiveDateTime, time::error::Parse> {
+        time::PrimitiveDateTime::parse(&normalize(text), DATETIME)
+    }
+
+    pub fn timestamptz(text: &str) -> Result<time::OffsetDateTime, String> {
+        let text = normalize(text);
+        let text = text
+            .strip_suffix('Z')
+            .map(|t| format!("{t}+00"))
+            .unwrap_or(text);
+        time::OffsetDateTime::parse(&text, DATETIME_TZ).map_err(|error| error.to_string())
+    }
 }
 
 impl ToSql for PgBind {
@@ -240,39 +289,18 @@ impl ToSql for PgBind {
             Self::Int(value) => match *ty {
                 Type::INT2 => (*value as i16).to_sql(ty, out),
                 Type::INT4 => (*value as i32).to_sql(ty, out),
+                Type::OID => u32::try_from(*value)?.to_sql(ty, out),
                 _ => value.to_sql(ty, out),
             },
-            Self::Float(value) => value.to_sql(ty, out),
+            Self::Float(value) => match *ty {
+                Type::FLOAT4 => (*value as f32).to_sql(ty, out),
+                _ => value.to_sql(ty, out),
+            },
             Self::Text(value) => match *ty {
-                Type::DATE => {
-                    let date = time::Date::parse(
-                        value,
-                        &time::macros::format_description!("[year]-[month]-[day]"),
-                    )?;
-                    date.to_sql(ty, out)
-                }
-                Type::TIME => {
-                    let time = time::Time::parse(
-                        value,
-                        &time::macros::format_description!("[hour]:[minute]:[second]"),
-                    )?;
-                    time.to_sql(ty, out)
-                }
-                Type::TIMESTAMP => {
-                    let format = time::macros::format_description!(
-                        "[year]-[month]-[day] [hour]:[minute]:[second]"
-                    );
-                    let timestamp =
-                        time::PrimitiveDateTime::parse(&value.replace('T', " "), format)?;
-                    timestamp.to_sql(ty, out)
-                }
-                Type::TIMESTAMPTZ => {
-                    let timestamp = time::OffsetDateTime::parse(
-                        value,
-                        &time::format_description::well_known::Rfc3339,
-                    )?;
-                    timestamp.to_sql(ty, out)
-                }
+                Type::DATE => pg_time::date(value)?.to_sql(ty, out),
+                Type::TIME => pg_time::time(value)?.to_sql(ty, out),
+                Type::TIMESTAMP => pg_time::timestamp(value)?.to_sql(ty, out),
+                Type::TIMESTAMPTZ => pg_time::timestamptz(value)?.to_sql(ty, out),
                 Type::UUID => {
                     let uuid = uuid::Uuid::parse_str(value)?;
                     uuid.to_sql(ty, out)
@@ -285,6 +313,17 @@ impl ToSql for PgBind {
                 Ok(IsNull::No)
             }
             Self::Decimal(value) => value.to_sql(ty, out),
+            // jsonb's binary format is a version byte (1) followed by the text.
+            Self::Json(value) if *ty == Type::JSONB => {
+                out.extend_from_slice(&[1]);
+                out.extend_from_slice(value.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Json(value) if *ty == Type::JSON => {
+                out.extend_from_slice(value.as_bytes());
+                Ok(IsNull::No)
+            }
+            Self::Json(value) => value.to_sql(ty, out),
         }
     }
 
@@ -307,38 +346,52 @@ fn bind(value: &Value) -> PgBind {
         Value::Date(value) | Value::Time(value) | Value::Timestamp(value) => {
             PgBind::Text(value.clone())
         }
+        Value::Json(value) => PgBind::Json(value.clone()),
     }
 }
 
-fn row_value(row: &postgres::Row, index: usize) -> Result<Value, IdeError> {
-    let ty = row.columns()[index].type_().clone();
-    macro_rules! get {
-        ($rust:ty, $variant:expr) => {
-            row.try_get::<_, Option<$rust>>(index)
-                .map(|value| value.map($variant).unwrap_or(Value::Null))
-                .map_err(|error| db_error("postgresql.value", error))
-        };
+/// Converts one value of a text-format result (what `psql` shows) using the
+/// column type from the prepared statement. Types without a dedicated
+/// [`Value`] variant (arrays, intervals, network addresses, enums, ranges,
+/// geometric types…) stay as the server's text, so no column type can make a
+/// query fail.
+fn text_value(ty: &Type, text: &str) -> Value {
+    let fallback = || Value::Text(text.to_string());
+    match *ty {
+        Type::BOOL => match text {
+            "t" => Value::Bool(true),
+            "f" => Value::Bool(false),
+            _ => fallback(),
+        },
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => {
+            text.parse().map(Value::Int).unwrap_or_else(|_| fallback())
+        }
+        Type::FLOAT4 | Type::FLOAT8 => text
+            .parse()
+            .map(Value::Float)
+            .unwrap_or_else(|_| fallback()),
+        Type::NUMERIC => Value::Decimal(text.to_string()),
+        Type::BYTEA => decode_bytea(text)
+            .map(Value::Bytes)
+            .unwrap_or_else(fallback),
+        Type::DATE => Value::Date(text.to_string()),
+        Type::TIME | Type::TIMETZ => Value::Time(text.to_string()),
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => Value::Timestamp(text.to_string()),
+        Type::JSON | Type::JSONB => Value::Json(text.to_string()),
+        _ => fallback(),
     }
-    match ty {
-        Type::BOOL => get!(bool, Value::Bool),
-        Type::INT2 => get!(i16, |value| Value::Int(value as i64)),
-        Type::INT4 => get!(i32, |value| Value::Int(value as i64)),
-        Type::INT8 => get!(i64, Value::Int),
-        Type::FLOAT4 => get!(f32, |value| Value::Float(value as f64)),
-        Type::FLOAT8 => get!(f64, Value::Float),
-        Type::NUMERIC => get!(PgNumeric, |value| Value::Decimal(value.0)),
-        Type::BYTEA => get!(Vec<u8>, Value::Bytes),
-        Type::DATE => get!(time::Date, |value| Value::Date(value.to_string())),
-        Type::TIME => get!(time::Time, |value| Value::Time(value.to_string())),
-        Type::TIMESTAMP => get!(time::PrimitiveDateTime, |value| Value::Timestamp(
-            value.to_string()
-        )),
-        Type::TIMESTAMPTZ => get!(time::OffsetDateTime, |value| Value::Timestamp(
-            value.to_string()
-        )),
-        Type::UUID => get!(uuid::Uuid, |value| Value::Text(value.to_string())),
-        _ => get!(String, Value::Text),
+}
+
+/// Decodes `bytea` in the hex output format (`\x…`, the default since 9.0).
+fn decode_bytea(text: &str) -> Option<Vec<u8>> {
+    let hex = text.strip_prefix("\\x")?;
+    if hex.len() % 2 != 0 {
+        return None;
     }
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 fn read_statement(sql: &str) -> bool {
@@ -414,15 +467,33 @@ impl DbSession for PostgresSession {
                 .iter()
                 .map(|column| column.name().to_string())
                 .collect::<Vec<_>>();
-            let rows = self
+            let types = statement
+                .columns()
+                .iter()
+                .map(|column| column.type_().clone())
+                .collect::<Vec<_>>();
+            // The prepared statement gives names and types; the rows come in
+            // text format, which every PostgreSQL type has. (Binary decoding
+            // needs a Rust type per column and failed the whole query on
+            // json, arrays, intervals and the like.)
+            let messages = self
                 .client
-                .query(&statement, &[])
+                .simple_query(sql)
                 .map_err(|error| db_error("postgresql.query", error))?;
-            let mut values = Vec::with_capacity(rows.len());
-            for row in &rows {
+            let mut values = Vec::new();
+            for message in messages {
+                let postgres::SimpleQueryMessage::Row(row) = message else {
+                    continue;
+                };
                 values.push(
-                    (0..columns.len())
-                        .map(|index| row_value(row, index))
+                    types
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ty)| match row.try_get(index) {
+                            Ok(Some(text)) => Ok(text_value(ty, text)),
+                            Ok(None) => Ok(Value::Null),
+                            Err(error) => Err(db_error("postgresql.value", error)),
+                        })
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
@@ -496,10 +567,12 @@ impl DbSession for PostgresSession {
         if update.key.is_empty() || update.changes.is_empty() {
             return Err(db_error(
                 "postgresql.update",
-                "chave e mudanças são obrigatórias",
+                "a key and at least one change are required",
             ));
         }
-        let table = crate::grid::quote_ident(self.kind(), &update.table);
+        let quote = |name: &str| crate::grid::quote_ident(DriverKind::PostgreSql, name);
+        let table = quote(&update.table);
+        // SET: one parameter per changed column.
         let mut params: Vec<PgBind> = update
             .changes
             .iter()
@@ -508,36 +581,72 @@ impl DbSession for PostgresSession {
         let sets = update
             .changes
             .iter()
-            .enumerate()
-            .map(|(index, change)| {
-                format!(
-                    "{} = ${}",
-                    crate::grid::quote_ident(self.kind(), &change.column),
-                    index + 1
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut conditions = Vec::new();
-        let mut append = |column: &str, value: &Value| {
-            let quoted = crate::grid::quote_ident(self.kind(), column);
-            if value.is_null() {
-                conditions.push(format!("{quoted} IS NULL"));
-            } else {
-                params.push(bind(value));
-                conditions.push(format!("{quoted} = ${}", params.len()));
+            .map(|change| quote(&change.column))
+            .collect::<Vec<_>>();
+        // WHERE: key columns, then the old value of each changed column
+        // (optimistic concurrency). Text and JSON values are the server's own
+        // text output, so they are compared as text: that also works for
+        // types without an `=` operator (json, point, xml).
+        let mut conditions: Vec<(String, Option<usize>)> = Vec::new();
+        let olds = update
+            .key
+            .iter()
+            .map(|(column, value)| (column, value))
+            .chain(
+                update
+                    .changes
+                    .iter()
+                    .map(|change| (&change.column, &change.old)),
+            );
+        for (column, value) in olds {
+            let quoted = quote(column);
+            match value {
+                Value::Null => conditions.push((format!("{quoted} IS NULL"), None)),
+                Value::Text(text) | Value::Json(text) => {
+                    params.push(PgBind::Text(text.clone()));
+                    conditions.push((format!("{quoted}::text ="), Some(params.len())));
+                }
+                other => {
+                    params.push(bind(other));
+                    conditions.push((format!("{quoted} ="), Some(params.len())));
+                }
             }
+        }
+        let render = |casts: &[Option<String>]| {
+            let placeholder = |index: usize| match &casts[index - 1] {
+                Some(ty) => format!("${index}::text::{ty}"),
+                None => format!("${index}"),
+            };
+            let sets = sets
+                .iter()
+                .enumerate()
+                .map(|(index, column)| format!("{column} = {}", placeholder(index + 1)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let conditions = conditions
+                .iter()
+                .map(|(condition, param)| match param {
+                    Some(index) => format!("{condition} {}", placeholder(*index)),
+                    None => condition.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!("UPDATE {table} SET {sets} WHERE {conditions}")
         };
-        for (column, value) in &update.key {
-            append(column, value);
+        // Ask the server the type of each parameter. A text value going into
+        // a column whose binary format is not text (arrays, intervals, enums,
+        // inet…) is converted by the server instead: `$n::text::type`.
+        let mut casts = vec![None; params.len()];
+        let statement = self
+            .client
+            .prepare(&render(&casts))
+            .map_err(|error| db_error("postgresql.update", error))?;
+        for (index, (param, ty)) in params.iter().zip(statement.params()).enumerate() {
+            if matches!(param, PgBind::Text(_) | PgBind::Json(_)) && !binds_text(ty) {
+                casts[index] = Some(format!("{}.{}", quote(ty.schema()), quote(ty.name())));
+            }
         }
-        for change in &update.changes {
-            append(&change.column, &change.old);
-        }
-        let sql = format!(
-            "UPDATE {table} SET {sets} WHERE {}",
-            conditions.join(" AND ")
-        );
+        let sql = render(&casts);
         let refs = params
             .iter()
             .map(|param| param as &(dyn ToSql + Sync))
@@ -548,9 +657,69 @@ impl DbSession for PostgresSession {
     }
 }
 
+/// Types that [`PgBind::Text`]/[`PgBind::Json`] can encode directly.
+fn binds_text(ty: &Type) -> bool {
+    matches!(
+        *ty,
+        Type::TEXT
+            | Type::VARCHAR
+            | Type::BPCHAR
+            | Type::NAME
+            | Type::UNKNOWN
+            | Type::JSON
+            | Type::JSONB
+            | Type::DATE
+            | Type::TIME
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::UUID
+    ) || matches!(ty.name(), "citext" | "ltree" | "lquery" | "ltxtquery")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use postgres::types::FromSql;
+
+    #[test]
+    fn text_values_follow_the_column_type() {
+        assert_eq!(text_value(&Type::BOOL, "t"), Value::Bool(true));
+        assert_eq!(text_value(&Type::INT8, "-42"), Value::Int(-42));
+        assert_eq!(text_value(&Type::FLOAT8, "NaN").display(), "NaN");
+        assert_eq!(
+            text_value(&Type::NUMERIC, "12.3400"),
+            Value::Decimal("12.3400".into())
+        );
+        assert_eq!(
+            text_value(&Type::BYTEA, "\\xcafe"),
+            Value::Bytes(vec![0xCA, 0xFE])
+        );
+        assert_eq!(
+            text_value(&Type::JSONB, "{\"a\": 1}"),
+            Value::Json("{\"a\": 1}".into())
+        );
+        assert_eq!(
+            text_value(&Type::INT4_ARRAY, "{1,2}"),
+            Value::Text("{1,2}".into())
+        );
+        assert_eq!(decode_bytea("\\xabc"), None, "odd length");
+    }
+
+    #[test]
+    fn server_time_texts_parse_back() {
+        assert!(pg_time::date("2024-02-29").is_ok());
+        assert!(pg_time::time("10:20:30.123456").is_ok());
+        assert!(pg_time::timestamp("2024-01-01 10:00:00").is_ok());
+        assert!(pg_time::timestamp("2024-01-01T10:00:00.5").is_ok());
+        for text in [
+            "2024-01-01 10:00:00+00",
+            "2024-01-01 10:00:00.123-03",
+            "2024-01-01 10:00:00+05:30",
+            "2024-01-01T10:00:00Z",
+        ] {
+            assert!(pg_time::timestamptz(text).is_ok(), "{text}");
+        }
+    }
 
     #[test]
     fn numeric_binary_roundtrip_preserves_decimal() {
@@ -587,7 +756,7 @@ mod tests {
     #[test]
     fn real_postgres_contract_when_fixture_is_configured() {
         let Ok(url) = std::env::var("PHPIDE_TEST_POSTGRES_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_POSTGRES_URL ausente; driver real não verificado");
+            eprintln!("BLOCKED: PHPIDE_TEST_POSTGRES_URL missing; real driver not checked");
             return;
         };
         let driver = PostgresDriver;
@@ -695,5 +864,143 @@ mod tests {
             .any(|table| table.name == "phpide_ddl_gate"));
         b.execute("DROP TABLE phpide_gate", &QueryOptions::default())
             .unwrap();
+    }
+
+    #[test]
+    fn real_postgres_reads_and_edits_every_type_when_fixture_is_configured() {
+        let Ok(url) = std::env::var("PHPIDE_TEST_POSTGRES_URL") else {
+            eprintln!("BLOCKED: PHPIDE_TEST_POSTGRES_URL missing; real driver not checked");
+            return;
+        };
+        let mut s = PostgresDriver.connect(&url).unwrap();
+        let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+            s.execute(sql, &QueryOptions::default())
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+        };
+        run(&mut s, "DROP TABLE IF EXISTS phpide_types");
+        run(&mut s, "DROP TYPE IF EXISTS phpide_mood");
+        run(&mut s, "CREATE TYPE phpide_mood AS ENUM ('ok', 'sad')");
+        run(
+            &mut s,
+            "CREATE TABLE phpide_types (id INTEGER PRIMARY KEY, doc JSON, docb JSONB, \
+             tags TEXT[], ids INT[], span INTERVAL, addr INET, mood phpide_mood, \
+             uid UUID, at TIMESTAMPTZ, local TIMESTAMP, day DATE, price MONEY, \
+             flags BIT(4), place POINT, xmldoc XML, ok BOOLEAN, raw BYTEA)",
+        );
+        run(
+            &mut s,
+            "INSERT INTO phpide_types VALUES (1, '{\"a\": 1}', '{\"b\": [1, 2]}', \
+             '{x,y}', '{1,2,3}', '1 day 02:00', '10.0.0.1/8', 'ok', \
+             'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2024-01-01 10:00:00.5+00', \
+             '2024-01-01 10:00:00', '2024-02-29', 12.5, B'1010', '(1,2)', '<a/>', true, '\\xcafe'), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+        );
+        let ExecResult::Rows { columns, rows, .. } =
+            run(&mut s, "SELECT * FROM phpide_types ORDER BY id")
+        else {
+            panic!("rows")
+        };
+        assert_eq!(columns.len(), 18);
+        let row = &rows[0];
+        assert_eq!(row[1], Value::Json("{\"a\": 1}".into()));
+        assert_eq!(row[2], Value::Json("{\"b\": [1, 2]}".into()));
+        assert_eq!(row[3], Value::Text("{x,y}".into()));
+        assert_eq!(row[4], Value::Text("{1,2,3}".into()));
+        assert_eq!(row[5], Value::Text("1 day 02:00:00".into()));
+        assert_eq!(row[6], Value::Text("10.0.0.1/8".into()));
+        assert_eq!(row[7], Value::Text("ok".into()));
+        assert_eq!(
+            row[8],
+            Value::Text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())
+        );
+        assert!(matches!(row[9], Value::Timestamp(_)), "{:?}", row[9]);
+        assert_eq!(row[10], Value::Timestamp("2024-01-01 10:00:00".into()));
+        assert_eq!(row[11], Value::Date("2024-02-29".into()));
+        assert_eq!(row[16], Value::Bool(true));
+        assert_eq!(row[17], Value::Bytes(vec![0xCA, 0xFE]));
+        assert!(rows[1][1..].iter().all(Value::is_null), "{:?}", rows[1]);
+
+        // Values read back from the server go back unchanged in an edit.
+        let edit = |column: &str, old: Value, new: Value| RowUpdate {
+            table: "phpide_types".into(),
+            key: vec![("id".into(), Value::Int(1))],
+            changes: vec![ColumnUpdate {
+                column: column.into(),
+                old,
+                new,
+            }],
+        };
+        let at = row[9].clone();
+        let Value::Timestamp(at_text) = &at else {
+            unreachable!()
+        };
+        let later = Value::Timestamp(at_text.replace("10:00:00", "11:00:00"));
+        assert_eq!(s.update_row(&edit("at", at, later)).unwrap(), 1);
+        assert_eq!(
+            s.update_row(&edit(
+                "local",
+                row[10].clone(),
+                Value::Timestamp("2024-01-02T08:30:00".into())
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.update_row(&edit(
+                "docb",
+                row[2].clone(),
+                Value::Json("{\"b\": [3]}".into())
+            ))
+            .unwrap(),
+            1
+        );
+        // Types the server converts from text, and types without `=`.
+        for (index, column, new) in [
+            (1, "doc", Value::Json("{\"a\": 2}".into())),
+            (3, "tags", Value::Text("{z}".into())),
+            (5, "span", Value::Text("3 hours".into())),
+            (7, "mood", Value::Text("sad".into())),
+            (14, "place", Value::Text("(3,4)".into())),
+            (15, "xmldoc", Value::Text("<b/>".into())),
+        ] {
+            assert_eq!(
+                s.update_row(&edit(column, row[index].clone(), new))
+                    .unwrap(),
+                1,
+                "{column}"
+            );
+        }
+        // The old value is still checked: a stale one changes nothing.
+        assert_eq!(
+            s.update_row(&edit(
+                "tags",
+                Value::Text("{x,y}".into()),
+                Value::Text("{w}".into())
+            ))
+            .unwrap(),
+            0
+        );
+        let ExecResult::Rows { rows, .. } = run(
+            &mut s,
+            "SELECT at, local, docb, doc, tags, span, mood, place, xmldoc \
+             FROM phpide_types WHERE id = 1",
+        ) else {
+            panic!("rows")
+        };
+        assert!(
+            rows[0][0].display().contains("11:00:00"),
+            "{:?}",
+            rows[0][0]
+        );
+        assert_eq!(rows[0][1], Value::Timestamp("2024-01-02 08:30:00".into()));
+        assert_eq!(rows[0][2], Value::Json("{\"b\": [3]}".into()));
+        assert_eq!(rows[0][3], Value::Json("{\"a\": 2}".into()));
+        assert_eq!(rows[0][4], Value::Text("{z}".into()));
+        assert_eq!(rows[0][5], Value::Text("03:00:00".into()));
+        assert_eq!(rows[0][6], Value::Text("sad".into()));
+        assert_eq!(rows[0][7], Value::Text("(3,4)".into()));
+        assert_eq!(rows[0][8], Value::Text("<b/>".into()));
+        run(&mut s, "DROP TABLE phpide_types");
+        run(&mut s, "DROP TYPE phpide_mood");
     }
 }

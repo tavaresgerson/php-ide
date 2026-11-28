@@ -168,7 +168,7 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, BTreeMap<String, String>), Id
             phpide_core::Component::Db,
             "db.parse_url",
             phpide_core::ErrorKind::InvalidInput,
-            format!("driver desconhecido: {scheme}"),
+            format!("unknown driver: {scheme}"),
             "use sqlite, fake, postgresql ou mysql",
         )
     })?;

@@ -57,7 +57,7 @@ impl SecretStore for KeyringStore {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 io_err(
                     "secret-tool stdin",
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin indisponível"),
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin unavailable"),
                 )
             })?;
             stdin
@@ -74,8 +74,8 @@ impl SecretStore for KeyringStore {
                 Component::Db,
                 "secret-tool store",
                 ErrorKind::Other,
-                "keyring recusou a gravação do segredo",
-                "desbloqueie o keyring e tente novamente; o segredo não foi confirmado como salvo",
+                "the keyring refused to store the secret",
+                "unlock the keyring and try again; the secret was not confirmed as saved",
             )
             .with_detail(format!(
                 "status={:?}, stderr={}",
@@ -90,20 +90,26 @@ impl SecretStore for KeyringStore {
             .command("lookup", key)
             .output()
             .map_err(|error| io_err("secret-tool lookup", error))?;
+        // `secret-tool lookup` exits with 1 and prints nothing when there is
+        // no such secret: that is "no secret", not a keyring failure.
+        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+            return Ok(None);
+        }
         if !output.status.success() {
             return Err(IdeError::new(
                 Component::Db,
                 "secret-tool lookup",
                 ErrorKind::Other,
-                "falha ao consultar o keyring",
-                "desbloqueie o keyring ou configure a credencial novamente",
+                "could not read from the keyring",
+                "unlock the keyring or enter the credential again",
             )
             .with_detail(String::from_utf8_lossy(&output.stderr)));
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_string()
-            .into())
+        // Spaces can be part of a password: only a final newline is dropped.
+        let secret = String::from_utf8_lossy(&output.stdout);
+        Ok(Some(
+            secret.strip_suffix('\n').unwrap_or(&secret).to_string(),
+        ))
     }
 
     fn delete(&mut self, key: &str) -> Result<(), IdeError> {
@@ -118,8 +124,8 @@ impl SecretStore for KeyringStore {
                 Component::Db,
                 "secret-tool clear",
                 ErrorKind::Other,
-                "keyring recusou a remoção do segredo",
-                "verifique o estado do keyring",
+                "the keyring refused to delete the secret",
+                "check the keyring",
             )
             .with_detail(String::from_utf8_lossy(&output.stderr)))
         }
@@ -139,14 +145,14 @@ impl FileKeyring {
     pub fn open_at(path: PathBuf) -> Result<Self, IdeError> {
         let dir = path.parent().ok_or_else(|| {
             io_err(
-                "segredos path",
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "caminho sem diretório"),
+                "secrets path",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path without a directory"),
             )
         })?;
-        std::fs::create_dir_all(dir).map_err(|error| io_err("segredos mkdir", error))?;
+        std::fs::create_dir_all(dir).map_err(|error| io_err("secrets mkdir", error))?;
         let map = if path.exists() {
             let json =
-                std::fs::read_to_string(&path).map_err(|error| io_err("segredos read", error))?;
+                std::fs::read_to_string(&path).map_err(|error| io_err("secrets read", error))?;
             match serde_json::from_str(&json) {
                 Ok(map) => map,
                 Err(error) => {
@@ -154,10 +160,10 @@ impl FileKeyring {
                     let _ = std::fs::copy(&path, backup);
                     return Err(IdeError::new(
                         Component::Db,
-                        "segredos parse",
+                        "secrets parse",
                         ErrorKind::InvalidConfig,
-                        "armazenamento local de segredos contém JSON inválido",
-                        "revise o arquivo preservado e autorize sua recriação; nada foi sobrescrito",
+                        "the local secret store has invalid JSON",
+                        "check the kept copy and allow the file to be recreated; nothing was overwritten",
                     )
                     .with_detail(error.to_string()));
                 }
@@ -165,7 +171,7 @@ impl FileKeyring {
         } else {
             BTreeMap::new()
         };
-        set_0600(&path).map_err(|error| io_err("segredos chmod", error))?;
+        set_0600(&path).map_err(|error| io_err("secrets chmod", error))?;
         Ok(Self { path, map })
     }
 
@@ -173,22 +179,22 @@ impl FileKeyring {
         let json = serde_json::to_vec(&self.map).map_err(|error| {
             IdeError::new(
                 Component::Db,
-                "segredos serialize",
+                "secrets serialize",
                 ErrorKind::Other,
-                "falha ao serializar segredos",
-                "tente novamente sem alterar o armazenamento anterior",
+                "could not serialize the secrets",
+                "try again; the previous store was not changed",
             )
             .with_detail(error.to_string())
         })?;
         phpide_core::fsutil::write_atomic(&self.path, &json)
-            .map_err(|error| io_err("segredos persist", error))?;
-        set_0600(&self.path).map_err(|error| io_err("segredos chmod", error))
+            .map_err(|error| io_err("secrets persist", error))?;
+        set_0600(&self.path).map_err(|error| io_err("secrets chmod", error))
     }
 }
 
 impl SecretStore for FileKeyring {
     fn backend_name(&self) -> &'static str {
-        "arquivo-local (0600, fallback explícito)"
+        "local file (0600, explicit fallback)"
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<(), IdeError> {
@@ -236,7 +242,7 @@ impl SessionOnly {
 
 impl SecretStore for SessionOnly {
     fn backend_name(&self) -> &'static str {
-        "session-only (segredos NÃO serão persistidos)"
+        "session only (secrets are NOT saved)"
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<(), IdeError> {
@@ -277,8 +283,8 @@ fn data_dir() -> Result<PathBuf, IdeError> {
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| {
             io_err(
-                "segredos data_dir",
-                std::io::Error::new(std::io::ErrorKind::NotFound, "HOME/XDG_DATA_HOME ausentes"),
+                "secrets data_dir",
+                std::io::Error::new(std::io::ErrorKind::NotFound, "HOME/XDG_DATA_HOME not set"),
             )
         })?;
     Ok(base.join("phpide"))
@@ -310,8 +316,8 @@ fn io_err(operation: &str, error: std::io::Error) -> IdeError {
         Component::Db,
         operation.to_string(),
         kind,
-        format!("falha de E/S em {operation}"),
-        "verifique permissões e espaço do armazenamento de segredos",
+        format!("I/O error in {operation}"),
+        "check permissions and free space of the secret store",
     )
     .with_detail(error.to_string())
 }
@@ -361,9 +367,8 @@ impl Serialize for DataSource {
             #[serde(skip_serializing_if = "Option::is_none")]
             secret_ref: &'a Option<String>,
         }
-        let kind = DriverKind::from_name(&self.driver).ok_or_else(|| {
-            serde::ser::Error::custom(format!("driver desconhecido: {}", self.driver))
-        })?;
+        let kind = DriverKind::from_name(&self.driver)
+            .ok_or_else(|| serde::ser::Error::custom(format!("unknown driver: {}", self.driver)))?;
         validate_url_without_credentials(kind, &self.url).map_err(serde::ser::Error::custom)?;
         SafeDataSource {
             id: &self.id,
@@ -387,8 +392,8 @@ fn validate_url_without_credentials(kind: DriverKind, url: &str) -> Result<(), I
             Component::Db,
             "datasource.credentials",
             ErrorKind::InvalidInput,
-            "URL com credenciais não é permitida",
-            "remova user/password da URL e configure secret_ref no armazenamento seguro",
+            "credentials are not allowed in the URL",
+            "remove user/password from the URL and store them as a secret",
         ))
     } else {
         Ok(())
@@ -401,8 +406,8 @@ pub fn resolve_url(ds: &DataSource, secrets: &dyn SecretStore) -> Result<String,
             Component::Db,
             "datasource.driver",
             ErrorKind::InvalidInput,
-            "driver desconhecido",
-            "selecione um driver suportado",
+            "unknown driver",
+            "choose a supported driver",
         )
     })?;
     validate_url_without_credentials(kind, &ds.url)?;
@@ -414,17 +419,41 @@ pub fn resolve_url(ds: &DataSource, secrets: &dyn SecretStore) -> Result<String,
                     Component::Db,
                     "datasource.resolve",
                     ErrorKind::NotFound,
-                    format!("segredo ausente para '{}'", ds.name),
-                    "configure a credencial novamente em Settings",
+                    format!("no stored credential for '{}'", ds.name),
+                    "enter the credential again in the data source settings",
                 )
             })?;
+            // The secret holds "user:password" (split at the first ':', so the
+            // password may contain ':'). Both parts are percent-encoded: a
+            // password with '@', '/', '#' or '%' must not change the URL.
+            let (user, password) = credential
+                .split_once(':')
+                .unwrap_or((credential.as_str(), ""));
+            let userinfo = if password.is_empty() {
+                percent_encode(user)
+            } else {
+                format!("{}:{}", percent_encode(user), percent_encode(password))
+            };
             if let Some((scheme, rest)) = ds.url.split_once("://") {
-                Ok(format!("{scheme}://{credential}@{rest}"))
+                Ok(format!("{scheme}://{userinfo}@{rest}"))
             } else {
                 Ok(ds.url.clone())
             }
         }
     }
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 pub fn redact(ds: &DataSource) -> String {
@@ -489,8 +518,8 @@ impl DataSourceStore {
                 Component::Db,
                 "datasources reload",
                 ErrorKind::InvalidConfig,
-                "configuração de data sources inválida; gravação bloqueada",
-                "corrija o arquivo manualmente antes de salvar",
+                "invalid data source settings; saving is blocked",
+                "fix the file by hand before saving",
             )
             .with_detail(error.clone()));
         }
@@ -500,8 +529,8 @@ impl DataSourceStore {
                     Component::Db,
                     "datasources parse",
                     ErrorKind::InvalidConfig,
-                    "data sources contém JSON inválido",
-                    "corrija o arquivo antes de salvar; nada foi substituído",
+                    "the data source file has invalid JSON",
+                    "fix the file before saving; nothing was replaced",
                 )
                 .with_detail(error.to_string())
             }),
@@ -516,8 +545,8 @@ impl DataSourceStore {
                 Component::Db,
                 "datasource.driver",
                 ErrorKind::InvalidInput,
-                "driver desconhecido",
-                "selecione um driver suportado",
+                "unknown driver",
+                "choose a supported driver",
             )
         })?;
         validate_url_without_credentials(kind, &ds.url)?;
@@ -551,8 +580,8 @@ impl DataSourceStore {
                 Component::Db,
                 "datasources serialize",
                 ErrorKind::InvalidInput,
-                "data source inseguro ou inválido",
-                "remova credenciais da URL e tente novamente",
+                "unsafe or invalid data source",
+                "remove the credentials from the URL and try again",
             )
             .with_detail(error.to_string())
         })?;
@@ -668,20 +697,75 @@ mod tests {
         assert_eq!(store.get("x").unwrap(), None);
     }
 
+    /// Writes a fake `secret-tool` and waits until it can run. Executing a
+    /// file right after writing it fails with "Text file busy" when another
+    /// test thread forks while the file is still open for writing.
+    #[cfg(unix)]
+    fn fake_secret_tool(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("secret-tool");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&program)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Err(error) if error.raw_os_error() == Some(libc_etxtbsy()) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => return program,
+            }
+        }
+        panic!("{} stayed busy", program.display());
+    }
+
+    #[cfg(unix)]
+    const fn libc_etxtbsy() -> i32 {
+        26 // ETXTBSY on Linux and the BSDs
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_missing_secret_is_none_and_spaces_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        // Like libsecret's secret-tool: nothing printed and exit 1 when the
+        // attribute has no secret; the raw secret (no newline) otherwise.
+        let program = fake_secret_tool(
+            dir.path(),
+            "#!/bin/sh\nif [ \"$3\" = present ]; then printf ' u:p w '; exit 0; fi\nexit 1\n",
+        );
+        let store = KeyringStore::with_program(program);
+        assert_eq!(store.get("absent").unwrap(), None);
+        assert_eq!(store.get("present").unwrap().as_deref(), Some(" u:p w "));
+    }
+
+    #[test]
+    fn credentials_are_percent_encoded_in_the_url() {
+        let mut ds =
+            DataSource::new("pg", DriverKind::PostgreSql, "postgresql://db:5432/app").unwrap();
+        ds.secret_ref = Some("k".into());
+        let mut secrets = MemSecrets::default();
+        secrets.set("k", "us er:p@ss/w#rd%:x").unwrap();
+        assert_eq!(
+            resolve_url(&ds, &secrets).unwrap(),
+            "postgresql://us%20er:p%40ss%2Fw%23rd%25%3Ax@db:5432/app"
+        );
+        secrets.set("k", "only-user").unwrap();
+        assert_eq!(
+            resolve_url(&ds, &secrets).unwrap(),
+            "postgresql://only-user@db:5432/app"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn keyring_checks_exit_status_and_waits() {
         let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("secret-tool");
-        std::fs::write(
-            &program,
+        let program = fake_secret_tool(
+            dir.path(),
             "#!/bin/sh\ncat >/dev/null\necho 'backend recusou' >&2\nexit 7\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let mut store = KeyringStore::with_program(program);
         let error = store.set("key", "value").unwrap_err();
         assert!(error.detail.unwrap().contains("backend recusou"));
@@ -716,6 +800,6 @@ mod tests {
             ErrorKind::NotFound
         );
         let session = SessionOnly::default();
-        assert!(session.backend_name().contains("NÃO"));
+        assert!(session.backend_name().contains("NOT"));
     }
 }

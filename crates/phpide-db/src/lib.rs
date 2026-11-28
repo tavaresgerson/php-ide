@@ -9,6 +9,7 @@ pub mod contracts;
 pub mod edit;
 pub mod grid;
 pub mod secrets;
+pub mod statements;
 pub mod value;
 
 pub mod drivers {
@@ -19,11 +20,12 @@ pub mod drivers {
     pub mod sqlite;
 }
 
-pub use console::{split_statements, ConsoleSession, History};
+pub use console::{ConsoleSession, History};
 pub use contracts::*;
 pub use edit::{preview_dml, PendingChanges};
 pub use grid::{paginate, GridPage};
 pub use secrets::{DataSource, DataSourceStore};
+pub use statements::{split_statements, statement_at, statement_ranges};
 pub use value::Value;
 
 #[cfg(test)]
@@ -61,7 +63,10 @@ mod tests {
         assert!(users.columns[1].nullable);
 
         // Console (DB-004-03) com identificação de statements (DB-004-02).
-        let stmts = split_statements("select id from users; select name from users;");
+        let stmts = split_statements(
+            "select id from users; select name from users;",
+            DriverKind::Sqlite,
+        );
         assert_eq!(stmts.len(), 2);
         let mut session = ConsoleSession::new(s);
         let r = session
@@ -184,7 +189,7 @@ mod tests {
             new: Value::Text("x".into()),
         });
         let err = edit::apply(&mut *s, &p3).unwrap_err();
-        assert!(err.message.contains("conflito"), "{err:?}");
+        assert!(err.message.contains("conflict"), "{err:?}");
     }
 
     #[test]
@@ -225,7 +230,7 @@ mod tests {
             &change(Value::Text("ana".into()), Value::Text("carla".into())),
         )
         .unwrap_err();
-        assert!(error.message.contains("conflito"));
+        assert!(error.message.contains("conflict"));
         let ExecResult::Rows { rows, .. } = b
             .execute(
                 "SELECT name FROM users WHERE id = 1",
@@ -286,7 +291,7 @@ mod tests {
             new: Value::Text("y".into()),
         });
         let error = edit::apply(&mut *session, &pending).unwrap_err();
-        assert!(error.message.contains("esperado exatamente 1"));
+        assert!(error.message.contains("expected exactly 1"));
         let ExecResult::Rows { rows, .. } = session
             .execute("SELECT value FROM pairs", &QueryOptions::default())
             .unwrap()
@@ -313,6 +318,79 @@ mod tests {
             });
         }
         assert_eq!(edit::apply(&mut *session, &pending).unwrap(), 1);
+    }
+
+    /// A password with URL characters reaches the server intact through the
+    /// data source → secret → URL path the UI uses.
+    #[test]
+    fn real_servers_accept_passwords_with_url_characters_when_configured() {
+        const PASSWORD: &str = "p@ss/w#rd%:x ?";
+        #[derive(Default)]
+        struct Mem(std::collections::BTreeMap<String, String>);
+        impl secrets::SecretStore for Mem {
+            fn backend_name(&self) -> &'static str {
+                "mem"
+            }
+            fn set(&mut self, key: &str, value: &str) -> Result<(), phpide_core::IdeError> {
+                self.0.insert(key.into(), value.into());
+                Ok(())
+            }
+            fn get(&self, key: &str) -> Result<Option<String>, phpide_core::IdeError> {
+                Ok(self.0.get(key).cloned())
+            }
+            fn delete(&mut self, key: &str) -> Result<(), phpide_core::IdeError> {
+                self.0.remove(key);
+                Ok(())
+            }
+        }
+        let fixtures = [
+            (
+                "PHPIDE_TEST_POSTGRES_URL",
+                DriverKind::PostgreSql,
+                vec![
+                    "DROP ROLE IF EXISTS phpide_enc".to_string(),
+                    format!("CREATE ROLE phpide_enc LOGIN PASSWORD '{PASSWORD}'"),
+                ],
+                "DROP ROLE phpide_enc",
+            ),
+            (
+                "PHPIDE_TEST_MYSQL_URL",
+                DriverKind::MySql,
+                vec![
+                    "DROP USER IF EXISTS 'phpide_enc'@'%'".to_string(),
+                    format!("CREATE USER 'phpide_enc'@'%' IDENTIFIED BY '{PASSWORD}'"),
+                    "GRANT ALL ON phpide.* TO 'phpide_enc'@'%'".to_string(),
+                ],
+                "DROP USER 'phpide_enc'@'%'",
+            ),
+        ];
+        let mut checked = 0;
+        for (variable, kind, setup, cleanup) in fixtures {
+            let Ok(admin_url) = std::env::var(variable) else {
+                eprintln!("BLOCKED: {variable} missing; credential encoding not checked");
+                continue;
+            };
+            let driver = drivers::remote::driver_for(&admin_url).unwrap();
+            let mut admin = driver.connect(&admin_url).unwrap();
+            for sql in &setup {
+                admin.execute(sql, &QueryOptions::default()).unwrap();
+            }
+            // Same URL without the credentials, as stored in datasources.json.
+            let (scheme, rest) = admin_url.split_once("://").unwrap();
+            let host = rest.split_once('@').map(|(_, host)| host).unwrap_or(rest);
+            let mut ds = DataSource::new("enc", kind, &format!("{scheme}://{host}")).unwrap();
+            ds.secret_ref = Some("enc".into());
+            let mut store = Mem::default();
+            secrets::SecretStore::set(&mut store, "enc", &format!("phpide_enc:{PASSWORD}"))
+                .unwrap();
+            let url = secrets::resolve_url(&ds, &store).unwrap();
+            let result = driver.test(&url);
+            admin.execute(cleanup, &QueryOptions::default()).unwrap();
+            let version = result.unwrap_or_else(|error| panic!("{variable}: {error:?}"));
+            assert!(!version.is_empty());
+            checked += 1;
+        }
+        eprintln!("credential encoding checked on {checked} server(s)");
     }
 
     #[test]

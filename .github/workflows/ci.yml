@@ -70,6 +70,54 @@ jobs:
           path: target/snapshots/
           if-no-files-found: ignore
 
+  database:
+    # Real PostgreSQL and MySQL for the phpide-db drivers and the Database
+    # controller. Without these URLs the tests print "BLOCKED" and return, so
+    # until now the two network drivers were never exercised in CI.
+    # Phase 14 (2.x): not yet a dependency of `package`.
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: gate
+          POSTGRES_DB: phpide
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: phpide
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      # The tests derive a wrong-password URL from these: "gate@" (PostgreSQL)
+      # and "root@" (MySQL) must stay in them.
+      PHPIDE_TEST_POSTGRES_URL: postgresql://postgres:gate@localhost:5432/phpide
+      PHPIDE_TEST_MYSQL_URL: mysql://root@127.0.0.1:3306/phpide
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Drivers (phpide-db) against real servers
+        shell: bash
+        run: cargo test -p phpide-db --locked -- --nocapture 2>&1 | tee db.log
+      - name: Database controller (phpide-ui) against real servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked controller_flow -- --nocapture 2>&1 | tee -a db.log
+      - name: No test skipped for lack of a database
+        shell: bash
+        run: |
+          if grep -n BLOCKED db.log; then
+            echo "::error::a database test was skipped (BLOCKED)"
+            exit 1
+          fi
+
   package:
     needs: [lint, test]
     runs-on: ubuntu-22.04 # oldest supported glibc for the binary

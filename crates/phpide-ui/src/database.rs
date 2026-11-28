@@ -244,6 +244,13 @@ impl DatabaseState {
         self.running = false;
     }
 
+    /// SQL dialect of the selected data source (statement splitting).
+    fn dialect(&self) -> DriverKind {
+        self.selected_source()
+            .and_then(|source| DriverKind::from_name(&source.driver))
+            .unwrap_or(DriverKind::Sqlite)
+    }
+
     fn selected_source(&self) -> Option<DataSource> {
         self.store
             .list
@@ -403,7 +410,9 @@ impl DatabaseState {
         if sql.trim().is_empty() {
             return;
         }
-        if !is_read_only(&sql) && self.confirm_destructive.as_deref() != Some(sql.as_str()) {
+        if !is_read_only(&sql, self.dialect())
+            && self.confirm_destructive.as_deref() != Some(sql.as_str())
+        {
             self.confirm_destructive = Some(sql);
             return;
         }
@@ -628,8 +637,8 @@ impl Drop for DatabaseState {
     }
 }
 
-fn is_read_only(sql: &str) -> bool {
-    split_statements(sql).iter().all(|statement| {
+fn is_read_only(sql: &str, kind: DriverKind) -> bool {
+    split_statements(sql, kind).iter().all(|statement| {
         let normalized = statement.trim_start().to_ascii_lowercase();
         [
             "select", "with", "pragma", "explain", "show", "describe", "values",
@@ -662,63 +671,22 @@ fn parse_edited_value(old: &Value, text: &str) -> Value {
         Value::Date(_) => Value::Date(text.into()),
         Value::Time(_) => Value::Time(text.into()),
         Value::Timestamp(_) => Value::Timestamp(text.into()),
-        Value::Null | Value::Text(_) => text
-            .parse::<i64>()
-            .map(Value::Int)
-            .unwrap_or_else(|_| Value::Text(text.into())),
+        Value::Json(_) => Value::Json(text.into()),
+        // Text stays text (a text column edited to "42" is still text); for a
+        // NULL the column type is unknown here, and every driver converts
+        // text to the column type (PostgreSQL through `$n::text::type`).
+        Value::Null | Value::Text(_) => Value::Text(text.into()),
     }
 }
 
-fn statement_ranges(sql: &str) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    let mut quote = None;
-    let mut index = 0;
-    while index < chars.len() {
-        let character = chars[index];
-        if let Some(active) = quote {
-            if character == active {
-                if chars.get(index + 1) == Some(&active) {
-                    index += 1;
-                } else {
-                    quote = None;
-                }
-            }
-        } else {
-            match character {
-                '\'' | '"' | '`' => quote = Some(character),
-                ';' => {
-                    push_statement_range(&chars, start, index, &mut ranges);
-                    start = index + 1;
-                }
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    push_statement_range(&chars, start, chars.len(), &mut ranges);
-    ranges
-}
-
-fn push_statement_range(
-    chars: &[char],
-    start: usize,
-    end: usize,
-    ranges: &mut Vec<(usize, usize)>,
-) {
-    let Some(first) = (start..end).find(|index| !chars[*index].is_whitespace()) else {
-        return;
-    };
-    let last = (first..end)
-        .rev()
-        .find(|index| !chars[*index].is_whitespace())
-        .unwrap()
-        + 1;
-    ranges.push((first, last));
-}
-
-pub fn sql_for_execution(sql: &str, selection: Option<(usize, usize)>, cursor: usize) -> String {
+/// The SQL to run: the selection when there is one, otherwise the statement
+/// under the caret. `selection` and `cursor` are character indices (egui).
+pub fn sql_for_execution(
+    sql: &str,
+    kind: DriverKind,
+    selection: Option<(usize, usize)>,
+    cursor: usize,
+) -> String {
     if let Some((start, end)) = selection.filter(|(start, end)| start != end) {
         return sql
             .chars()
@@ -726,11 +694,13 @@ pub fn sql_for_execution(sql: &str, selection: Option<(usize, usize)>, cursor: u
             .take(end.saturating_sub(start))
             .collect();
     }
-    statement_ranges(sql)
-        .into_iter()
-        .find(|(start, end)| (*start..=*end).contains(&cursor))
-        .map(|(start, end)| sql.chars().skip(start).take(end - start).collect())
-        .unwrap_or_else(|| sql.trim().to_string())
+    let caret = sql
+        .char_indices()
+        .nth(cursor)
+        .map_or(sql.len(), |(byte, _)| byte);
+    phpide_db::statement_at(sql, kind, caret)
+        .map(|range| sql[range].to_string())
+        .unwrap_or_default()
 }
 
 fn show_form(state: &mut DatabaseState, ui: &mut egui::Ui) {
@@ -878,7 +848,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     .cursor_range
                     .map(|range| range.primary.index.0)
                     .unwrap_or(0);
-                let sql = sql_for_execution(&state.sql, selection, cursor);
+                let sql = sql_for_execution(&state.sql, state.dialect(), selection, cursor);
                 state.execute(sql);
             }
         });
@@ -1021,9 +991,23 @@ mod tests {
     #[test]
     fn statement_selection_and_caret_are_exact() {
         let sql = "SELECT 1;\nSELECT ';';\nSELECT 3";
-        assert_eq!(sql_for_execution(sql, None, 11), "SELECT ';'");
-        assert_eq!(sql_for_execution(sql, Some((10, 20)), 0), "SELECT ';'");
-        assert_eq!(sql_for_execution("SELECT 1", None, 0), "SELECT 1");
+        let lite = DriverKind::Sqlite;
+        assert_eq!(sql_for_execution(sql, lite, None, 11), "SELECT ';'");
+        assert_eq!(
+            sql_for_execution(sql, lite, Some((10, 20)), 0),
+            "SELECT ';'"
+        );
+        assert_eq!(sql_for_execution("SELECT 1", lite, None, 0), "SELECT 1");
+        // Caret positions are characters, not bytes.
+        let accented = "SELECT 'ação';\nSELECT 2";
+        assert_eq!(sql_for_execution(accented, lite, None, 12), "SELECT 'ação'");
+        assert_eq!(sql_for_execution(accented, lite, None, 16), "SELECT 2");
+        // Leading comments are not part of the statement sent.
+        assert_eq!(
+            sql_for_execution("-- note\nSELECT 1", lite, None, 3),
+            "SELECT 1"
+        );
+        assert!(is_read_only("-- why\nSELECT 1", lite));
     }
 
     fn remote_controller_flow(url: String, sleep_sql: &str) {
@@ -1083,7 +1067,7 @@ mod tests {
         state.edit_cell(0, 1, "conflito".into());
         state.apply_pending();
         wait_for(&mut state, |state| !state.running);
-        assert!(state.status.contains("conflito"), "{}", state.status);
+        assert!(state.status.contains("conflict"), "{}", state.status);
         state.transaction(TransactionAction::Begin);
         wait_for(&mut state, |state| !state.running);
         state.transaction(TransactionAction::Rollback);
@@ -1167,7 +1151,7 @@ mod tests {
         state.edit_cell(0, 1, "conflito".into());
         state.apply_pending();
         wait_for(&mut state, |state| !state.running);
-        assert!(state.status.contains("conflito"), "{}", state.status);
+        assert!(state.status.contains("conflict"), "{}", state.status);
         assert!(!state.pending.is_empty());
         state.transaction(TransactionAction::Begin);
         wait_for(&mut state, |state| !state.running);

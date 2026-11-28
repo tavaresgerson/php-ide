@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use mysql::prelude::Queryable;
 use mysql::{Conn, Opts};
 use mysql_common::constants::ColumnType;
@@ -16,6 +19,27 @@ pub struct MysqlSession {
     url: String,
     connection_id: u32,
     in_tx: bool,
+    /// Set when a `KILL QUERY` is sent for the running statement. MySQL does
+    /// not always answer an interrupted statement with an error (a lone
+    /// `SELECT SLEEP(n)` returns 1), so the session remembers the request.
+    cancel_requested: Arc<AtomicBool>,
+}
+
+fn cancelled_error() -> IdeError {
+    IdeError::new(
+        Component::Db,
+        "mysql.cancel",
+        ErrorKind::Cancelled,
+        "query cancelled by the user",
+        "run the statement again if you still need its result",
+    )
+}
+
+/// Sends `KILL QUERY` for `connection_id` from a second connection.
+fn kill_query(url: &str, connection_id: u32) {
+    if let Ok(mut conn) = connect(url) {
+        let _ = conn.exec_drop("KILL QUERY ?", (connection_id,));
+    }
 }
 
 impl MysqlDriver {
@@ -30,22 +54,22 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
     let (kind, action) = if lower.contains("access denied") || lower.contains("password") {
         (
             ErrorKind::PermissionDenied,
-            "verifique usuário e senha do data source",
+            "check the data source user and password",
         )
     } else if lower.contains("connection") || lower.contains("connect") || lower.contains("timeout")
     {
         (
             ErrorKind::Io,
-            "verifique host, porta e se MySQL/MariaDB está aceitando conexões",
+            "check host, port and that MySQL/MariaDB accepts connections",
         )
     } else {
-        (ErrorKind::Other, "verifique o SQL e o estado da conexão")
+        (ErrorKind::Other, "check the SQL and the connection")
     };
     IdeError::new(
         Component::Db,
         operation.to_string(),
         kind,
-        format!("MySQL/MariaDB falhou em {operation}"),
+        format!("MySQL/MariaDB failed in {operation}"),
         action,
     )
     .with_detail(detail)
@@ -78,6 +102,7 @@ impl Driver for MysqlDriver {
             url: url.to_string(),
             connection_id,
             in_tx: false,
+            cancel_requested: Arc::new(AtomicBool::new(false)),
         }))
     }
 }
@@ -92,7 +117,7 @@ fn mysql_value(value: &Value) -> mysql::Value {
             mysql::Value::Bytes(value.as_bytes().to_vec())
         }
         Value::Bytes(value) => mysql::Value::Bytes(value.clone()),
-        Value::Date(value) | Value::Time(value) | Value::Timestamp(value) => {
+        Value::Date(value) | Value::Time(value) | Value::Timestamp(value) | Value::Json(value) => {
             mysql::Value::Bytes(value.as_bytes().to_vec())
         }
     }
@@ -113,6 +138,22 @@ fn row_value(value: mysql::Value, column: &mysql::Column) -> Value {
         mysql::Value::Float(value) => Value::Float(value as f64),
         mysql::Value::Double(value) => Value::Float(value),
         mysql::Value::Bytes(bytes) => match kind {
+            ColumnType::MYSQL_TYPE_JSON => Value::Json(text(&bytes)),
+            // BIT(n) arrives as big-endian bytes; shown and edited as a number.
+            ColumnType::MYSQL_TYPE_BIT if bytes.len() <= 8 => Value::Int(
+                bytes
+                    .iter()
+                    .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte)) as i64,
+            ),
+            // BINARY/VARBINARY (binary character set) are bytes even when they
+            // happen to be valid UTF-8.
+            ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+            | ColumnType::MYSQL_TYPE_VARCHAR
+                if column.character_set() == 63 =>
+            {
+                Value::Bytes(bytes)
+            }
             ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
                 Value::Decimal(text(&bytes))
             }
@@ -238,6 +279,68 @@ impl DbSession for MysqlSession {
     }
 
     fn execute(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
+        // A cancel requested before this statement started does not apply to it.
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let result = self.run(sql, opts);
+        if self.cancel_requested.swap(false, Ordering::SeqCst) {
+            // Interrupted statements either fail (error 1317) or, for a lone
+            // `SLEEP`, return early as if they had succeeded. Both are a cancel.
+            return Err(cancelled_error());
+        }
+        result
+    }
+
+    fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        kill_query(&self.url, self.connection_id);
+    }
+
+    fn cancellation_callback(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let url = self.url.clone();
+        let id = self.connection_id;
+        let requested = self.cancel_requested.clone();
+        Some(std::sync::Arc::new(move || {
+            requested.store(true, Ordering::SeqCst);
+            let url = url.clone();
+            std::thread::spawn(move || kill_query(&url, id));
+        }))
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx
+    }
+
+    fn begin(&mut self) -> Result<(), IdeError> {
+        self.conn
+            .query_drop("BEGIN")
+            .map_err(|error| db_error("mysql.begin", error))?;
+        self.in_tx = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), IdeError> {
+        self.conn
+            .query_drop("COMMIT")
+            .map_err(|error| db_error("mysql.commit", error))?;
+        self.in_tx = false;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), IdeError> {
+        self.conn
+            .query_drop("ROLLBACK")
+            .map_err(|error| db_error("mysql.rollback", error))?;
+        self.in_tx = false;
+        Ok(())
+    }
+
+    fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
+        self.update(update)
+    }
+}
+
+impl MysqlSession {
+    fn run(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
         if read_statement(sql) {
             let mut result = self
                 .conn
@@ -282,60 +385,11 @@ impl DbSession for MysqlSession {
         }
     }
 
-    fn cancel(&self) {
-        if let Ok(mut conn) = connect(&self.url) {
-            let _ = conn.exec_drop("KILL QUERY ?", (self.connection_id,));
-        }
-    }
-
-    fn cancellation_callback(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
-        let url = self.url.clone();
-        let id = self.connection_id;
-        Some(std::sync::Arc::new(move || {
-            std::thread::spawn({
-                let url = url.clone();
-                move || {
-                    if let Ok(mut conn) = connect(&url) {
-                        let _ = conn.exec_drop("KILL QUERY ?", (id,));
-                    }
-                }
-            });
-        }))
-    }
-
-    fn in_transaction(&self) -> bool {
-        self.in_tx
-    }
-
-    fn begin(&mut self) -> Result<(), IdeError> {
-        self.conn
-            .query_drop("BEGIN")
-            .map_err(|error| db_error("mysql.begin", error))?;
-        self.in_tx = true;
-        Ok(())
-    }
-
-    fn commit(&mut self) -> Result<(), IdeError> {
-        self.conn
-            .query_drop("COMMIT")
-            .map_err(|error| db_error("mysql.commit", error))?;
-        self.in_tx = false;
-        Ok(())
-    }
-
-    fn rollback(&mut self) -> Result<(), IdeError> {
-        self.conn
-            .query_drop("ROLLBACK")
-            .map_err(|error| db_error("mysql.rollback", error))?;
-        self.in_tx = false;
-        Ok(())
-    }
-
-    fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
+    fn update(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
         if update.key.is_empty() || update.changes.is_empty() {
             return Err(db_error(
                 "mysql.update",
-                "chave e mudanças são obrigatórias",
+                "a key and at least one change are required",
             ));
         }
         let table = crate::grid::quote_ident(self.kind(), &update.table);
@@ -353,10 +407,12 @@ impl DbSession for MysqlSession {
         let mut conditions = Vec::new();
         let mut append = |column: &str, value: &Value| {
             let quoted = crate::grid::quote_ident(self.kind(), column);
-            if value.is_null() {
-                conditions.push(format!("{quoted} IS NULL"));
-            } else {
-                conditions.push(format!("{quoted} = ?"));
+            match value {
+                Value::Null => conditions.push(format!("{quoted} IS NULL")),
+                // A string compared with a JSON column is a JSON string scalar;
+                // the old document has to be parsed back to JSON.
+                Value::Json(_) => conditions.push(format!("{quoted} = CAST(? AS JSON)")),
+                _ => conditions.push(format!("{quoted} = ?")),
             }
         };
         for (column, value) in &update.key {
@@ -407,7 +463,7 @@ mod tests {
     #[test]
     fn real_mysql_contract_when_fixture_is_configured() {
         let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL ausente; driver real não verificado");
+            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; real driver not checked");
             return;
         };
         let driver = MysqlDriver;
@@ -471,7 +527,25 @@ mod tests {
             interrupt();
             worker.join().unwrap()
         });
-        assert!(result.is_err());
+        // A lone SLEEP returns 1 (no error) when killed; it is still a cancel.
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(b.execute("SELECT 1", &QueryOptions::default()).is_ok());
+        // A statement that fails when killed (error 1317) is a cancel too.
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                b.execute(
+                    "SELECT COUNT(*) FROM information_schema.columns a, information_schema.columns b, information_schema.columns c",
+                    &QueryOptions::default(),
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            interrupt();
+            worker.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        // A cancel sent while idle does not leak into the next statement.
+        interrupt();
+        std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(b.execute("SELECT 1", &QueryOptions::default()).is_ok());
         b.begin().unwrap();
         b.execute(
@@ -486,11 +560,103 @@ mod tests {
                 .tables
                 .iter()
                 .any(|table| table.name == "phpide_ddl_gate"),
-            "DDL faz commit implícito no MySQL"
+            "DDL commits implicitly on MySQL"
         );
         b.execute("DROP TABLE phpide_ddl_gate", &QueryOptions::default())
             .unwrap();
         b.execute("DROP TABLE phpide_gate", &QueryOptions::default())
             .unwrap();
+    }
+
+    #[test]
+    fn real_mysql_reads_and_edits_every_type_when_fixture_is_configured() {
+        let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
+            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; real driver not checked");
+            return;
+        };
+        let mut s = MysqlDriver.connect(&url).unwrap();
+        let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+            s.execute(sql, &QueryOptions::default())
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+        };
+        run(&mut s, "DROP TABLE IF EXISTS phpide_types");
+        run(
+            &mut s,
+            "CREATE TABLE phpide_types (id INT PRIMARY KEY, doc JSON, flags BIT(4), \
+             mood ENUM('ok','sad'), tags SET('a','b','c'), yr YEAR, bin VARBINARY(8), \
+             at DATETIME(3), day DATE, price DECIMAL(10,2), ok TINYINT(1), name VARCHAR(20))",
+        );
+        run(
+            &mut s,
+            "INSERT INTO phpide_types VALUES (1, '{\"a\": 1}', b'1010', 'ok', 'a,c', 2024, \
+             'AB', '2024-01-01 10:00:00.500', '2024-02-29', 12.50, 1, 'ana'), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+        );
+        let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT * FROM phpide_types ORDER BY id")
+        else {
+            panic!("rows")
+        };
+        let row = &rows[0];
+        assert_eq!(row[1], Value::Json("{\"a\": 1}".into()));
+        assert_eq!(row[2], Value::Int(10), "BIT as a number");
+        assert_eq!(row[3], Value::Text("ok".into()));
+        assert_eq!(row[4], Value::Text("a,c".into()));
+        assert_eq!(row[5], Value::Int(2024));
+        assert_eq!(row[6], Value::Bytes(b"AB".to_vec()), "VARBINARY as bytes");
+        assert_eq!(row[7], Value::Timestamp("2024-01-01 10:00:00.500".into()));
+        assert_eq!(row[8], Value::Date("2024-02-29".into()));
+        assert_eq!(row[9], Value::Decimal("12.50".into()));
+        assert!(rows[1][1..].iter().all(Value::is_null), "{:?}", rows[1]);
+
+        let edit = |column: &str, old: Value, new: Value| RowUpdate {
+            table: "phpide_types".into(),
+            key: vec![("id".into(), Value::Int(1))],
+            changes: vec![ColumnUpdate {
+                column: column.into(),
+                old,
+                new,
+            }],
+        };
+        for (index, column, new) in [
+            (1, "doc", Value::Json("{\"a\": 2}".into())),
+            (2, "flags", Value::Int(5)),
+            (3, "mood", Value::Text("sad".into())),
+            (6, "bin", Value::Bytes(vec![0, 255])),
+            (7, "at", Value::Timestamp("2024-01-02 08:30:00".into())),
+            (11, "name", Value::Text("42".into())),
+        ] {
+            assert_eq!(
+                s.update_row(&edit(column, row[index].clone(), new))
+                    .unwrap(),
+                1,
+                "{column}"
+            );
+        }
+        // A stale JSON document is a conflict, not a silent overwrite.
+        assert_eq!(
+            s.update_row(&edit(
+                "doc",
+                Value::Json("{\"a\": 1}".into()),
+                Value::Json("{}".into())
+            ))
+            .unwrap(),
+            0
+        );
+        let ExecResult::Rows { rows, .. } = run(
+            &mut s,
+            "SELECT doc, flags, mood, bin, at, name FROM phpide_types WHERE id = 1",
+        ) else {
+            panic!("rows")
+        };
+        assert_eq!(rows[0][0], Value::Json("{\"a\": 2}".into()));
+        assert_eq!(rows[0][1], Value::Int(5));
+        assert_eq!(rows[0][2], Value::Text("sad".into()));
+        assert_eq!(rows[0][3], Value::Bytes(vec![0, 255]));
+        assert_eq!(
+            rows[0][4],
+            Value::Timestamp("2024-01-02 08:30:00.000".into())
+        );
+        assert_eq!(rows[0][5], Value::Text("42".into()));
+        run(&mut s, "DROP TABLE phpide_types");
     }
 }

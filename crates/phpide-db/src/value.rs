@@ -19,6 +19,9 @@ pub enum Value {
     Date(String),
     Time(String),
     Timestamp(String),
+    /// JSON document as the server sent it (PostgreSQL `json`/`jsonb`,
+    /// MySQL `JSON`). Kept apart from text so the UI can format and validate it.
+    Json(String),
 }
 
 impl Value {
@@ -39,7 +42,7 @@ impl Value {
                     head
                 }
             }
-            Value::Date(d) | Value::Time(d) | Value::Timestamp(d) => d.clone(),
+            Value::Date(d) | Value::Time(d) | Value::Timestamp(d) | Value::Json(d) => d.clone(),
         }
     }
 
@@ -57,7 +60,7 @@ impl Value {
             Value::Decimal(d) => rusqlite::types::Value::Text(d.clone()),
             Value::Text(t) => rusqlite::types::Value::Text(t.clone()),
             Value::Bytes(b) => rusqlite::types::Value::Blob(b.clone()),
-            Value::Date(d) | Value::Time(d) | Value::Timestamp(d) => {
+            Value::Date(d) | Value::Time(d) | Value::Timestamp(d) | Value::Json(d) => {
                 rusqlite::types::Value::Text(d.clone())
             }
         }
