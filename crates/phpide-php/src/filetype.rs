@@ -15,6 +15,8 @@ use crate::{syntax_set, LineSpan, SyntaxRole};
 pub enum Highlighting {
     /// tree-sitter-php (the editor's own engine).
     Php,
+    /// tree-sitter SQL (the editor's own engine).
+    Sql,
     /// A syntect grammar, by name.
     Syntect(&'static str),
     /// A built-in line-based language.
@@ -202,7 +204,7 @@ pub const FILE_TYPES: &[FileType] = &[
     FileType {
         id: "sql",
         name: "SQL",
-        highlighting: Highlighting::Syntect("SQL"),
+        highlighting: Highlighting::Sql,
         patterns: &["*.sql", "*.ddl", "*.dml"],
     },
     FileType {

@@ -1,7 +1,7 @@
 //! Incremental syntax highlighting and code structure.
 //!
-//! PHP files keep a tree-sitter tree that is edited with the document's
-//! change log and reparsed incrementally; highlighting runs the
+//! PHP and SQL files keep a tree-sitter tree that is edited with the
+//! document's change log and reparsed incrementally; highlighting runs the
 //! tree-sitter highlight query over the visible lines only. Other languages
 //! use syntect line by line with stored states (`phpide_php::LineHighlighter`).
 //! Results are cached per line until the document revision changes.
@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use phpide_core::{Document, Revision};
 use phpide_php::filetype::{self, Detected, FileType, Highlighting, SimpleLanguage};
 use phpide_php::{LineHighlighter, SyntaxRole};
+use phpide_sql::Dialect;
 use phpide_syntax::folding::FoldRange;
-use phpide_syntax::SyntaxReport;
+use phpide_syntax::{Block, OutlineSymbol, SyntaxReport};
 use ropey::Rope;
 use tree_sitter::{
     InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, TextProvider, Tree,
@@ -115,6 +116,112 @@ fn highlights() -> &'static Highlights {
     })
 }
 
+/// Languages of the editor's own tree-sitter engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeLanguage {
+    Php,
+    Sql,
+}
+
+impl TreeLanguage {
+    fn language(self) -> tree_sitter::Language {
+        match self {
+            TreeLanguage::Php => php_language(),
+            TreeLanguage::Sql => tree_sitter_sequel::LANGUAGE.into(),
+        }
+    }
+
+    fn highlights(self) -> &'static Highlights {
+        match self {
+            TreeLanguage::Php => highlights(),
+            TreeLanguage::Sql => sql_highlights(),
+        }
+    }
+}
+
+fn sql_role_for_capture(name: &str) -> Option<SyntaxRole> {
+    Some(match name {
+        "keyword" | "keyword.operator" | "conditional" | "storageclass" | "type.qualifier" => {
+            SyntaxRole::Keyword
+        }
+        "type" | "type.builtin" => SyntaxRole::Type,
+        "function.call" => SyntaxRole::Function,
+        "field" => SyntaxRole::Property,
+        "variable" => SyntaxRole::Variable,
+        "parameter" => SyntaxRole::Parameter,
+        "attribute" => SyntaxRole::Attribute,
+        "number" | "float" => SyntaxRole::Number,
+        "boolean" => SyntaxRole::Constant,
+        "string" => SyntaxRole::String,
+        "comment" => SyntaxRole::Comment,
+        "operator" => SyntaxRole::Operator,
+        "punctuation.delimiter" | "punctuation.bracket" => SyntaxRole::Punctuation,
+        _ => return None,
+    })
+}
+
+fn sql_highlights() -> &'static Highlights {
+    static HIGHLIGHTS: OnceLock<Highlights> = OnceLock::new();
+    HIGHLIGHTS.get_or_init(|| {
+        let language = TreeLanguage::Sql.language();
+        let query = Query::new(&language, tree_sitter_sequel::HIGHLIGHTS_QUERY)
+            .expect("the SQL highlight query compiles");
+        let roles = query
+            .capture_names()
+            .iter()
+            .map(|name| sql_role_for_capture(name))
+            .collect();
+        Highlights { query, roles }
+    })
+}
+
+/// Folds and outline of an SQL file: one entry per statement, as the
+/// console's splitter sees them (what Ctrl+Enter would run).
+fn sql_structure(rope: &Rope, dialect: Dialect) -> Structure {
+    let mut structure = Structure::default();
+    let text = rope.to_string();
+    for range in phpide_sql::statement_ranges(&text, dialect) {
+        let start = rope.byte_to_line(range.start);
+        let end = rope.byte_to_line(range.end.saturating_sub(1).max(range.start));
+        let first = text[range.clone()].lines().next().unwrap_or("").trim();
+        let words: Vec<&str> = first.split_whitespace().collect();
+        let mut name = words.join(" ");
+        if name.chars().count() > 60 {
+            name = name.chars().take(59).collect::<String>() + "…";
+        }
+        let kind = match words.first().map(|w| w.to_ascii_lowercase()).as_deref() {
+            Some("select" | "with" | "values" | "table" | "explain" | "show") => "select",
+            Some("insert" | "replace" | "copy") => "insert",
+            Some("update") => "update",
+            Some("delete" | "truncate") => "delete",
+            Some("create") => "create",
+            Some("alter") => "alter",
+            Some("drop") => "drop",
+            _ => "statement",
+        };
+        if end > start {
+            structure.folds.push(FoldRange {
+                start_line0: start,
+                end_line0: end,
+                kind: "block",
+            });
+        }
+        structure.report.blocks.push(Block {
+            start_line0: start,
+            end_line0: end,
+            kind: "statement".into(),
+            name: name.clone(),
+        });
+        structure.report.outline.push(OutlineSymbol {
+            name,
+            kind,
+            line0: start,
+            depth: 0,
+        });
+    }
+    structure
+}
+
 /// Feeds node text to query predicates straight from the rope.
 struct RopeText<'a>(&'a Rope);
 
@@ -141,6 +248,7 @@ fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
 }
 
 struct TreeSitterEngine {
+    language: TreeLanguage,
     parser: Parser,
     tree: Option<Tree>,
     /// Document revision the tree describes.
@@ -153,17 +261,35 @@ struct TreeSitterEngine {
 /// opening them never waits for the parser.
 const BACKGROUND_PARSE_BYTES: usize = 128 * 1024;
 
-fn parse_in_background(rope: Rope, revision: Revision) -> Receiver<(Revision, Option<Tree>)> {
+fn parse_in_background(
+    rope: Rope,
+    revision: Revision,
+    language: TreeLanguage,
+) -> Receiver<(Revision, Option<Tree>)> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut parser = Parser::new();
         let tree = parser
-            .set_language(&php_language())
+            .set_language(&language.language())
             .ok()
             .and_then(|_| parse(&mut parser, &rope, None));
         let _ = sender.send((revision, tree));
     });
     receiver
+}
+
+fn tree_engine(language: TreeLanguage) -> Engine {
+    let mut parser = Parser::new();
+    match parser.set_language(&language.language()) {
+        Ok(()) => Engine::TreeSitter(Box::new(TreeSitterEngine {
+            language,
+            parser,
+            tree: None,
+            tree_revision: None,
+            pending: None,
+        })),
+        Err(_) => Engine::Plain,
+    }
 }
 
 enum Engine {
@@ -183,6 +309,8 @@ pub struct Syntax {
     cache: HashMap<usize, Arc<Vec<Span>>>,
     structure: Option<(Revision, Arc<Structure>)>,
     structure_job: Option<(Instant, Receiver<(Revision, Structure)>)>,
+    /// Lexical rules for SQL statements (the bound data source's dialect).
+    sql_dialect: Dialect,
 }
 
 fn php_type() -> &'static FileType {
@@ -210,18 +338,8 @@ impl Syntax {
     pub fn for_type(detected: &Detected) -> Self {
         let engine = match detected {
             Detected::Known(file_type) => match file_type.highlighting {
-                Highlighting::Php => {
-                    let mut parser = Parser::new();
-                    match parser.set_language(&php_language()) {
-                        Ok(()) => Engine::TreeSitter(Box::new(TreeSitterEngine {
-                            parser,
-                            tree: None,
-                            tree_revision: None,
-                            pending: None,
-                        })),
-                        Err(_) => Engine::Plain,
-                    }
-                }
+                Highlighting::Php => tree_engine(TreeLanguage::Php),
+                Highlighting::Sql => tree_engine(TreeLanguage::Sql),
                 Highlighting::Syntect(grammar) => LineHighlighter::for_syntax_name(grammar)
                     .map(|h| Engine::Lines(Box::new(h)))
                     .unwrap_or(Engine::Plain),
@@ -241,7 +359,23 @@ impl Syntax {
             cache: HashMap::new(),
             structure: None,
             structure_job: None,
+            sql_dialect: Dialect::Standard,
         }
+    }
+
+    /// Sets the SQL dialect (from the data source the file is bound to);
+    /// the structure is recomputed when it changes.
+    pub fn set_sql_dialect(&mut self, dialect: Dialect) {
+        if self.sql_dialect != dialect {
+            self.sql_dialect = dialect;
+            self.structure = None;
+            self.structure_job = None;
+        }
+    }
+
+    /// The SQL dialect in use.
+    pub fn sql_dialect(&self) -> Dialect {
+        self.sql_dialect
     }
 
     /// The file type this syntax was built for.
@@ -254,10 +388,21 @@ impl Syntax {
         self.file_type.name()
     }
 
-    /// The syntax tree (PHP only), as of the last [`Syntax::sync`].
+    /// The syntax tree (PHP only), as of the last [`Syntax::sync`]. The PHP
+    /// features read it; an SQL tree is not offered to them.
     pub fn tree(&self) -> Option<&Tree> {
         match &self.engine {
-            Engine::TreeSitter(engine) => engine.tree.as_ref(),
+            Engine::TreeSitter(engine) if engine.language == TreeLanguage::Php => {
+                engine.tree.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// The tree-sitter language of the document, if it has one.
+    pub fn tree_language(&self) -> Option<TreeLanguage> {
+        match &self.engine {
+            Engine::TreeSitter(engine) => Some(engine.language),
             _ => None,
         }
     }
@@ -314,8 +459,11 @@ impl Syntax {
                             engine.tree_revision = Some(revision);
                         }
                         _ if doc.rope().len_bytes() > BACKGROUND_PARSE_BYTES => {
-                            engine.pending =
-                                Some(parse_in_background(doc.rope().clone(), revision));
+                            engine.pending = Some(parse_in_background(
+                                doc.rope().clone(),
+                                revision,
+                                engine.language,
+                            ));
                         }
                         _ => {
                             engine.tree = parse(&mut engine.parser, doc.rope(), None);
@@ -377,8 +525,10 @@ impl Syntax {
         if let (Some(&lo), Some(&hi)) = (missing.first(), missing.last()) {
             let tree = self.current_tree(doc).cloned();
             let computed = match &mut self.engine {
-                Engine::TreeSitter(_) => match &tree {
-                    Some(tree) => tree_sitter_spans(tree, rope, lo, hi),
+                Engine::TreeSitter(engine) => match &tree {
+                    Some(tree) => {
+                        tree_sitter_spans(tree, rope, lo, hi, engine.language.highlights())
+                    }
                     None => vec![Vec::new(); hi + 1 - lo],
                 },
                 Engine::Lines(highlighter) => highlighter
@@ -431,18 +581,24 @@ impl Syntax {
             .map(|(started, _)| started.elapsed() > Duration::from_millis(300))
             .unwrap_or(true);
         if stale && idle && rested {
+            let language = self.tree_language();
+            let dialect = self.sql_dialect;
             if let Some(tree) = self.current_tree(doc).cloned() {
                 let rope = doc.rope().clone();
                 let (sender, receiver) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let structure = Structure {
-                        folds: phpide_syntax::folding::folding_ranges_from_tree(
-                            &tree,
-                            rope.len_lines(),
-                        ),
-                        report: phpide_syntax::analyze_tree(&tree, &|node| {
-                            rope.byte_slice(node.byte_range()).to_string()
-                        }),
+                    let structure = if language == Some(TreeLanguage::Sql) {
+                        sql_structure(&rope, dialect)
+                    } else {
+                        Structure {
+                            folds: phpide_syntax::folding::folding_ranges_from_tree(
+                                &tree,
+                                rope.len_lines(),
+                            ),
+                            report: phpide_syntax::analyze_tree(&tree, &|node| {
+                                rope.byte_slice(node.byte_range()).to_string()
+                            }),
+                        }
                     };
                     let _ = sender.send((revision, structure));
                 });
@@ -458,8 +614,8 @@ impl Syntax {
     /// line states live here).
     pub fn highlight_source(&self, doc: &Document) -> HighlightSource {
         match &self.engine {
-            Engine::TreeSitter(_) => match self.current_tree(doc) {
-                Some(tree) => HighlightSource::Tree(tree.clone()),
+            Engine::TreeSitter(engine) => match self.current_tree(doc) {
+                Some(tree) => HighlightSource::Tree(tree.clone(), engine.language),
                 None => HighlightSource::Plain,
             },
             Engine::Simple(language) => HighlightSource::Simple(language),
@@ -491,7 +647,7 @@ impl Syntax {
 /// A snapshot of a document's highlighting, usable on another thread.
 #[derive(Clone)]
 pub enum HighlightSource {
-    Tree(Tree),
+    Tree(Tree, TreeLanguage),
     Simple(&'static SimpleLanguage),
     Plain,
 }
@@ -510,7 +666,9 @@ impl HighlightSource {
             return Vec::new();
         }
         match self {
-            HighlightSource::Tree(tree) => tree_sitter_spans(tree, rope, first, last),
+            HighlightSource::Tree(tree, language) => {
+                tree_sitter_spans(tree, rope, first, last, language.highlights())
+            }
             HighlightSource::Simple(language) => (first..=last)
                 .map(|line| {
                     language
@@ -558,8 +716,13 @@ fn query_roots<'t>(
     }
 }
 
-fn tree_sitter_spans(tree: &Tree, rope: &Rope, first: usize, last: usize) -> Vec<Vec<Span>> {
-    let highlights = highlights();
+fn tree_sitter_spans(
+    tree: &Tree,
+    rope: &Rope,
+    first: usize,
+    last: usize,
+    highlights: &Highlights,
+) -> Vec<Vec<Span>> {
     let start_byte = rope.line_to_byte(first);
     let end_byte = if last + 1 < rope.len_lines() {
         rope.line_to_byte(last + 1)
@@ -784,6 +947,84 @@ mod tests {
             .iter()
             .any(|b| b.kind == "method_declaration" && b.name == "name"));
         assert!(structure.report.errors.is_empty());
+    }
+
+    #[test]
+    fn sql_is_highlighted_and_outlined_by_its_tree() {
+        let doc = Document::new(
+            "-- report\nSELECT id, upper(name) FROM users\nWHERE id = 42 AND name = 'ana';\n\nUPDATE users SET name = NULL;\n",
+        );
+        let mut syntax = Syntax::for_path(Some(Path::new("report.sql")));
+        assert_eq!(syntax.language_name(), "SQL");
+        assert_eq!(syntax.tree_language(), Some(TreeLanguage::Sql));
+        assert!(
+            syntax.tree().is_none(),
+            "PHP features never see an SQL tree"
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 0, "report"),
+            Some(SyntaxRole::Comment)
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 1, "SELECT"),
+            Some(SyntaxRole::Keyword)
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 1, "upper"),
+            Some(SyntaxRole::Function)
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 2, "42"),
+            Some(SyntaxRole::Number)
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 2, "'ana'"),
+            Some(SyntaxRole::String)
+        );
+        assert_eq!(
+            role_of(&mut syntax, &doc, 4, "UPDATE"),
+            Some(SyntaxRole::Keyword)
+        );
+        syntax.wait_idle(&doc);
+        let structure = syntax.structure(&doc).unwrap();
+        let outline: Vec<_> = structure
+            .report
+            .outline
+            .iter()
+            .map(|s| (s.kind, s.line0, s.name.as_str()))
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                ("select", 1, "SELECT id, upper(name) FROM users"),
+                ("update", 4, "UPDATE users SET name = NULL")
+            ]
+        );
+        assert_eq!(structure.folds.len(), 1, "the two-line SELECT folds");
+        // Statements come from the console's splitter, by dialect.
+        let function = Document::new(
+            "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;\nSELECT 2;\n",
+        );
+        let mut syntax = Syntax::for_path(Some(Path::new("f.sql")));
+        syntax.wait_idle(&function);
+        assert_eq!(syntax.structure(&function).unwrap().report.outline.len(), 3);
+        syntax.set_sql_dialect(Dialect::PostgreSql);
+        syntax.wait_idle(&function);
+        let kinds: Vec<_> = syntax
+            .structure(&function)
+            .unwrap()
+            .report
+            .outline
+            .iter()
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(kinds, ["create", "select"]);
+        // The minimap gets the same colors from another thread.
+        let source = syntax.highlight_source(&doc);
+        assert!(source.is_colored());
+        assert!(source.spans(doc.rope(), 1, 1)[0]
+            .iter()
+            .any(|span| span.role == SyntaxRole::Keyword));
     }
 
     #[test]

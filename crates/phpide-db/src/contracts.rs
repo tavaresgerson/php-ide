@@ -21,6 +21,15 @@ pub enum DriverKind {
 }
 
 impl DriverKind {
+    /// The SQL dialect of the driver (statement splitting, highlighting).
+    pub const fn dialect(self) -> phpide_sql::Dialect {
+        match self {
+            DriverKind::PostgreSql => phpide_sql::Dialect::PostgreSql,
+            DriverKind::MySql => phpide_sql::Dialect::MySql,
+            DriverKind::Fake | DriverKind::Sqlite => phpide_sql::Dialect::Standard,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             DriverKind::Fake => "fake",

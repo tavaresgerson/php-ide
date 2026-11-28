@@ -1015,6 +1015,45 @@ impl PhpIdeApp {
         }
     }
 
+    /// Structure tool window of the active SQL file: its statements, as the
+    /// console's splitter sees them.
+    pub(crate) fn sql_outline(&mut self) -> bool {
+        let Some(buffer) = self.ws.active_buffer() else {
+            return false;
+        };
+        let syntax = self.editors.syntax(buffer);
+        if syntax.tree_language() != Some(phpide_editor::syntax::TreeLanguage::Sql) {
+            return false;
+        }
+        let path = buffer.path.clone();
+        let outline: Option<Vec<phpide_core::OutlineEntry>> =
+            syntax.structure(&buffer.document).map(|structure| {
+                structure
+                    .report
+                    .outline
+                    .iter()
+                    .map(|symbol| phpide_core::OutlineEntry {
+                        name: symbol.name.clone(),
+                        kind: symbol.kind.to_string(),
+                        line0: symbol.line0,
+                        depth: symbol.depth,
+                    })
+                    .collect()
+            });
+        if self.outline_path != path {
+            self.ws.outline.clear();
+            self.outline_path = path;
+        }
+        if let Some(outline) = outline {
+            if self.ws.outline != outline {
+                self.ws.outline = outline;
+            }
+        }
+        self.outline_from_server = false;
+        self.outline_local_revision = None;
+        true
+    }
+
     /// Análise estrutural do buffer ativo (tree-sitter). Diagnósticos locais só
     /// entram quando o LSP está fora; os blocos alimentam Ctrl+[ / Ctrl+] e a
     /// navigation bar sempre.
@@ -1030,7 +1069,7 @@ impl PhpIdeApp {
             .and_then(|b| b.path.clone())
             .filter(|path| phpide_php::Php::is_php_file(path));
         let Some(path) = active_php else {
-            if self.markdown_outline() {
+            if self.markdown_outline() || self.sql_outline() {
                 return;
             }
             // The structure always describes the active PHP file.

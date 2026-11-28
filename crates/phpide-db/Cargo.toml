@@ -7,6 +7,7 @@ description = "Database Tools: contratos de drivers, segredos, data sources, int
 
 [dependencies]
 phpide-core = { path = "../phpide-core" }
+phpide-sql = { path = "../phpide-sql" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
