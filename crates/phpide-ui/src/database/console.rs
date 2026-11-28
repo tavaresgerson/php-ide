@@ -26,8 +26,11 @@ use super::worker::{Command, Event, Worker};
 use super::{DatabaseState, Link};
 use crate::design::components::DataGridState;
 
-/// Rows of a result a console reads at most (the rest is never fetched).
-pub(crate) const MAX_ROWS: u64 = 500;
+/// Rows of a result a console reads at first; Fetch More reads as many
+/// again (the rest is never fetched).
+pub(crate) const DEFAULT_RESULT_ROWS: u64 = 500;
+/// The limits offered above a result.
+pub(crate) const RESULT_LIMITS: [u64; 5] = [100, 500, 1000, 5000, 10_000];
 /// Lines kept in a console's execution log.
 const LOG_LINES: usize = 1000;
 
@@ -38,7 +41,7 @@ pub(crate) struct ResultTab {
     pub sql: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
-    /// Every row was read (otherwise only the first [`MAX_ROWS`]).
+    /// Every row was read (otherwise only the first ones: Fetch More).
     pub complete: bool,
     pub elapsed: Duration,
     /// Kept when the next run starts.
@@ -86,6 +89,8 @@ pub(crate) struct RunState {
     changed_catalog: bool,
     /// A plan is being read (`Some(analyze)`), not statements run.
     pub explain: Option<bool>,
+    /// Fetch More: the result tab the rows replace.
+    pub refetch: Option<u64>,
 }
 
 /// Statements on their way to the server, through the questions before it.
@@ -228,6 +233,9 @@ pub(crate) struct SqlFiles {
     pub history: Option<HistoryView>,
     /// Tabs closed with transactions open: Commit, Rollback or keep them.
     pub close_guard: Option<CloseGuard>,
+    /// Rows read of a result at first, and how many more Fetch More reads
+    /// (Settings: `sql_result_rows`).
+    pub max_rows: u64,
     /// Completion models by data source, with the catalog revision and
     /// search path they were built for.
     pub(crate) catalogs: CompletionModels,
@@ -291,6 +299,7 @@ impl SqlFiles {
             param_values: BTreeMap::new(),
             history: None,
             close_guard: None,
+            max_rows: DEFAULT_RESULT_ROWS,
             catalogs: HashMap::new(),
             next_id: 0,
         }
@@ -632,7 +641,54 @@ impl DatabaseState {
             .map(|(sql, found)| params::substitute(sql, found, &values))
             .collect();
         self.sql.param_values.extend(values);
-        self.start_run(path, &source, binding.schema, statements, pending.explain);
+        self.start_run(
+            path,
+            &source,
+            binding.schema,
+            statements,
+            pending.explain,
+            None,
+        );
+    }
+
+    /// Fetch More: runs the query of result `id` again and reads as many
+    /// rows more, into the same tab. Only a statement that reads runs
+    /// again: the rows of `INSERT … RETURNING` would come from new inserts.
+    pub(crate) fn fetch_more(&mut self, path: &Path, id: u64) {
+        let Some(binding) = self.sql_binding(path) else {
+            return;
+        };
+        let Some(source) = self.source(&binding.source).cloned() else {
+            return;
+        };
+        let limit = self.sql.max_rows;
+        let Some(file) = self.sql.files.get(path) else {
+            return;
+        };
+        if file.is_running() {
+            self.status = "A run is in progress (Ctrl+F2 cancels it)".into();
+            return;
+        }
+        let Some(tab) = file
+            .result(id)
+            .filter(|tab| !tab.complete && tab.plan.is_none())
+        else {
+            return;
+        };
+        if !analysis::is_read_only(&tab.sql, source.driver.dialect()) {
+            self.status = "Only a query that reads can run again: this one changes data".into();
+            return;
+        }
+        let rows = tab.rows.len() as u64 + limit;
+        let sql = tab.sql.clone();
+        self.start_run(
+            path,
+            &source,
+            binding.schema,
+            vec![sql],
+            None,
+            Some((id, rows)),
+        );
     }
 
     fn start_run(
@@ -642,8 +698,10 @@ impl DatabaseState {
         schema: Option<String>,
         statements: Vec<String>,
         explain: Option<bool>,
+        refetch: Option<(u64, u64)>,
     ) {
         let id = self.sql.next();
+        let max_rows = refetch.map_or(self.sql.max_rows, |(_, rows)| rows);
         let (root, secrets) = (self.root.clone(), self.secrets.clone());
         let typed = self.fresh_passwords.get(&source.id).cloned();
         let file = self.sql.file(path);
@@ -661,9 +719,11 @@ impl DatabaseState {
                 format!("Connecting to {}…", source.name),
             );
         }
-        file.results.retain(|tab| tab.pinned);
-        if !matches!(file.view, ResultView::Result(id) if file.result(id).is_some()) {
-            file.view = ResultView::Output;
+        if refetch.is_none() {
+            file.results.retain(|tab| tab.pinned);
+            if !matches!(file.view, ResultView::Result(id) if file.result(id).is_some()) {
+                file.view = ResultView::Output;
+            }
         }
         file.panel_open = true;
         let manual = file.manual;
@@ -676,6 +736,7 @@ impl DatabaseState {
             results: 0,
             changed_catalog: false,
             explain,
+            refetch: refetch.map(|(tab, _)| tab),
         });
         let command = match explain {
             Some(analyze) => Command::Explain {
@@ -688,7 +749,7 @@ impl DatabaseState {
                 run: id,
                 statements,
                 schema,
-                max_rows: MAX_ROWS,
+                max_rows,
                 manual,
             },
         };
@@ -822,6 +883,36 @@ impl DatabaseState {
                 let source_id = state.source.clone();
                 state.done = index + 1;
                 let summary = match outcome {
+                    Ok(ExecResult::Rows {
+                        columns,
+                        rows,
+                        total,
+                    }) if state.refetch.is_some() => {
+                        // Fetch More: the same tab, with more rows; not a
+                        // new entry of the history.
+                        let target = state.refetch;
+                        let count = rows.len() as u64;
+                        let complete = total.is_some();
+                        if let Some(tab) =
+                            file.results.iter_mut().find(|tab| Some(tab.id) == target)
+                        {
+                            tab.columns = columns;
+                            tab.rows = rows;
+                            tab.complete = complete;
+                            tab.elapsed = elapsed;
+                        }
+                        let fetched = if complete {
+                            plural(count, "row", "rows")
+                        } else {
+                            format!("the first {count} rows")
+                        };
+                        file.log(
+                            LogKind::Statement,
+                            Some(sql),
+                            format!("Fetched {fetched} in {}", millis(elapsed)),
+                        );
+                        return;
+                    }
                     Ok(ExecResult::Rows {
                         columns,
                         rows,

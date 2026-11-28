@@ -13,7 +13,7 @@ use phpide_sql::{caret_target, split_statements, CaretTarget};
 
 use super::console::{
     millis, CloseGuard, GuardProgress, GuardedClose, LogKind, PendingRun, ResultView, SqlPrompt,
-    MAX_ROWS,
+    RESULT_LIMITS,
 };
 use super::Link;
 use crate::design::components::{
@@ -87,7 +87,17 @@ enum SqlAction {
     CloseResult(u64),
     TogglePin(u64),
     HidePanel,
+    FetchMore(u64),
+    Limit(u64),
 }
+
+const LIMIT_LABELS: [&str; 5] = [
+    "Limit 100",
+    "Limit 500",
+    "Limit 1000",
+    "Limit 5000",
+    "Limit 10000",
+];
 
 /// First line of a statement, for lists and the log.
 fn first_line(sql: &str, max: usize) -> String {
@@ -376,6 +386,12 @@ impl PhpIdeApp {
                 }
             }
             SqlAction::HidePanel => self.db.sql.file(path).panel_open = false,
+            SqlAction::FetchMore(id) => self.db.fetch_more(path, id),
+            SqlAction::Limit(rows) => {
+                self.db.sql.max_rows = rows;
+                self.settings.sql_result_rows = rows;
+                self.persist_settings();
+            }
         }
     }
 
@@ -622,10 +638,13 @@ impl PhpIdeApp {
             strip.bottom() - 0.5,
             egui::Stroke::new(1.0, p.border_subtle),
         );
+        let dialect = self.db.sql_dialect(path);
+        let limit = self.db.sql.max_rows;
         let Some(file) = self.db.sql.files.get_mut(path) else {
             return;
         };
         let view = file.view;
+        let running = file.is_running();
         ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -751,13 +770,44 @@ impl PhpIdeApp {
                             count => format!("{count} rows"),
                         }
                     } else {
-                        format!("First {count} rows · more not fetched (limit {MAX_ROWS})")
+                        format!("First {count} rows · more not read")
                     };
                     ui.label(
                         egui::RichText::new(format!("{rows} · {}", millis(tab.elapsed)))
                             .size(typography::SMALL)
                             .color(p.text_secondary),
                     );
+                    if !tab.complete {
+                        ui.add_space(space::S4);
+                        let reads = phpide_sql::analysis::is_read_only(&tab.sql, dialect);
+                        let fetch = Button::new("Fetch More")
+                            .enabled(reads && !running)
+                            .show(ui)
+                            .on_hover_text(if reads {
+                                format!("Run the query again and read {limit} rows more")
+                            } else {
+                                "Only a query that reads can run again: this one changes data"
+                                    .to_string()
+                            });
+                        if fetch.clicked() {
+                            actions.push(SqlAction::FetchMore(tab.id));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(space::S4);
+                        let mut index = RESULT_LIMITS
+                            .iter()
+                            .position(|rows| *rows == limit)
+                            .unwrap_or(1);
+                        if Select::new(("sql-limit", tab.id), &mut index, &LIMIT_LABELS)
+                            .width(120.0)
+                            .show(ui)
+                            .on_hover_text("Rows read at first, and by each Fetch More")
+                            .changed()
+                        {
+                            actions.push(SqlAction::Limit(RESULT_LIMITS[index]));
+                        }
+                    });
                 });
                 ui.add_space(space::S2);
                 let source = RowsSource {

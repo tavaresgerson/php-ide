@@ -734,6 +734,63 @@ fn console_gate(url: &str, long_query: &str) {
     );
 }
 
+/// The result limit (kept in Settings) and Fetch More, through the window.
+#[test]
+fn fetch_more_and_the_result_limit_through_the_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let url = format!("sqlite://{}", root.join("big.db").display());
+    setup(
+        &url,
+        &[
+            "CREATE TABLE big (x INTEGER)",
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 250) \
+             INSERT INTO big SELECT x FROM c",
+        ],
+    );
+    let mut h = harness(&root, Vec::new());
+    let (_, path) = console(&mut h, &root, &url, "big", None, "SELECT x FROM big;\n");
+    execute_at(&mut h, &path, "SELECT");
+    wait_run(&mut h, &path);
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("250 rows").is_some());
+    assert!(
+        h.query_by_label("Fetch More").is_none(),
+        "every row was read"
+    );
+
+    // A smaller limit, from the result's header; it is kept in Settings.
+    h.get_by_label("Limit 500").click();
+    h.run_steps(2);
+    click(&mut h, "Limit 100");
+    assert_eq!(h.state().settings.sql_result_rows, 100);
+    assert_eq!(h.state().db.sql.max_rows, 100);
+    execute_at(&mut h, &path, "SELECT");
+    wait_run(&mut h, &path);
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("First 100 rows").is_some());
+
+    // Fetch More: 100 rows more in the same tab, until every row was read.
+    for (fetched, label) in [(200, "First 200 rows"), (250, "250 rows")] {
+        h.get_by_label("Fetch More").click();
+        let target = path.clone();
+        step_until(&mut h, "Fetch More", move |h| {
+            let file = &h.state().db.sql.files[&target];
+            !file.is_running()
+                && file
+                    .results
+                    .first()
+                    .is_some_and(|tab| tab.rows.len() == fetched)
+        });
+        h.run_steps(2);
+        assert!(h.query_by_label_contains(label).is_some(), "{label}");
+        assert_eq!(console_file(&h, &path).results.len(), 1);
+    }
+    assert!(h.query_by_label("Fetch More").is_none());
+    h.state_mut().db.shutdown();
+}
+
 /// Close Project, opening another project and quitting ask about every
 /// console with a transaction open (16.5), and go on once they ended.
 #[test]

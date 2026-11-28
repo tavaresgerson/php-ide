@@ -109,6 +109,8 @@ pub struct Settings {
     pub composer_path: String,
     /// Closing Policy: máximo de abas (default 10, como o PhpStorm).
     pub tab_limit: u32,
+    /// Rows a SQL console reads of a result at first, and per Fetch More.
+    pub sql_result_rows: u64,
     /// Folding estrutural (UI-ED-002): master switch.
     pub folding: bool,
     /// Completion opens by itself while typing identifiers.
@@ -268,6 +270,7 @@ impl Default for Settings {
             php_path: String::new(),
             composer_path: String::new(),
             tab_limit: 10,
+            sql_result_rows: 500,
             folding: true,
             completion_auto_popup: true,
             inline_diagnostics: true,
@@ -583,6 +586,9 @@ impl Settings {
             // Limites seguros: pelo menos 1 aba, no máximo 99.
             s.tab_limit = value.clamp(1, 99) as u32;
         }
+        if let Some(value) = v["sql_result_rows"].as_u64() {
+            s.sql_result_rows = value.clamp(10, 100_000);
+        }
         (s, report.recovered)
     }
 
@@ -617,6 +623,7 @@ impl Settings {
             "php_path": self.php_path,
             "composer_path": self.composer_path,
             "tab_limit": self.tab_limit,
+            "sql_result_rows": self.sql_result_rows,
             "folding": self.folding,
             "completion_auto_popup": self.completion_auto_popup,
             "inline_diagnostics": self.inline_diagnostics,
@@ -966,6 +973,7 @@ mod tests {
             let s = Settings {
                 zoom: clamp_zoom(2.2),
                 tab_limit: 4,
+                sql_result_rows: 1000,
                 ..Default::default()
             };
             s.save();
@@ -974,14 +982,20 @@ mod tests {
         assert!(err.is_none());
         assert!((back.zoom - 2.2).abs() < 1e-6, "zoom persistido");
         assert_eq!(back.tab_limit, 4, "tab_limit persistido");
+        assert_eq!(back.sql_result_rows, 1000);
         // Valor fora da faixa é clampado na leitura.
         let clamped = with_xdg(&dir, || {
             let file = config_dir().join("settings.json");
-            std::fs::write(&file, r#"{"tab_limit": 500, "zoom": 99.0}"#).unwrap();
+            std::fs::write(
+                &file,
+                r#"{"tab_limit": 500, "zoom": 99.0, "sql_result_rows": 0}"#,
+            )
+            .unwrap();
             Settings::load_or_default().0
         });
         assert_eq!(clamped.tab_limit, 99);
         assert_eq!(clamped.zoom, 3.0);
+        assert_eq!(clamped.sql_result_rows, 10);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

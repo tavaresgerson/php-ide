@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use phpide_db::secrets::SessionOnly;
 use phpide_db::{DbSession, ExecResult, QueryOptions, Value};
 
-use super::console::{LogKind, PendingRun, ResultView, SqlPrompt, MAX_ROWS};
+use super::console::{LogKind, PendingRun, ResultView, SqlPrompt, DEFAULT_RESULT_ROWS};
 use super::*;
 
 fn wait_for(state: &mut DatabaseState, what: &str, ready: impl Fn(&DatabaseState) -> bool) {
@@ -91,6 +91,81 @@ fn last_error(state: &DatabaseState, path: &Path) -> Option<String> {
         .map(|line| line.message.clone())
 }
 
+/// Fetch More reads a query again with more rows, into the same tab; a
+/// statement that writes never runs again.
+#[test]
+fn sqlite_fetch_more_reads_more_of_a_query_and_never_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("app.db").display());
+    let mut setup = phpide_db::drivers::remote::connect(&url).unwrap();
+    exec(
+        &mut *setup,
+        &[
+            "CREATE TABLE big (x INTEGER)",
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 250) \
+             INSERT INTO big SELECT x FROM c",
+        ],
+    );
+    let mut state = state(dir.path());
+    let mut source = DataSource::new("app", DriverKind::Sqlite);
+    source.database = "app.db".into();
+    let id = source.id.clone();
+    state.save_source(source, PasswordChange::Keep).unwrap();
+    state.open_console(&id, None);
+    let console = state.take_open_requests().remove(0);
+    state.sql.max_rows = 100;
+    let rows = |state: &DatabaseState, tab: u64| {
+        let tab = state.sql.files[&console].result(tab).unwrap();
+        (tab.rows.len(), tab.complete)
+    };
+
+    run(&mut state, &console, &["SELECT x FROM big ORDER BY x"]);
+    let tab = state.sql.files[&console].results[0].id;
+    assert_eq!(rows(&state, tab), (100, false));
+    state.fetch_more(&console, tab);
+    finish(&mut state, &console);
+    assert_eq!(rows(&state, tab), (200, false));
+    state.fetch_more(&console, tab);
+    finish(&mut state, &console);
+    assert_eq!(rows(&state, tab), (250, true));
+    {
+        let file = &state.sql.files[&console];
+        assert_eq!(file.results.len(), 1, "the same tab");
+        assert_eq!(file.result(tab).unwrap().rows[249][0].display(), "250");
+        assert_eq!(file.view, ResultView::Result(tab));
+    }
+    let log = log_text(&state, &console);
+    assert!(log.contains("Fetched the first 200 rows"), "{log}");
+    assert!(log.contains("Fetched 250 rows"), "{log}");
+    assert_eq!(
+        state.sql.history(&id).search("FROM big").count(),
+        1,
+        "Fetch More is not a new entry of the history"
+    );
+    // A complete result has nothing more to read.
+    state.fetch_more(&console, tab);
+    assert!(!state.sql.files[&console].is_running());
+
+    // The rows of INSERT … RETURNING: reading more would insert again.
+    run(
+        &mut state,
+        &console,
+        &["INSERT INTO big SELECT x + 1000 FROM big RETURNING x"],
+    );
+    let returning = state.sql.files[&console].results[0].id;
+    assert_eq!(rows(&state, returning), (100, false));
+    assert_eq!(count(&mut *setup, "big"), 500);
+    state.fetch_more(&console, returning);
+    assert!(
+        state.status.contains("Only a query that reads"),
+        "{}",
+        state.status
+    );
+    assert!(!state.sql.files[&console].is_running());
+    assert_eq!(rows(&state, returning), (100, false));
+    assert_eq!(count(&mut *setup, "big"), 500);
+}
+
 #[test]
 fn sqlite_console_runs_asks_refuses_cancels_and_remembers() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,7 +235,10 @@ fn sqlite_console_runs_asks_refuses_cancels_and_remembers() {
     // Large results stop at the cap.
     run(&mut state, &console, &["SELECT * FROM big"]);
     let tab = &state.sql.files[&console].results[0];
-    assert_eq!((tab.rows.len() as u64, tab.complete), (MAX_ROWS, false));
+    assert_eq!(
+        (tab.rows.len() as u64, tab.complete),
+        (DEFAULT_RESULT_ROWS, false)
+    );
 
     // A pinned result stays on the next run; the others go.
     let pinned = tab.id;
@@ -404,6 +482,28 @@ fn remote_console(variable: &str, sleep: &str) {
         panic!("no result: {}", log_text(&state, &console));
     });
     assert_eq!(tab.rows[0][0].display(), "hello");
+
+    // Fetch More reads past the limit (PostgreSQL through its cursor).
+    state.sql.max_rows = 2;
+    let series = if postgres {
+        "SELECT generate_series(1, 5) AS n"
+    } else {
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) \
+         SELECT n FROM c"
+    };
+    run(&mut state, &console, &[series]);
+    let tab = state.sql.files[&console].results.last().unwrap().id;
+    let rows = |state: &DatabaseState| {
+        let tab = state.sql.files[&console].result(tab).unwrap();
+        (tab.rows.len(), tab.complete)
+    };
+    assert_eq!(rows(&state), (2, false), "{}", log_text(&state, &console));
+    for expected in [(4, false), (5, true)] {
+        state.fetch_more(&console, tab);
+        finish(&mut state, &console);
+        assert_eq!(rows(&state), expected, "{}", log_text(&state, &console));
+    }
+    state.sql.max_rows = DEFAULT_RESULT_ROWS;
 
     // Cancel reaches the server: the sleep ends early.
     state.run_sql(&console, PendingRun::new(vec![sleep.into()]));

@@ -178,6 +178,7 @@ impl PhpIdeApp {
         if has_project {
             app.spawn_lsp();
         }
+        app.db.sql.max_rows = app.settings.sql_result_rows;
         app.reload_run_configs();
         // Arquivos passados na CLI: abertos em abas (o último fica ativo).
         for f in &files {
