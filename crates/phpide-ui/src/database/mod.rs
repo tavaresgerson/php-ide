@@ -21,7 +21,7 @@ mod sql_pane;
 mod worker;
 
 #[cfg(test)]
-pub(crate) use console::{ResultView, SqlPrompt};
+pub(crate) use console::{ResultView, SqlFile as SqlFileView, SqlPrompt};
 pub(crate) use data_tabs::{show_data_tab, strip_tabs, DataTabs, StripAction};
 pub(crate) use explorer::show;
 #[cfg(test)]

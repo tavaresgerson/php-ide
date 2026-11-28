@@ -98,6 +98,9 @@ jobs:
       - name: Database tool window (controller and UI gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked database -- --nocapture 2>&1 | tee -a db.log
+      - name: SQL consoles (Phase 16 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_sql_console -- --nocapture 2>&1 | tee -a db.log
       - name: No test skipped for lack of a server
         shell: bash
         run: |

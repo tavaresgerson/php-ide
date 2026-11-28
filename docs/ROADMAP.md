@@ -617,7 +617,13 @@ CI run.
       TLS, SSH tunnel, data grid, CI with real servers) and Phase 15
       (data sources in format 2 with `.env` detection, catalog
       introspection, Database Explorer, table data tabs) are done; the
-      Database tool window is out of `experimental`.
+      Database tool window is out of `experimental`. Phase 16 (SQL
+      consoles and `.sql` files: tree-sitter SQL, run statement /
+      selection, parameters, cancel, result tabs and execution log,
+      history, completion and checks from the cached catalog, Ctrl+B /
+      Ctrl+Q, EXPLAIN and EXPLAIN ANALYZE as a tree and a diagram, auto /
+      manual transactions) is done, its gate green on SQLite, PostgreSQL
+      and MySQL.
   - Data sources: connection dialog per driver (host, port, user,
     password from the system keyring, database, SSL/TLS, SSH tunnel),
     test connection, drivers for MySQL/MariaDB, PostgreSQL, SQLite,
@@ -698,7 +704,6 @@ On top of the 1.x/2.x list above:
 
 - Database grid shows an unknown total by default on purpose; an explicit
   count action is pending (after v1.0).
-- TLS/SSH for database connections are not implemented (after v1.0).
 
 ## Baseline results
 

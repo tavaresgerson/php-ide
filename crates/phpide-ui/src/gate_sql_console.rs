@@ -466,3 +466,270 @@ fn sql_completion_checks_and_navigation_through_the_ui() {
     assert!(worst < std::time::Duration::from_millis(50), "{worst:?}");
     h.state_mut().db.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// The gate of Phase 16.
+
+use egui_kittest::kittest::Queryable;
+
+/// Clicks the button `label` drawn last (a dialog's, over the toolbar's).
+fn click(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
+    let node = h
+        .get_all_by_label(label)
+        .last()
+        .unwrap_or_else(|| panic!("no {label}"));
+    node.click();
+    h.run_steps(3);
+}
+
+fn console_file<'a>(
+    h: &'a Harness<'static, PhpIdeApp>,
+    path: &Path,
+) -> &'a crate::database::SqlFileView {
+    h.state()
+        .db
+        .sql
+        .files
+        .get(path)
+        .expect("the console's state")
+}
+
+fn last_log(h: &Harness<'static, PhpIdeApp>, path: &Path) -> String {
+    console_file(h, path)
+        .log
+        .last()
+        .map(|line| line.message.clone())
+        .unwrap_or_default()
+}
+
+fn count(url: &str, sql: &str) -> String {
+    let mut session = phpide_db::drivers::remote::connect(url).unwrap();
+    match session.execute(sql, &QueryOptions::default()).unwrap() {
+        phpide_db::ExecResult::Rows { rows, .. } => rows[0][0].display(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Phase 16 on one database, through the window: Open Console from the
+/// explorer, a query typed with table and column completion, Execute of a
+/// statement and of a selection, Cancel of a long query, Explain Plan, and
+/// a manual transaction rolled back (from the toolbar and when closing).
+fn console_gate(url: &str, long_query: &str) {
+    setup(
+        url,
+        &[
+            "DROP TABLE IF EXISTS gate_orders",
+            "DROP TABLE IF EXISTS gate_customers",
+            "CREATE TABLE gate_customers (id INTEGER PRIMARY KEY, name VARCHAR(40) NOT NULL)",
+            "CREATE TABLE gate_orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, \
+             total INTEGER, FOREIGN KEY (customer_id) REFERENCES gate_customers(id))",
+            "INSERT INTO gate_customers VALUES (1, 'Ana'), (2, 'Bia')",
+            "INSERT INTO gate_orders VALUES (1, 1, 5), (2, 1, 15), (3, 2, 25)",
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let mut h = harness(&root, Vec::new());
+    let id = {
+        let app = h.state_mut();
+        app.db = DatabaseState::with_secret_store(&root, Box::<SessionOnly>::default());
+        app.tw.set_visible(ToolWindow::Database, true);
+        let driver = DriverKind::from_name(url.split("://").next().unwrap()).unwrap();
+        let mut source = DataSource::new("console gate", driver);
+        let password = source.apply_url(url, &root).unwrap();
+        let id = source.id.clone();
+        app.db
+            .save_source(
+                source,
+                password.map_or(PasswordChange::Keep, PasswordChange::Set),
+            )
+            .unwrap();
+        id
+    };
+    h.run_steps(3);
+
+    // Open Console from the explorer's toolbar.
+    h.get_by_label("console gate").click();
+    h.run_steps(2);
+    click(&mut h, "Open Console");
+    step_until(&mut h, "the console tab", |h| {
+        h.state()
+            .ws
+            .active_buffer()
+            .is_some_and(|b| b.name() == "console gate.sql")
+    });
+    let path = h.state().ws.active_buffer().unwrap().path.clone().unwrap();
+    // The console reads the catalog for its completion.
+    step_until(&mut h, "the catalog", |h| {
+        h.state()
+            .db
+            .catalogs
+            .get(&id)
+            .is_some_and(|c| c.schemas.values().any(|s| s.table("gate_orders").is_some()))
+    });
+
+    // Typing with completion of a table, then of a column through its alias.
+    set_text(&mut h, &path, "|");
+    type_text(&mut h, "SELECT o.total FROM gate_o");
+    assert_eq!(offered(&h).first().map(String::as_str), Some("gate_orders"));
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    type_text(&mut h, " o WHERE o.");
+    assert_eq!(offered(&h), ["id", "customer_id", "total"]);
+    type_text(&mut h, "to");
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    type_text(&mut h, " > 10;");
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+    assert_eq!(
+        text_of(&h, &path),
+        "SELECT o.total FROM gate_orders o WHERE o.total > 10;"
+    );
+
+    // Execute (Ctrl+Enter): the statement under the caret.
+    h.state_mut().editors.request_focus();
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    {
+        let file = console_file(&h, &path);
+        assert_eq!(file.results.len(), 1, "{:?}", file.log.last());
+        assert_eq!(file.results[0].title, "gate_orders");
+        assert_eq!(file.results[0].rows.len(), 2);
+    }
+    assert!(h.query_by_label("Result gate_orders").is_some(), "the grid");
+
+    // Execute a selection: two statements, two result tabs.
+    let text = "SELECT 1 AS one;\nSELECT count(*) AS n FROM gate_customers;\nSELECT 2 AS two;";
+    set_text(&mut h, &path, &format!("{text}|"));
+    let from = text.find("SELECT count").unwrap();
+    {
+        let app = h.state_mut();
+        app.editors.select(&mut app.ws, from, text.chars().count());
+        app.editors.request_focus();
+    }
+    h.run_steps(2);
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    {
+        let file = console_file(&h, &path);
+        let titles: Vec<&str> = file.results.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["gate_customers", "Result 2"]);
+        assert_eq!(file.results[0].rows[0][0].display(), "2");
+    }
+
+    // Cancel (Ctrl+F2) of a long query: the server stops it.
+    set_text(&mut h, &path, &format!("{long_query}|"));
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    step_until(&mut h, "the long query", |h| {
+        h.state().db.sql.files[&path].is_running()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::F2);
+    wait_run(&mut h, &path);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(last_log(&h, &path), "Cancelled");
+
+    // Explain Plan from the toolbar's menu.
+    set_text(
+        &mut h,
+        &path,
+        "SELECT c.name, o.total FROM gate_orders o JOIN gate_customers c ON c.id = o.customer_id|",
+    );
+    click(&mut h, "Explain Plan");
+    click(&mut h, "Explain Plan");
+    wait_plan(&mut h, &path);
+    let plan_nodes = {
+        let file = console_file(&h, &path);
+        let crate::database::ResultView::Result(shown) = file.view else {
+            panic!("the plan is not shown");
+        };
+        file.result(shown)
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .root
+            .walk()
+            .len()
+    };
+    assert!(plan_nodes >= 2, "{plan_nodes}");
+
+    // Manual commit: the DELETE waits in a transaction; Rollback undoes it.
+    h.get_by_label("Auto-commit").click();
+    h.run_steps(2);
+    click(&mut h, "Manual commit");
+    assert!(console_file(&h, &path).manual);
+    set_text(&mut h, &path, "DELETE FROM gate_orders WHERE id = 1|");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    assert!(
+        console_file(&h, &path).in_transaction,
+        "{}",
+        last_log(&h, &path)
+    );
+    h.run_steps(2);
+    assert!(h.query_by_label("Transaction open").is_some());
+    assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "3");
+    click(&mut h, "Rollback");
+    step_until(&mut h, "the rollback", |h| {
+        !h.state().db.sql.files[&path].in_transaction
+    });
+    assert_eq!(last_log(&h, &path), "Rolled back");
+    assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "3");
+
+    // Closing with a transaction open asks; Rollback, then the tab closes.
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    assert!(console_file(&h, &path).in_transaction);
+    let unnamed = crate::gate_a11y::unnamed(&h);
+    assert!(unnamed.is_empty(), "unnamed controls: {unnamed:?}");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::F4);
+    assert!(h.state().db.sql.close_guard.is_some(), "the question");
+    assert!(h
+        .query_by_label_contains("has changes in a transaction that is not committed")
+        .is_some());
+    click(&mut h, "Rollback");
+    step_until(&mut h, "the tab to close", |h| {
+        !h.state()
+            .ws
+            .buffers
+            .iter()
+            .any(|b| b.path.as_deref() == Some(path.as_path()))
+    });
+    assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "3");
+    h.state_mut().db.shutdown();
+    setup(
+        url,
+        &["DROP TABLE gate_orders", "DROP TABLE gate_customers"],
+    );
+}
+
+#[test]
+fn gate_sql_console_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("gate.db").display());
+    console_gate(
+        &url,
+        "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c) SELECT sum(x) FROM c",
+    );
+}
+
+#[test]
+fn gate_sql_console_postgres() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_POSTGRES_URL") else {
+        eprintln!(
+            "BLOCKED: PHPIDE_TEST_POSTGRES_URL missing; the PostgreSQL console gate did not run"
+        );
+        return;
+    };
+    console_gate(&url, "SELECT pg_sleep(30)");
+}
+
+#[test]
+fn gate_sql_console_mysql() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
+        eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; the MySQL console gate did not run");
+        return;
+    };
+    console_gate(&url, "SELECT SLEEP(30)");
+}
