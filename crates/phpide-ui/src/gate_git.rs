@@ -302,6 +302,12 @@ fn commit_a_hunk_push_update_branch_log_and_rollback() {
         "the failed command is in the console (status: {})",
         h.state().ws.message
     );
+    assert!(
+        h.state().event_log.entries().any(|event| {
+            event.tone == crate::design::components::Tone::Error && event.text.contains("failed")
+        }),
+        "the failure is in the Event Log"
+    );
     assert_eq!(h.state().commit_ui.message, "Forbidden");
     git(root, &["rm", "-q", "--cached", "b.php"]);
     std::fs::remove_file(root.join("b.php")).unwrap();
@@ -458,6 +464,12 @@ fn merge_conflict_shows_and_resolves_in_the_commit_window() {
             .is_some_and(|entry| entry.exit.is_some() && !entry.succeeded()),
         "the failed command is in the console (status: {})",
         h.state().ws.message
+    );
+    assert!(
+        h.state().event_log.entries().any(|event| {
+            event.tone == crate::design::components::Tone::Error && event.text.contains("failed")
+        }),
+        "the failure is in the Event Log"
     );
     h.state_mut().tw.set_visible(ToolWindow::Commit, true);
     h.run_steps(3);

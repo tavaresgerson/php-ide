@@ -55,6 +55,15 @@ impl EventLog {
         }
     }
 
+    /// Records `message` now: a failure that must reach the log even when
+    /// the status line shows something else before the frame ends (a Git
+    /// error replaced by a file-watcher notice). The status line showing
+    /// the same text afterwards is not logged twice.
+    pub fn record(&mut self, message: &str, toasts: &mut Toasts) {
+        self.last_message.clear();
+        self.observe(message, toasts);
+    }
+
     fn push(&mut self, event: Event) {
         self.entries.push(event);
         if self.entries.len() > CAPACITY {
@@ -161,5 +170,25 @@ mod tests {
         assert_eq!(classify("PHP run failed (exit 255)"), Tone::Error);
         assert_eq!(classify("2 files have unsaved changes"), Tone::Warning);
         assert_eq!(classify("Indexed 120 files"), Tone::Info);
+    }
+
+    #[test]
+    fn a_recorded_failure_stays_even_when_the_status_line_moves_on() {
+        let mut log = EventLog::default();
+        let mut toasts = Toasts::default();
+        log.record("Git failed: push rejected", &mut toasts);
+        // The status line shows it too: not a second entry.
+        log.observe("Git failed: push rejected", &mut toasts);
+        // A notice replaced it before the frame ended: the failure is kept.
+        log.observe("composer.json updated", &mut toasts);
+        let texts: Vec<&str> = log.entries().map(|event| event.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["composer.json updated", "Git failed: push rejected"]
+        );
+        // The same failure again is a new entry.
+        log.record("Git failed: push rejected", &mut toasts);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.unread(), 2);
     }
 }

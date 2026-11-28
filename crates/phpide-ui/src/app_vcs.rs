@@ -102,6 +102,8 @@ impl PhpIdeApp {
                     } else {
                         format!("Git failed: {message} — {}", detail.trim())
                     };
+                    // A later notice may replace the status line this frame.
+                    self.event_log.record(&self.ws.message, &mut self.toasts);
                     reload_diffs = true;
                 }
                 VcsEvent::CommandFinished {
@@ -124,6 +126,9 @@ impl PhpIdeApp {
                     } else {
                         format!("{title} failed: {summary}")
                     };
+                    if !ok {
+                        self.event_log.record(&self.ws.message, &mut self.toasts);
+                    }
                     if kind.changes_disk() {
                         self.reload_after_git(ctx);
                     }
