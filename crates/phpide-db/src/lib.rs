@@ -4,10 +4,12 @@
 //! Ondas 1 e 2: modelo e UI com SQLite, PostgreSQL e MariaDB reais. Onda 3
 //! (administração avançada e outros SGBDs) permanece fora do recorte.
 
+pub mod catalog_cache;
 pub mod console;
 pub mod contracts;
 pub mod edit;
 pub mod grid;
+pub mod introspect;
 pub mod secret_service;
 pub mod secrets;
 pub mod statements;
