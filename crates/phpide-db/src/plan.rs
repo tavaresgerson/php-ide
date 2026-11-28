@@ -1,0 +1,751 @@
+//! Execution plans (Phase 16.4): EXPLAIN and EXPLAIN ANALYZE as a tree of
+//! nodes with cost, rows and time, from each server's own format:
+//! PostgreSQL `EXPLAIN (FORMAT JSON)`, MySQL 8.3+ `EXPLAIN FORMAT=JSON`
+//! (format 2, a tree), older MySQL `FORMAT=TREE` text, any MySQL-like
+//! server's table form, and SQLite `EXPLAIN QUERY PLAN`.
+//!
+//! EXPLAIN ANALYZE runs the statement: it runs in a transaction (or a
+//! savepoint of the session's own) that is rolled back afterwards, so a
+//! plan never changes data.
+
+use phpide_core::{Component, ErrorKind, IdeError};
+use serde_json::Value as Json;
+
+use crate::contracts::{DbSession, DriverKind, ExecResult, QueryOptions};
+use crate::value::Value;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanNode {
+    /// `Seq Scan on orders o`, `Nested loop inner join`…
+    pub operation: String,
+    /// Conditions, keys, sort keys… as the server writes them.
+    pub details: Vec<(String, String)>,
+    /// Estimated cost, this node and the ones under it.
+    pub cost: Option<f64>,
+    /// Estimated rows.
+    pub rows: Option<f64>,
+    pub actual_rows: Option<f64>,
+    /// Time of this node and the ones under it, every loop (ms).
+    pub time_ms: Option<f64>,
+    pub loops: Option<f64>,
+    pub children: Vec<PlanNode>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    pub root: PlanNode,
+    /// Has actual rows and times (EXPLAIN ANALYZE).
+    pub analyzed: bool,
+    pub planning_ms: Option<f64>,
+    pub execution_ms: Option<f64>,
+    /// The server's own answer.
+    pub raw: String,
+    /// Said above the plan (a server that could not analyze the statement).
+    pub note: Option<String>,
+}
+
+impl PlanNode {
+    /// What this node takes by itself: its time (or cost) minus its
+    /// children's.
+    pub fn own(&self, by_time: bool) -> Option<f64> {
+        let pick = |node: &PlanNode| if by_time { node.time_ms } else { node.cost };
+        let total = pick(self)?;
+        let children: f64 = self.children.iter().filter_map(pick).sum();
+        Some((total - children).max(0.0))
+    }
+
+    /// The nodes in display order, with their depth.
+    pub fn walk(&self) -> Vec<(usize, &PlanNode)> {
+        fn go<'a>(node: &'a PlanNode, depth: usize, out: &mut Vec<(usize, &'a PlanNode)>) {
+            out.push((depth, node));
+            for child in &node.children {
+                go(child, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        go(self, 0, &mut out);
+        out
+    }
+}
+
+/// MySQL leaves the cost out on some nodes (sorts, temporary tables): they
+/// cost what their inputs do.
+fn fill_costs(node: &mut PlanNode) {
+    for child in &mut node.children {
+        fill_costs(child);
+    }
+    if node.cost.is_none() && node.children.iter().any(|c| c.cost.is_some()) {
+        node.cost = Some(node.children.iter().filter_map(|c| c.cost).sum());
+    }
+}
+
+impl Plan {
+    /// Whether nodes are weighed by time (analyzed) or estimated cost.
+    pub fn by_time(&self) -> bool {
+        self.analyzed && self.root.time_ms.is_some()
+    }
+
+    /// The share (0..1) of each node, in [`PlanNode::walk`] order, of the
+    /// whole plan's time or cost.
+    pub fn shares(&self) -> Vec<f64> {
+        let by_time = self.by_time();
+        let nodes = self.root.walk();
+        let own: Vec<f64> = nodes
+            .iter()
+            .map(|(_, node)| node.own(by_time).unwrap_or(0.0))
+            .collect();
+        let total: f64 = own.iter().sum();
+        own.into_iter()
+            .map(|value| if total > 0.0 { value / total } else { 0.0 })
+            .collect()
+    }
+
+    /// Indices (walk order) of the `count` heaviest nodes, heaviest first;
+    /// nodes that take nothing are left out.
+    pub fn hot_spots(&self, count: usize) -> Vec<usize> {
+        let shares = self.shares();
+        let mut order: Vec<usize> = (0..shares.len()).filter(|i| shares[*i] > 0.0).collect();
+        order.sort_by(|a, b| shares[*b].total_cmp(&shares[*a]));
+        order.truncate(count);
+        order
+    }
+}
+
+fn plan_error(message: impl Into<String>) -> IdeError {
+    IdeError::new(
+        Component::Db,
+        "plan",
+        ErrorKind::Other,
+        message,
+        "check the statement and run Explain again",
+    )
+}
+
+fn number(value: &Json) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn text(value: &Json) -> Option<String> {
+    match value {
+        Json::String(text) => Some(text.clone()),
+        Json::Array(items) => Some(
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_string)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Json::Number(n) => Some(n.to_string()),
+        Json::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL
+
+const POSTGRES_DETAILS: &[&str] = &[
+    "Filter",
+    "Index Cond",
+    "Recheck Cond",
+    "Hash Cond",
+    "Merge Cond",
+    "Join Filter",
+    "Sort Key",
+    "Group Key",
+    "Sort Method",
+    "Rows Removed by Filter",
+    "Rows Removed by Join Filter",
+    "Rows Removed by Index Recheck",
+    "Heap Fetches",
+    "Subplan Name",
+    "Workers Planned",
+];
+
+fn postgres_node(node: &Json) -> PlanNode {
+    let kind = node["Node Type"].as_str().unwrap_or("?");
+    let mut operation = match (kind, node["Strategy"].as_str()) {
+        ("Aggregate", Some("Hashed")) => "HashAggregate".to_string(),
+        ("Aggregate", Some("Sorted")) => "GroupAggregate".to_string(),
+        _ => kind.to_string(),
+    };
+    if let Some(join) = node["Join Type"].as_str().filter(|j| *j != "Inner") {
+        operation.push_str(&format!(" ({join})"));
+    }
+    if let Some(index) = node["Index Name"].as_str() {
+        operation.push_str(&format!(" using {index}"));
+    }
+    let relation = node["Relation Name"]
+        .as_str()
+        .or_else(|| node["CTE Name"].as_str())
+        .or_else(|| node["Function Name"].as_str());
+    if let Some(relation) = relation {
+        operation.push_str(&format!(" on {relation}"));
+        if let Some(alias) = node["Alias"].as_str().filter(|a| *a != relation) {
+            operation.push_str(&format!(" {alias}"));
+        }
+    }
+    let mut details: Vec<(String, String)> = POSTGRES_DETAILS
+        .iter()
+        .filter_map(|key| Some((key.to_string(), text(&node[*key])?)))
+        .collect();
+    let hit = node["Shared Hit Blocks"].as_u64();
+    let read = node["Shared Read Blocks"].as_u64();
+    if hit.is_some_and(|h| h > 0) || read.is_some_and(|r| r > 0) {
+        details.push((
+            "Buffers".into(),
+            format!("hit={} read={}", hit.unwrap_or(0), read.unwrap_or(0)),
+        ));
+    }
+    let loops = number(&node["Actual Loops"]);
+    PlanNode {
+        operation,
+        details,
+        cost: number(&node["Total Cost"]),
+        rows: number(&node["Plan Rows"]),
+        actual_rows: number(&node["Actual Rows"]),
+        time_ms: number(&node["Actual Total Time"]).map(|t| t * loops.unwrap_or(1.0)),
+        loops,
+        children: node["Plans"]
+            .as_array()
+            .map(|plans| plans.iter().map(postgres_node).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// PostgreSQL's `EXPLAIN (FORMAT JSON)` answer.
+pub fn parse_postgres(raw: &str) -> Result<Plan, String> {
+    let json: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let top = json.get(0).unwrap_or(&json);
+    let plan = top.get("Plan").ok_or("no plan in the answer")?;
+    let root = postgres_node(plan);
+    Ok(Plan {
+        analyzed: root.time_ms.is_some(),
+        root,
+        planning_ms: number(&top["Planning Time"]),
+        execution_ms: number(&top["Execution Time"]),
+        raw: raw.to_string(),
+        note: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MySQL
+
+const MYSQL_DETAILS: &[(&str, &str)] = &[
+    ("table_name", "Table"),
+    ("index_name", "Index"),
+    ("condition", "Condition"),
+    ("lookup_condition", "Lookup"),
+    ("join_type", "Join"),
+    ("join_algorithm", "Algorithm"),
+    ("sort_fields", "Sort"),
+    ("group_items", "Group"),
+];
+
+fn mysql_node(node: &Json) -> PlanNode {
+    let loops = number(&node["actual_loops"]);
+    PlanNode {
+        operation: node["operation"].as_str().unwrap_or("?").to_string(),
+        details: MYSQL_DETAILS
+            .iter()
+            .filter_map(|(key, label)| Some((label.to_string(), text(&node[*key])?)))
+            .collect(),
+        cost: number(&node["estimated_total_cost"]),
+        rows: number(&node["estimated_rows"]),
+        actual_rows: number(&node["actual_rows"]),
+        time_ms: number(&node["actual_last_row_ms"]).map(|t| t * loops.unwrap_or(1.0)),
+        loops,
+        children: node["inputs"]
+            .as_array()
+            .map(|inputs| inputs.iter().map(mysql_node).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// MySQL 8.3+ `EXPLAIN [ANALYZE] FORMAT=JSON` with format version 2.
+pub fn parse_mysql_json(raw: &str) -> Result<Plan, String> {
+    let json: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    match json["operation"].as_str() {
+        None => return Err("not a format 2 plan".into()),
+        // Single-table UPDATE and DELETE have no tree plan.
+        Some(operation) if operation.starts_with("<not executable") => {
+            return Err(operation.to_string())
+        }
+        Some(_) => {}
+    }
+    let mut root = mysql_node(&json);
+    fill_costs(&mut root);
+    Ok(Plan {
+        analyzed: root.time_ms.is_some(),
+        execution_ms: root.time_ms,
+        root,
+        planning_ms: None,
+        raw: raw.to_string(),
+        note: None,
+    })
+}
+
+/// `key=value` in a `(cost=… rows=…)` group; `a..b` gives `b`.
+fn tree_field(group: &str, key: &str) -> Option<f64> {
+    let start = group.find(&format!("{key}="))? + key.len() + 1;
+    let value: String = group[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ')')
+        .collect();
+    let value = value.rsplit("..").next().unwrap_or(&value);
+    value.parse().ok()
+}
+
+/// MySQL's `FORMAT=TREE` text (and `EXPLAIN ANALYZE` before 8.3).
+pub fn parse_mysql_tree(raw: &str) -> Option<Plan> {
+    let mut stack: Vec<(usize, PlanNode)> = Vec::new();
+    let mut roots: Vec<PlanNode> = Vec::new();
+    let attach =
+        |node: PlanNode, stack: &mut Vec<(usize, PlanNode)>, roots: &mut Vec<PlanNode>| match stack
+            .last_mut()
+        {
+            Some((_, parent)) => parent.children.push(node),
+            None => roots.push(node),
+        };
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        let Some(body) = trimmed.strip_prefix("-> ") else {
+            continue;
+        };
+        let depth = (line.len() - trimmed.len()) / 4;
+        while stack.last().is_some_and(|(d, _)| *d >= depth) {
+            let (_, done) = stack.pop().unwrap();
+            attach(done, &mut stack, &mut roots);
+        }
+        let cut = [
+            body.find("  (cost="),
+            body.find("  (actual"),
+            body.find(" (cost="),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(body.len());
+        let estimate = body.find("(cost=").map(|at| &body[at..]);
+        let actual = body.find("(actual").map(|at| &body[at..]);
+        let loops = actual.and_then(|group| tree_field(group, "loops"));
+        let node = PlanNode {
+            operation: body[..cut].trim().to_string(),
+            details: Vec::new(),
+            cost: estimate.and_then(|group| tree_field(group, "cost")),
+            rows: estimate.and_then(|group| tree_field(group, "rows")),
+            actual_rows: actual.and_then(|group| tree_field(group, "rows")),
+            time_ms: actual
+                .and_then(|group| tree_field(group, "time"))
+                .map(|t| t * loops.unwrap_or(1.0)),
+            loops,
+            children: Vec::new(),
+        };
+        stack.push((depth, node));
+    }
+    while let Some((_, done)) = stack.pop() {
+        attach(done, &mut stack, &mut roots);
+    }
+    let mut root = match roots.len() {
+        0 => return None,
+        1 => roots.remove(0),
+        _ => PlanNode {
+            operation: "Query".into(),
+            children: roots,
+            ..PlanNode::default()
+        },
+    };
+    fill_costs(&mut root);
+    if root.operation.starts_with("<not executable") {
+        return None;
+    }
+    Some(Plan {
+        analyzed: root.time_ms.is_some(),
+        execution_ms: root.time_ms,
+        root,
+        planning_ms: None,
+        raw: raw.to_string(),
+        note: None,
+    })
+}
+
+/// The classic table form of EXPLAIN (MariaDB, older servers): one node
+/// per table, in join order.
+fn table_plan(columns: &[String], rows: &[Vec<Value>]) -> Plan {
+    let at = |name: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let get = |row: &Vec<Value>, name: &str| -> Option<String> {
+        let value = row.get(at(name)?)?;
+        (!value.is_null()).then(|| value.display())
+    };
+    let children = rows
+        .iter()
+        .map(|row| {
+            let table = get(row, "table").unwrap_or_default();
+            let access = get(row, "type").unwrap_or_default();
+            let mut details = Vec::new();
+            for (column, label) in [("key", "Index"), ("ref", "Ref"), ("Extra", "Extra")] {
+                if let Some(value) = get(row, column) {
+                    details.push((label.to_string(), value));
+                }
+            }
+            PlanNode {
+                operation: format!("{access} on {table}"),
+                details,
+                rows: get(row, "rows").and_then(|r| r.parse().ok()),
+                ..PlanNode::default()
+            }
+        })
+        .collect();
+    Plan {
+        root: PlanNode {
+            operation: "Query".into(),
+            children,
+            ..PlanNode::default()
+        },
+        ..Plan::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite
+
+/// `EXPLAIN QUERY PLAN` rows: `id, parent, notused, detail`.
+fn sqlite_plan(rows: &[Vec<Value>]) -> Plan {
+    let int = |value: Option<&Value>| match value {
+        Some(Value::Int(n)) => *n,
+        Some(other) => other.display().parse().unwrap_or(0),
+        None => 0,
+    };
+    let entries: Vec<(i64, i64, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                int(row.first()),
+                int(row.get(1)),
+                row.get(3).map(Value::display).unwrap_or_default(),
+            )
+        })
+        .collect();
+    fn children_of(entries: &[(i64, i64, String)], parent: i64) -> Vec<PlanNode> {
+        entries
+            .iter()
+            .filter(|(_, p, _)| *p == parent)
+            .map(|(id, _, detail)| PlanNode {
+                operation: detail.clone(),
+                children: children_of(entries, *id),
+                ..PlanNode::default()
+            })
+            .collect()
+    }
+    let mut children = children_of(&entries, 0);
+    let root = if children.len() == 1 {
+        children.remove(0)
+    } else {
+        PlanNode {
+            operation: "Query plan".into(),
+            children,
+            ..PlanNode::default()
+        }
+    };
+    Plan {
+        root,
+        ..Plan::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn rows_of(
+    session: &mut dyn DbSession,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), IdeError> {
+    match session.execute(sql, &QueryOptions::default())? {
+        ExecResult::Rows { columns, rows, .. } => Ok((columns, rows)),
+        ExecResult::Affected { .. } => Err(plan_error("the server answered without rows")),
+    }
+}
+
+fn first_text(session: &mut dyn DbSession, sql: &str) -> Result<String, IdeError> {
+    let (_, rows) = rows_of(session, sql)?;
+    rows.first()
+        .and_then(|row| row.first())
+        .map(Value::display)
+        .ok_or_else(|| plan_error("the server answered without a plan"))
+}
+
+fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Plan, IdeError> {
+    match session.kind() {
+        DriverKind::PostgreSql => {
+            let options = if analyze { ", ANALYZE, BUFFERS" } else { "" };
+            let raw = first_text(session, &format!("EXPLAIN (FORMAT JSON{options}) {body}"))?;
+            parse_postgres(&raw).map_err(plan_error)
+        }
+        DriverKind::MySql => {
+            let analyze_word = if analyze { "ANALYZE " } else { "" };
+            if session
+                .execute(
+                    "SET explain_json_format_version = 2",
+                    &QueryOptions::default(),
+                )
+                .is_ok()
+            {
+                let raw = first_text(
+                    session,
+                    &format!("EXPLAIN {analyze_word}FORMAT=JSON {body}"),
+                )?;
+                if let Ok(plan) = parse_mysql_json(&raw) {
+                    return Ok(plan);
+                }
+            }
+            let tree = if analyze {
+                format!("EXPLAIN ANALYZE {body}")
+            } else {
+                format!("EXPLAIN FORMAT=TREE {body}")
+            };
+            if let Ok(raw) = first_text(session, &tree) {
+                if let Some(plan) = parse_mysql_tree(&raw) {
+                    return Ok(plan);
+                }
+            }
+            let (columns, rows) = rows_of(session, &format!("EXPLAIN {body}"))?;
+            let mut plan = table_plan(&columns, &rows);
+            if analyze {
+                plan.note = Some(
+                    "The server cannot analyze this statement: estimated plan, nothing ran".into(),
+                );
+            }
+            Ok(plan)
+        }
+        DriverKind::Sqlite | DriverKind::Fake => {
+            let (_, rows) = rows_of(session, &format!("EXPLAIN QUERY PLAN {body}"))?;
+            let mut plan = sqlite_plan(&rows);
+            if analyze {
+                // SQLite has no EXPLAIN ANALYZE: the statement's own time.
+                let started = std::time::Instant::now();
+                let result = session.execute(body, &QueryOptions::default())?;
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                plan.analyzed = true;
+                plan.execution_ms = Some(elapsed);
+                plan.root.actual_rows = Some(match result {
+                    ExecResult::Rows { rows, .. } => rows.len() as f64,
+                    ExecResult::Affected { count, .. } => count as f64,
+                });
+            }
+            Ok(plan)
+        }
+    }
+}
+
+/// The plan of `sql`. With `analyze` the statement runs, inside a
+/// transaction (or a savepoint) that is rolled back.
+pub fn explain(session: &mut dyn DbSession, sql: &str, analyze: bool) -> Result<Plan, IdeError> {
+    let body = sql.trim().trim_end_matches(';').trim_end();
+    if !analyze {
+        return plan_for(session, body, false);
+    }
+    let own = !session.in_transaction();
+    if own {
+        session.begin()?;
+    } else {
+        session.execute("SAVEPOINT phpide_explain", &QueryOptions::default())?;
+    }
+    let result = plan_for(session, body, true);
+    let undone = if own {
+        session.rollback()
+    } else {
+        session
+            .execute(
+                "ROLLBACK TO SAVEPOINT phpide_explain",
+                &QueryOptions::default(),
+            )
+            .and_then(|_| {
+                session.execute("RELEASE SAVEPOINT phpide_explain", &QueryOptions::default())
+            })
+            .map(|_| ())
+    };
+    let plan = result?;
+    undone?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POSTGRES: &str = r#"[{"Plan": {"Node Type": "Sort", "Startup Cost": 17.26, "Total Cost": 17.38,
+        "Plan Rows": 50, "Actual Total Time": 0.591, "Actual Rows": 50, "Actual Loops": 1,
+        "Sort Key": ["(sum(o.total)) DESC"], "Sort Method": "quicksort",
+        "Plans": [{"Node Type": "Hash Join", "Join Type": "Inner", "Total Cost": 12.77, "Plan Rows": 490,
+          "Actual Total Time": 0.304, "Actual Rows": 490, "Actual Loops": 1, "Hash Cond": "(o.cid = c.id)",
+          "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "px_o", "Alias": "o", "Total Cost": 9.25,
+             "Plan Rows": 490, "Actual Total Time": 0.153, "Actual Rows": 490, "Actual Loops": 1,
+             "Filter": "(total > '10'::numeric)", "Rows Removed by Filter": 10},
+            {"Node Type": "Index Scan", "Index Name": "px_c_pkey", "Relation Name": "px_c", "Alias": "c",
+             "Total Cost": 0.3, "Plan Rows": 1, "Actual Total Time": 0.001, "Actual Rows": 1, "Actual Loops": 490}]}]},
+        "Planning Time": 1.012, "Execution Time": 0.7}]"#;
+
+    #[test]
+    fn postgres_plans_become_trees() {
+        let plan = parse_postgres(POSTGRES).unwrap();
+        assert!(plan.analyzed);
+        assert_eq!(
+            (plan.planning_ms, plan.execution_ms),
+            (Some(1.012), Some(0.7))
+        );
+        let nodes: Vec<(usize, &str)> = plan
+            .root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "Sort"),
+                (1, "Hash Join"),
+                (2, "Seq Scan on px_o o"),
+                (2, "Index Scan using px_c_pkey on px_c c"),
+            ]
+        );
+        let scan = &plan.root.children[0].children[0];
+        assert!(scan
+            .details
+            .contains(&("Filter".into(), "(total > '10'::numeric)".into())));
+        // Loops multiply the time: 0.001 ms × 490.
+        let lookup = &plan.root.children[0].children[1];
+        assert!((lookup.time_ms.unwrap() - 0.49).abs() < 1e-9);
+        // The Sort itself took 0.591 - 0.304 ms.
+        assert!((plan.root.own(true).unwrap() - 0.287).abs() < 1e-9);
+        assert_eq!(plan.hot_spots(1), [3], "the 490 index lookups weigh most");
+        let shares: f64 = plan.shares().iter().sum();
+        assert!((shares - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mysql_tree_text_and_json() {
+        let text = "-> Sort: `sum(o.total)` DESC  (actual time=2.13..2.14 rows=50 loops=1)\n    \
+                    -> Nested loop inner join  (cost=109 rows=167) (actual time=0.0897..1.31 rows=490 loops=1)\n        \
+                    -> Table scan on o  (cost=50.8 rows=500) (actual time=0.0658..0.191 rows=500 loops=1)\n        \
+                    -> Single-row index lookup on c using PRIMARY (id=o.cid)  (cost=0.251 rows=1) (actual time=0.00153..0.00158 rows=1 loops=490)\n";
+        let plan = parse_mysql_tree(text).unwrap();
+        let nodes: Vec<(usize, &str, Option<f64>)> = plan
+            .root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str(), node.rows))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "Sort: `sum(o.total)` DESC", None),
+                (1, "Nested loop inner join", Some(167.0)),
+                (2, "Table scan on o", Some(500.0)),
+                (
+                    2,
+                    "Single-row index lookup on c using PRIMARY (id=o.cid)",
+                    Some(1.0)
+                ),
+            ]
+        );
+        assert_eq!(plan.root.children[0].cost, Some(109.0));
+        assert!(
+            (plan.root.children[0].children[1].time_ms.unwrap() - 0.00158 * 490.0).abs() < 1e-9
+        );
+
+        let json = r#"{"query": "select 1", "operation": "Nested loop inner join", "estimated_total_cost": 109.07,
+            "estimated_rows": 166.6, "inputs": [
+              {"operation": "Table scan on o", "table_name": "px_o", "estimated_total_cost": 50.75, "estimated_rows": 500.0},
+              {"operation": "Single-row index lookup on c using PRIMARY (id=o.cid)", "index_name": "PRIMARY",
+               "estimated_total_cost": 0.25, "estimated_rows": 1.0}]}"#;
+        let plan = parse_mysql_json(json).unwrap();
+        assert!(!plan.analyzed);
+        assert_eq!(plan.root.children.len(), 2);
+        assert_eq!(
+            plan.root.children[0].details,
+            [("Table".to_string(), "px_o".to_string())]
+        );
+        assert_eq!(
+            plan.hot_spots(2),
+            [0, 1],
+            "the join's own cost, then the scan"
+        );
+    }
+
+    /// Real servers: plans of a join, and EXPLAIN ANALYZE of a DELETE that
+    /// leaves the rows where they were.
+    #[test]
+    fn real_servers_explain_and_analyze_without_changing_data() {
+        let mut urls = vec!["sqlite://:memory:".to_string()];
+        for variable in ["PHPIDE_TEST_POSTGRES_URL", "PHPIDE_TEST_MYSQL_URL"] {
+            match std::env::var(variable) {
+                Ok(url) => urls.push(url),
+                Err(_) => eprintln!("BLOCKED: {variable} missing; plans not checked there"),
+            }
+        }
+        for url in urls {
+            let mut s = crate::drivers::remote::connect(&url).unwrap();
+            let kind = s.kind();
+            let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+                s.execute(sql, &QueryOptions::default())
+                    .unwrap_or_else(|e| panic!("{url}: {sql}: {e:?}"));
+            };
+            run(&mut s, "DROP TABLE IF EXISTS plan_o");
+            run(&mut s, "DROP TABLE IF EXISTS plan_c");
+            run(
+                &mut s,
+                "CREATE TABLE plan_c (id INTEGER PRIMARY KEY, city VARCHAR(20))",
+            );
+            run(
+                &mut s,
+                "CREATE TABLE plan_o (id INTEGER PRIMARY KEY, cid INTEGER, total INTEGER, \
+                 FOREIGN KEY (cid) REFERENCES plan_c(id))",
+            );
+            run(&mut s, "INSERT INTO plan_c VALUES (1, 'a'), (2, 'b')");
+            run(
+                &mut s,
+                "INSERT INTO plan_o VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30)",
+            );
+            let query = "SELECT c.city, sum(o.total) FROM plan_o o JOIN plan_c c ON c.id = o.cid GROUP BY c.city;";
+            let plan = explain(&mut *s, query, false).unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            assert!(!plan.analyzed);
+            assert!(plan.root.walk().len() >= 2, "{url}: {plan:#?}");
+            assert!(
+                plan.root
+                    .walk()
+                    .iter()
+                    .any(|(_, n)| n.operation.contains("plan_o") || n.operation.contains(" o")),
+                "{url}: {plan:#?}"
+            );
+            if kind != DriverKind::Sqlite {
+                assert!(plan.root.cost.is_some(), "{url}: costs");
+            }
+            let analyzed = explain(&mut *s, query, true).unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            assert!(analyzed.analyzed, "{url}");
+            // EXPLAIN ANALYZE of a write is rolled back.
+            let delete = explain(&mut *s, "DELETE FROM plan_o WHERE total > 0", true)
+                .unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            // MySQL has no analyzed plan of a single-table DELETE.
+            assert!(
+                delete.analyzed || delete.note.is_some(),
+                "{url}: {delete:#?}"
+            );
+            let ExecResult::Rows { rows, .. } = s
+                .execute("SELECT count(*) FROM plan_o", &QueryOptions::default())
+                .unwrap()
+            else {
+                panic!("count")
+            };
+            assert_eq!(rows[0][0].display(), "3", "{url}: the rows are still there");
+            assert!(!s.in_transaction(), "{url}");
+            run(&mut s, "DROP TABLE plan_o");
+            run(&mut s, "DROP TABLE plan_c");
+        }
+    }
+}

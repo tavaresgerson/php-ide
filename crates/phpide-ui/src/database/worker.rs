@@ -46,6 +46,13 @@ pub(super) enum Command {
         max_rows: u64,
         manual: bool,
     },
+    /// The plan of a statement (16.4); `analyze` runs it, rolled back.
+    Explain {
+        run: u64,
+        sql: String,
+        schema: Option<String>,
+        analyze: bool,
+    },
     Commit,
     Rollback,
     Shutdown,
@@ -77,6 +84,11 @@ pub(super) enum Event {
     },
     /// After Commit or Rollback: whether a transaction is still open.
     Transaction(Result<bool, String>),
+    Plan {
+        run: u64,
+        result: Result<phpide_db::plan::Plan, String>,
+        elapsed: Duration,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,20 +118,61 @@ fn statement_error(error: &phpide_core::IdeError) -> String {
     }
 }
 
+/// Makes `schema` the session's default one when it is not already.
+fn switch_schema(
+    session: &mut dyn DbSession,
+    dialect: phpide_sql::Dialect,
+    current: &mut Option<String>,
+    schema: Option<String>,
+) -> Result<(), String> {
+    let Some(schema) = schema.filter(|schema| current.as_ref() != Some(schema)) else {
+        return Ok(());
+    };
+    if let Some(sql) = dialect.use_schema(&schema) {
+        session
+            .execute(&sql, &QueryOptions::default())
+            .map_err(|error| {
+                format!(
+                    "could not switch to schema {schema}: {}",
+                    statement_error(&error)
+                )
+            })?;
+    }
+    *current = Some(schema);
+    Ok(())
+}
+
 fn send(events: &mpsc::Sender<Event>, event: Event) -> bool {
     events.send(event).is_ok()
 }
 
 impl Worker {
-    pub fn start(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
-        Self::spawn(source, root, secrets, Role::Explorer)
+    /// `typed`: a password just saved, before the keyring has it.
+    pub fn start(
+        source: DataSource,
+        root: PathBuf,
+        secrets: SharedSecrets,
+        typed: Option<String>,
+    ) -> Self {
+        Self::spawn(source, root, secrets, typed, Role::Explorer)
     }
 
-    pub fn console(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
-        Self::spawn(source, root, secrets, Role::Console)
+    pub fn console(
+        source: DataSource,
+        root: PathBuf,
+        secrets: SharedSecrets,
+        typed: Option<String>,
+    ) -> Self {
+        Self::spawn(source, root, secrets, typed, Role::Console)
     }
 
-    fn spawn(source: DataSource, root: PathBuf, secrets: SharedSecrets, role: Role) -> Self {
+    fn spawn(
+        source: DataSource,
+        root: PathBuf,
+        secrets: SharedSecrets,
+        typed: Option<String>,
+        role: Role,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = mpsc::channel::<Event>();
         let cancel: Arc<Mutex<Option<CancelCallback>>> = Arc::new(Mutex::new(None));
@@ -133,7 +186,7 @@ impl Worker {
         let join = std::thread::Builder::new()
             .name(format!("{prefix}-{}", source.name))
             .spawn(move || {
-                let opened = password(&secrets, &source, None)
+                let opened = password(&secrets, &source, typed)
                     .and_then(|password| open(&source.connection_url(&root, password.as_deref())));
                 let mut session = match opened {
                     Ok((session, version)) => {
@@ -210,31 +263,20 @@ impl Worker {
                         } => {
                             let stopped = || worker_stop.load(Ordering::SeqCst) == run;
                             let mut failed = false;
-                            if let Some(schema) =
-                                schema.filter(|schema| current_schema.as_ref() != Some(schema))
+                            let started = Instant::now();
+                            if let Err(error) =
+                                switch_schema(&mut *session, dialect, &mut current_schema, schema)
                             {
-                                if let Some(sql) = dialect.use_schema(&schema) {
-                                    let started = Instant::now();
-                                    match session.execute(&sql, &QueryOptions::default()) {
-                                        Ok(_) => current_schema = Some(schema),
-                                        Err(error) => {
-                                            failed = true;
-                                            let outcome = Err(format!(
-                                                "could not switch to schema {schema}: {}",
-                                                statement_error(&error)
-                                            ));
-                                            send(
-                                                &event_tx,
-                                                Event::Statement {
-                                                    run,
-                                                    index: 0,
-                                                    outcome,
-                                                    elapsed: started.elapsed(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
+                                failed = true;
+                                send(
+                                    &event_tx,
+                                    Event::Statement {
+                                        run,
+                                        index: 0,
+                                        outcome: Err(error),
+                                        elapsed: started.elapsed(),
+                                    },
+                                );
                             }
                             let options = QueryOptions {
                                 max_rows: Some(max_rows),
@@ -274,6 +316,25 @@ impl Worker {
                                 run,
                                 cancelled: stopped(),
                                 in_transaction: session.in_transaction(),
+                            }
+                        }
+                        Command::Explain {
+                            run,
+                            sql,
+                            schema,
+                            analyze,
+                        } => {
+                            let started = Instant::now();
+                            let result =
+                                switch_schema(&mut *session, dialect, &mut current_schema, schema)
+                                    .and_then(|()| {
+                                        phpide_db::plan::explain(&mut *session, &sql, analyze)
+                                            .map_err(|error| statement_error(&error))
+                                    });
+                            Event::Plan {
+                                run,
+                                result,
+                                elapsed: started.elapsed(),
                             }
                         }
                         Command::Commit => Event::Transaction(

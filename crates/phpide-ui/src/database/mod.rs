@@ -15,12 +15,13 @@ mod console;
 mod data_tabs;
 mod dialog;
 mod explorer;
+mod plan_view;
 mod sql_assist;
 mod sql_pane;
 mod worker;
 
 #[cfg(test)]
-pub(crate) use console::ResultView;
+pub(crate) use console::{ResultView, SqlPrompt};
 pub(crate) use data_tabs::{show_data_tab, strip_tabs, DataTabs, StripAction};
 pub(crate) use explorer::show;
 #[cfg(test)]
@@ -75,7 +76,7 @@ enum Background {
     },
     Detected(Vec<Detected>),
     Cache(String, CachedCatalog),
-    SecretSaved(Result<(), String>),
+    SecretSaved(String, Result<(), String>),
     Test(u64, Result<String, String>),
 }
 
@@ -123,6 +124,10 @@ pub struct DatabaseState {
     pub(crate) status: String,
     tests: HashMap<u64, Option<Result<String, String>>>,
     next_test: u64,
+    /// Passwords saved this moment and not yet in the keyring (written in
+    /// the background): connections opened meanwhile use them. In memory
+    /// only, gone once the keyring has them.
+    fresh_passwords: HashMap<String, String>,
     /// Consoles and `.sql` files.
     pub(crate) sql: console::SqlFiles,
 }
@@ -207,6 +212,7 @@ impl DatabaseState {
             status: String::new(),
             tests: HashMap::new(),
             next_test: 0,
+            fresh_passwords: HashMap::new(),
             sql: console::SqlFiles::new(consoles),
         }
     }
@@ -267,7 +273,8 @@ impl DatabaseState {
         let Some(source) = self.source(id).cloned() else {
             return;
         };
-        let worker = worker::Worker::start(source, self.root.clone(), self.secrets.clone());
+        let typed = self.fresh_passwords.get(id).cloned();
+        let worker = worker::Worker::start(source, self.root.clone(), self.secrets.clone(), typed);
         self.connections.insert(
             id.to_string(),
             Connection {
@@ -410,7 +417,18 @@ impl DatabaseState {
         self.store
             .save(source.clone())
             .map_err(|error| error.to_string())?;
+        match &password {
+            PasswordChange::Set(typed) => {
+                self.fresh_passwords
+                    .insert(source.id.clone(), typed.clone());
+            }
+            PasswordChange::Clear => {
+                self.fresh_passwords.remove(&source.id);
+            }
+            PasswordChange::Keep => {}
+        }
         if password != PasswordChange::Keep {
+            let id = source.id.clone();
             let secrets = self.secrets.clone();
             let sender = self.background_tx.clone();
             let key = password_key(&source.id);
@@ -426,15 +444,17 @@ impl DatabaseState {
                             PasswordChange::Keep => Ok(()),
                         };
                         let _ = sender.send(Background::SecretSaved(
+                            id,
                             result.map_err(|error| error.to_string()),
                         ));
                         return;
                     }
                     drop(guard);
                     if std::time::Instant::now() > deadline {
-                        let _ = sender.send(Background::SecretSaved(Err(
-                            "the keyring did not open; the password was not saved".into(),
-                        )));
+                        let _ = sender.send(Background::SecretSaved(
+                            id,
+                            Err("the keyring did not open; the password was not saved".into()),
+                        ));
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -467,6 +487,7 @@ impl DatabaseState {
         self.catalogs.remove(id);
         self.tabs.close_source(id);
         self.forget_sql_source(id);
+        self.fresh_passwords.remove(id);
         let secrets = self.secrets.clone();
         let key = password_key(id);
         std::thread::spawn(move || {
@@ -648,10 +669,13 @@ impl DatabaseState {
                     }
                     catalog.revision += 1;
                 }
-                Background::SecretSaved(Err(error)) => {
+                Background::SecretSaved(id, Err(error)) => {
+                    self.fresh_passwords.remove(&id);
                     self.notice = Some(format!("The password was not saved: {error}"))
                 }
-                Background::SecretSaved(Ok(())) => {}
+                Background::SecretSaved(id, Ok(())) => {
+                    self.fresh_passwords.remove(&id);
+                }
                 Background::Test(id, result) => {
                     if let Some(slot) = self.tests.get_mut(&id) {
                         *slot = Some(result);
@@ -764,7 +788,10 @@ impl DatabaseState {
             },
             Event::Page(tab, result) => self.tabs.loaded(tab, result),
             // Console events come from console workers only.
-            Event::Statement { .. } | Event::RunDone { .. } | Event::Transaction(_) => {}
+            Event::Statement { .. }
+            | Event::RunDone { .. }
+            | Event::Transaction(_)
+            | Event::Plan { .. } => {}
         }
     }
 }

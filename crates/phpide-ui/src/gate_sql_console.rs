@@ -117,6 +117,55 @@ fn execute_at(h: &mut Harness<'static, PhpIdeApp>, path: &Path, needle: &str) {
     app.execute_sql();
 }
 
+/// Explain Plan (or Analyze) with the caret on `needle`'s statement.
+fn explain_at(h: &mut Harness<'static, PhpIdeApp>, path: &Path, needle: &str, analyze: bool) {
+    let app = h.state_mut();
+    let index = app
+        .ws
+        .buffers
+        .iter()
+        .position(|b| b.path.as_deref() == Some(path))
+        .unwrap();
+    app.ws.active = index;
+    let text = app.ws.buffers[index].document.rope().to_string();
+    let char = text[..text.find(needle).unwrap()].chars().count();
+    app.editors.set_caret(&mut app.ws, char);
+    app.explain_sql(analyze);
+    if !analyze {
+        wait_plan(h, path);
+    }
+}
+
+fn wait_plan(h: &mut Harness<'static, PhpIdeApp>, path: &Path) {
+    let path = path.to_path_buf();
+    step_until(h, "the plan", move |h| {
+        let file = &h.state().db.sql.files[&path];
+        !file.is_running()
+            && matches!(file.view, crate::database::ResultView::Result(id)
+                if file.result(id).is_some_and(|tab| tab.plan.is_some()))
+    });
+}
+
+/// Answers the EXPLAIN ANALYZE question with "Run and Explain".
+fn confirm_analyze(h: &mut Harness<'static, PhpIdeApp>, path: &Path) {
+    let prompt = h.state_mut().db.sql.file(path).prompt.take();
+    let Some(crate::database::SqlPrompt::Analyze { mut pending }) = prompt else {
+        panic!("EXPLAIN ANALYZE was not asked: {prompt:?}");
+    };
+    pending.confirmed = true;
+    h.state_mut().db.run_sql(path, pending);
+    wait_plan(h, path);
+}
+
+fn set_diagram(h: &mut Harness<'static, PhpIdeApp>, path: &Path) {
+    let file = h.state_mut().db.sql.file(path);
+    if let crate::database::ResultView::Result(id) = file.view {
+        if let Some(tab) = file.results.iter_mut().find(|tab| tab.id == id) {
+            tab.diagram = true;
+        }
+    }
+}
+
 fn wait_run(h: &mut Harness<'static, PhpIdeApp>, path: &Path) {
     let path = path.to_path_buf();
     step_until(h, "the run", move |h| {
@@ -189,6 +238,23 @@ fn sql_console_screenshots() {
     // The query history.
     h.state_mut().open_sql_history(&path);
     shoot(&mut h, ThemeId::Dark, "history-dark");
+    h.state_mut().db.sql.history = None;
+    // Plans: the tree, the diagram, then EXPLAIN ANALYZE (asked first),
+    // in a taller results panel.
+    let fraction = egui::Id::new(("sql-results-fraction", &path));
+    h.ctx.data_mut(|d| d.insert_temp(fraction, 0.62f32));
+    explain_at(&mut h, &path, "SELECT c.city", false);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("plan-tree-{label}"));
+    }
+    set_diagram(&mut h, &path);
+    shoot(&mut h, ThemeId::Dark, "plan-diagram-dark");
+    explain_at(&mut h, &path, "SELECT c.city", true);
+    shoot(&mut h, ThemeId::Dark, "analyze-confirm-dark");
+    confirm_analyze(&mut h, &path);
+    set_diagram(&mut h, &path);
+    shoot(&mut h, ThemeId::Dark, "plan-analyzed-dark");
+    shoot(&mut h, ThemeId::Light, "plan-analyzed-light");
     h.state_mut().db.shutdown();
     setup(&url, &["DROP SCHEMA shop CASCADE"]);
 }

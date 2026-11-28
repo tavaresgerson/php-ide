@@ -103,6 +103,11 @@ pub enum Command {
     /// SQL files and consoles: the statement under the caret or the
     /// selection.
     ExecuteSql,
+    /// The plan of the statement under the caret (16.4).
+    ExplainPlan,
+    /// The plan with actual rows and times (runs the statement, rolled
+    /// back).
+    ExplainAnalyze,
     // Git
     GitCommit,
     GitPush,
@@ -256,6 +261,7 @@ pub fn icon(id: Command) -> Option<IconId> {
         K::ShowContextActions => I::Hint,
         K::RefreshTree => I::Refresh,
         K::ExecuteSql => I::Run,
+        K::ExplainPlan | K::ExplainAnalyze => I::Hierarchy,
         _ => return None,
     })
 }
@@ -969,6 +975,8 @@ pub const REGISTRY: &[CommandSpec] = &[
         &[ctrl(Key::Enter)],
         true,
     ),
+    spec(K::ExplainPlan, C::Run, "Explain Plan", &[], true),
+    spec(K::ExplainAnalyze, C::Run, "Explain Analyze…", &[], true),
     spec(
         K::ToggleBreakpoint,
         C::Run,

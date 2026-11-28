@@ -13,6 +13,7 @@ pub mod edit;
 pub mod env_detect;
 pub mod grid;
 pub mod introspect;
+pub mod plan;
 pub mod secret_service;
 pub mod secrets;
 pub mod statements;

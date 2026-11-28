@@ -72,6 +72,7 @@ impl GridSource for RowsSource<'_> {
 
 enum SqlAction {
     Execute,
+    Explain(bool),
     Cancel,
     History,
     BindSource(Option<String>),
@@ -159,6 +160,44 @@ impl PhpIdeApp {
             }
         };
         self.run_statements(&path, PendingRun::new(statements));
+    }
+
+    /// Explain Plan / Explain Analyze: the selected statement, or the one
+    /// under the caret.
+    pub(crate) fn explain_sql(&mut self, analyze: bool) {
+        let Some(index) = self.focused_buffer() else {
+            return;
+        };
+        if !is_sql(&self.editors.detect(&self.ws.buffers[index])) {
+            self.ws.message = "Explain works in SQL files and database consoles".into();
+            return;
+        }
+        let Some(path) = self.ws.buffers[index].path.clone() else {
+            return;
+        };
+        if self.db.sql_binding(&path).is_none() {
+            self.ws.message = "Choose a data source for this file (above the editor)".into();
+            return;
+        }
+        let dialect = self.db.sql_dialect(&path);
+        let rope = self.ws.buffers[index].document.rope().clone();
+        let text = rope.to_string();
+        let len = rope.len_chars();
+        let (start, end) = self.editors.selection(&self.ws).unwrap_or((0, 0));
+        let (start, end) = (start.min(len), end.min(len));
+        let statement = if start != end {
+            let (a, b) = (rope.char_to_byte(start), rope.char_to_byte(end));
+            split_statements(&text[a..b], dialect).into_iter().next()
+        } else {
+            match caret_target(&text, dialect, rope.char_to_byte(start)) {
+                CaretTarget::Statement(range) => Some(text[range].to_string()),
+                _ => None,
+            }
+        };
+        match statement {
+            Some(statement) => self.run_statements(&path, PendingRun::explain(statement, analyze)),
+            None => self.ws.message = "Put the caret on the statement to explain".into(),
+        }
     }
 
     fn run_statements(&mut self, path: &Path, pending: PendingRun) {
@@ -299,6 +338,10 @@ impl PhpIdeApp {
                 self.editors.request_focus();
                 self.execute_sql();
             }
+            SqlAction::Explain(analyze) => {
+                self.editors.request_focus();
+                self.explain_sql(analyze);
+            }
             SqlAction::Cancel => {
                 self.db.cancel_sql(path);
             }
@@ -402,6 +445,21 @@ impl PhpIdeApp {
             {
                 actions.push(SqlAction::Cancel);
             }
+            let explain = IconButton::new(IconId::Hierarchy, "Explain Plan")
+                .enabled(binding.is_some() && !running)
+                .show(ui);
+            egui::Popup::menu(&explain).show(|ui| {
+                use crate::design::components::menu_item;
+                ui.set_min_width(200.0);
+                if menu_item(ui, Some(IconId::Hierarchy), "Explain Plan", "", true).clicked() {
+                    actions.push(SqlAction::Explain(false));
+                    ui.close();
+                }
+                if menu_item(ui, None, "Explain Analyze…", "", true).clicked() {
+                    actions.push(SqlAction::Explain(true));
+                    ui.close();
+                }
+            });
             ui.add_space(space::S3);
             let mut mode = usize::from(manual);
             let modes = ["Auto-commit", "Manual commit"];
@@ -582,8 +640,13 @@ impl PhpIdeApp {
                 }
                 for tab in &file.results {
                     let active = view == ResultView::Result(tab.id);
+                    let icon = if tab.plan.is_some() {
+                        IconId::Hierarchy
+                    } else {
+                        IconId::Table
+                    };
                     let shown = Tab::new(&tab.title)
-                        .icon(IconId::Table, p.accent)
+                        .icon(icon, p.accent)
                         .pinned(tab.pinned)
                         .active(active)
                         .show(ui);
@@ -671,6 +734,10 @@ impl PhpIdeApp {
                 let Some(tab) = file.results.iter_mut().find(|tab| tab.id == id) else {
                     return;
                 };
+                if let Some(plan) = &tab.plan {
+                    super::plan_view::show_plan(ui, tab.id, plan, &mut tab.diagram);
+                    return;
+                }
                 ui.add_space(space::S2);
                 ui.horizontal(|ui| {
                     ui.add_space(space::S4);
@@ -768,6 +835,34 @@ impl PhpIdeApp {
                                 if Button::primary("Statement Above").show(ui).clicked() {
                                     run = Some(PendingRun::new(vec![sql.clone()]));
                                 }
+                            }
+                        },
+                    );
+                close |= response.dismissed;
+            }
+            SqlPrompt::Analyze { pending } => {
+                let statement = pending.statements.first().cloned().unwrap_or_default();
+                let response = Dialog::new("sql-analyze", "Run EXPLAIN ANALYZE?")
+                    .width(520.0)
+                    .show(
+                        ctx,
+                        |ui| {
+                            ui.label(
+                                "EXPLAIN ANALYZE runs the statement to measure it. It runs in a \
+                                 transaction that is rolled back, so no data changes, but it \
+                                 takes as long as the statement itself.",
+                            );
+                            ui.add_space(space::S3);
+                            code(ui, &statement);
+                        },
+                        |ui| {
+                            if Button::new("Cancel").show(ui).clicked() {
+                                close = true;
+                            }
+                            if Button::primary("Run and Explain").show(ui).clicked() {
+                                let mut confirmed = pending.clone();
+                                confirmed.confirmed = true;
+                                run = Some(confirmed);
                             }
                         },
                     );

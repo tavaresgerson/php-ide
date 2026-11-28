@@ -87,6 +87,8 @@ impl PhpIdeApp {
                 }
             }
             Command::ExecuteSql => self.execute_sql(),
+            Command::ExplainPlan => self.explain_sql(false),
+            Command::ExplainAnalyze => self.explain_sql(true),
             Command::ToggleBreakpoint => {
                 // While debugging, F9 resumes; otherwise it toggles a
                 // breakpoint on the caret line.

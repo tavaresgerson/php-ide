@@ -44,6 +44,10 @@ pub(crate) struct ResultTab {
     /// Kept when the next run starts.
     pub pinned: bool,
     pub grid: DataGridState,
+    /// An execution plan instead of rows (16.4).
+    pub plan: Option<phpide_db::plan::Plan>,
+    /// The plan as a diagram (otherwise a tree).
+    pub diagram: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,8 @@ pub(crate) struct RunState {
     pub source: String,
     results: usize,
     changed_catalog: bool,
+    /// A plan is being read (`Some(analyze)`), not statements run.
+    pub explain: Option<bool>,
 }
 
 /// Statements on their way to the server, through the questions before it.
@@ -90,6 +96,8 @@ pub(crate) struct PendingRun {
     pub confirmed: bool,
     /// Parameter values, once asked.
     pub values: Option<BTreeMap<String, String>>,
+    /// Explain the statement instead (`Some(analyze)`).
+    pub explain: Option<bool>,
 }
 
 impl PendingRun {
@@ -98,6 +106,15 @@ impl PendingRun {
             statements,
             confirmed: false,
             values: None,
+            explain: None,
+        }
+    }
+
+    /// The plan of one statement.
+    pub fn explain(statement: String, analyze: bool) -> Self {
+        PendingRun {
+            explain: Some(analyze),
+            ..PendingRun::new(vec![statement])
         }
     }
 }
@@ -122,6 +139,8 @@ pub(crate) enum SqlPrompt {
         values: Vec<String>,
         pending: PendingRun,
     },
+    /// EXPLAIN ANALYZE runs the statement.
+    Analyze { pending: PendingRun },
 }
 
 /// A console or `.sql` file that runs statements.
@@ -475,7 +494,8 @@ impl DatabaseState {
             self.status = "A run is in progress (Ctrl+F2 cancels it)".into();
             return;
         }
-        if source.read_only {
+        // A plain EXPLAIN runs nothing.
+        if source.read_only && pending.explain != Some(false) {
             if let Some(refused) = pending
                 .statements
                 .iter()
@@ -493,7 +513,11 @@ impl DatabaseState {
                 return;
             }
         }
-        if !pending.confirmed {
+        if pending.explain == Some(true) && !pending.confirmed {
+            self.sql.file(path).prompt = Some(SqlPrompt::Analyze { pending });
+            return;
+        }
+        if !pending.confirmed && pending.explain.is_none() {
             let unbounded = pending.statements.iter().find_map(|sql| {
                 analysis::unbounded_write(sql, dialect).map(|verb| (verb, sql.clone()))
             });
@@ -550,7 +574,7 @@ impl DatabaseState {
             .map(|(sql, found)| params::substitute(sql, found, &values))
             .collect();
         self.sql.param_values.extend(values);
-        self.start_run(path, &source, binding.schema, statements);
+        self.start_run(path, &source, binding.schema, statements, pending.explain);
     }
 
     fn start_run(
@@ -559,16 +583,18 @@ impl DatabaseState {
         source: &DataSource,
         schema: Option<String>,
         statements: Vec<String>,
+        explain: Option<bool>,
     ) {
         let id = self.sql.next();
         let (root, secrets) = (self.root.clone(), self.secrets.clone());
+        let typed = self.fresh_passwords.get(&source.id).cloned();
         let file = self.sql.file(path);
         let failed = matches!(file.link, Some(Link::Failed(_)));
         if file.worker_source.as_deref() != Some(source.id.as_str()) || failed {
             file.close_worker();
         }
         if file.worker.is_none() {
-            file.worker = Some(Worker::console(source.clone(), root, secrets));
+            file.worker = Some(Worker::console(source.clone(), root, secrets, typed));
             file.worker_source = Some(source.id.clone());
             file.link = Some(Link::Connecting);
             file.log(
@@ -591,16 +617,27 @@ impl DatabaseState {
             source: source.id.clone(),
             results: 0,
             changed_catalog: false,
+            explain,
         });
-        let sent = file.worker.as_ref().is_some_and(|worker| {
-            worker.send(Command::Run {
+        let command = match explain {
+            Some(analyze) => Command::Explain {
+                run: id,
+                sql: statements.into_iter().next().unwrap_or_default(),
+                schema,
+                analyze,
+            },
+            None => Command::Run {
                 run: id,
                 statements,
                 schema,
                 max_rows: MAX_ROWS,
                 manual,
-            })
-        });
+            },
+        };
+        let sent = file
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.send(command));
         if !sent {
             file.close_worker();
             file.log(LogKind::Error, None, "The connection was closed; run again");
@@ -752,6 +789,8 @@ impl DatabaseState {
                             elapsed,
                             pinned: false,
                             grid: DataGridState::new(),
+                            plan: None,
+                            diagram: false,
                         });
                         if first {
                             file.view = ResultView::Result(next);
@@ -812,6 +851,56 @@ impl DatabaseState {
                 self.sql.save_history(&state.source);
                 if state.changed_catalog && self.is_connected(&state.source) {
                     self.refresh_source(&state.source);
+                }
+            }
+            Event::Plan {
+                run,
+                result,
+                elapsed,
+            } => {
+                let next = self.sql.next();
+                let file = self.sql.file(path);
+                let Some(state) = file.run.take_if(|state| state.id == run) else {
+                    return;
+                };
+                let sql = state.statements.first().cloned().unwrap_or_default();
+                let analyze = state.explain == Some(true);
+                match result {
+                    Ok(plan) => {
+                        let nodes = plan.root.walk().len();
+                        let mut message = format!(
+                            "{} of {} in {}",
+                            if plan.analyzed {
+                                "Analyzed plan"
+                            } else {
+                                "Plan"
+                            },
+                            plural(nodes as u64, "node", "nodes"),
+                            millis(elapsed)
+                        );
+                        if let Some(note) = &plan.note {
+                            message.push_str(&format!(" ({note})"));
+                        }
+                        file.log(LogKind::Statement, Some(sql.clone()), message);
+                        file.results.push(ResultTab {
+                            id: next,
+                            title: if analyze { "Plan (analyze)" } else { "Plan" }.into(),
+                            sql,
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            complete: true,
+                            elapsed,
+                            pinned: false,
+                            grid: DataGridState::new(),
+                            plan: Some(plan),
+                            diagram: false,
+                        });
+                        file.view = ResultView::Result(next);
+                    }
+                    Err(error) => {
+                        file.log(LogKind::Error, Some(sql), error);
+                        file.view = ResultView::Output;
+                    }
                 }
             }
             Event::Transaction(result) => {
