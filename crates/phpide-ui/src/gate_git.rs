@@ -83,6 +83,11 @@ fn repos() -> Repos {
     );
     std::fs::write(root.join("a.php"), lines(30)).unwrap();
     std::fs::write(root.join("composer.json"), "{}").unwrap();
+    // As after `composer install`. Without vendor/ the IDE's "vendor/ is
+    // missing" notice lands in the status line whenever the file watcher
+    // gets to it, and under load that was after the commit message the
+    // tests read. (Git does not track the empty directory.)
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "Initial import"]);
     git(&root, &["push", "-q", "-u", "origin", "main"]);
@@ -285,9 +290,16 @@ fn commit_a_hunk_push_update_branch_log_and_rollback() {
     });
     h.run_steps(3);
     assert!(h.query_by_label("lint: FORBIDDEN is not allowed").is_some());
+    // The failure is checked in the Git console, which keeps it: the status
+    // line can be replaced at any moment by a file-watcher notice (e.g.
+    // "composer.json updated"), which made this flaky under load.
     assert!(
-        h.state().ws.message.contains("failed"),
-        "{}",
+        h.state()
+            .vcs
+            .console
+            .last()
+            .is_some_and(|entry| entry.exit.is_some() && !entry.succeeded()),
+        "the failed command is in the console (status: {})",
         h.state().ws.message
     );
     assert_eq!(h.state().commit_ui.message, "Forbidden");
@@ -435,9 +447,16 @@ fn merge_conflict_shows_and_resolves_in_the_commit_window() {
     wait(&mut h, "the merge", |app| {
         settled(app) && app.vcs.snapshot().is_some_and(|s| s.operation.is_some())
     });
+    // The failure is checked in the Git console, which keeps it: the status
+    // line can be replaced at any moment by a file-watcher notice (e.g.
+    // "composer.json updated"), which made this flaky under load.
     assert!(
-        h.state().ws.message.contains("failed"),
-        "{}",
+        h.state()
+            .vcs
+            .console
+            .last()
+            .is_some_and(|entry| entry.exit.is_some() && !entry.succeeded()),
+        "the failed command is in the console (status: {})",
         h.state().ws.message
     );
     h.state_mut().tw.set_visible(ToolWindow::Commit, true);
