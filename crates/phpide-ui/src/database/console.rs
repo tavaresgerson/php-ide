@@ -161,8 +161,6 @@ pub(crate) struct SqlFile {
     pub prompt: Option<SqlPrompt>,
     /// "Committed" or "Rolled back", while the worker does it.
     pending_transaction: Option<&'static str>,
-    /// Close the tab once the transaction ended (closing asked for it).
-    pub close_when_done: bool,
     /// Text revision and catalog last checked for unknown names.
     pub checked: Option<(u64, usize)>,
 }
@@ -183,11 +181,6 @@ impl SqlFile {
 
     pub fn is_running(&self) -> bool {
         self.run.is_some()
-    }
-
-    /// Ready to close after Commit or Rollback from the close question.
-    pub fn closable(&self) -> bool {
-        self.close_when_done && !self.in_transaction && self.pending_transaction.is_none()
     }
 
     pub fn result(&self, id: u64) -> Option<&ResultTab> {
@@ -233,12 +226,47 @@ pub(crate) struct SqlFiles {
     /// The last value typed for each parameter.
     pub param_values: BTreeMap<String, String>,
     pub history: Option<HistoryView>,
-    /// A tab closed with a transaction open: Commit, Rollback or keep it.
-    pub close_guard: Option<PathBuf>,
+    /// Tabs closed with transactions open: Commit, Rollback or keep them.
+    pub close_guard: Option<CloseGuard>,
     /// Completion models by data source, with the catalog revision and
     /// search path they were built for.
     pub(crate) catalogs: CompletionModels,
     next_id: u64,
+}
+
+/// What closed the tabs that have transactions open, done once they end.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GuardedClose {
+    Tab(PathBuf),
+    Others(usize),
+    All {
+        keep_pinned: bool,
+    },
+    /// Close Project (back to Home).
+    Home,
+    /// Open another project in this window.
+    Project(PathBuf),
+    Exit,
+}
+
+/// The question asked before closing tabs whose transactions are open
+/// (16.5): every console or file that would lose its changes, and the close
+/// that waits for them.
+#[derive(Clone, Debug)]
+pub(crate) struct CloseGuard {
+    pub paths: Vec<PathBuf>,
+    pub then: GuardedClose,
+    /// Commit (`true`) or Rollback (`false`) sent; waiting for the servers.
+    pub ending: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardProgress {
+    Waiting,
+    /// Every transaction ended: the close goes on.
+    Done,
+    /// A Commit or Rollback failed: nothing is closed.
+    Failed,
 }
 
 pub(crate) type CompletionModels = HashMap<
@@ -275,6 +303,36 @@ impl SqlFiles {
 
     pub fn file(&mut self, path: &Path) -> &mut SqlFile {
         self.files.entry(path.to_path_buf()).or_default()
+    }
+
+    /// The files among `paths` with a transaction open, in order.
+    pub fn open_transactions<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+        let mut open: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| {
+                self.files
+                    .get(*path)
+                    .is_some_and(|file| file.in_transaction)
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        open.sort();
+        open.dedup();
+        open
+    }
+
+    /// Where the Commit or Rollback sent for a close stands.
+    pub fn guard_progress(&self, guard: &CloseGuard) -> GuardProgress {
+        let mut progress = GuardProgress::Done;
+        for file in guard.paths.iter().filter_map(|path| self.files.get(path)) {
+            if file.pending_transaction.is_some() {
+                return GuardProgress::Waiting;
+            }
+            if file.in_transaction {
+                progress = GuardProgress::Failed;
+            }
+        }
+        progress
     }
 
     /// The binding of `path`: chosen in the toolbar, or the console's own
@@ -912,7 +970,6 @@ impl DatabaseState {
                         file.log(LogKind::Info, None, label);
                     }
                     Err(error) => {
-                        file.close_when_done = false;
                         file.log(LogKind::Error, None, error);
                     }
                 }
@@ -947,6 +1004,37 @@ mod tests {
             result_title("SELECT * FROM `orders`", Dialect::MySql, 1),
             "orders"
         );
+    }
+
+    #[test]
+    fn a_close_waits_for_every_transaction_and_stops_on_a_failure() {
+        let mut files = SqlFiles::new(None);
+        let (a, b) = (PathBuf::from("/a.sql"), PathBuf::from("/b.sql"));
+        files.file(&a).in_transaction = true;
+        files.file(&b).in_transaction = true;
+        assert_eq!(
+            files.open_transactions([b.as_path(), a.as_path(), Path::new("/c.sql")]),
+            [a.clone(), b.clone()]
+        );
+        let guard = CloseGuard {
+            paths: vec![a.clone(), b.clone()],
+            then: GuardedClose::Home,
+            ending: Some(true),
+        };
+        files.file(&a).pending_transaction = Some("Committed");
+        files.file(&b).pending_transaction = Some("Committed");
+        assert_eq!(files.guard_progress(&guard), GuardProgress::Waiting);
+        // a committed, b failed (still open, nothing pending).
+        files.file(&a).pending_transaction = None;
+        files.file(&a).in_transaction = false;
+        assert_eq!(files.guard_progress(&guard), GuardProgress::Waiting);
+        files.file(&b).pending_transaction = None;
+        assert_eq!(files.guard_progress(&guard), GuardProgress::Failed);
+        files.file(&b).in_transaction = false;
+        assert_eq!(files.guard_progress(&guard), GuardProgress::Done);
+        // A file closed meanwhile does not hold the close.
+        files.files.remove(&b);
+        assert_eq!(files.guard_progress(&guard), GuardProgress::Done);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! buffers, running and debugging.
 
 use super::*;
+use crate::database::GuardedClose;
 
 impl PhpIdeApp {
     /// F2 / Shift+F2: salta para o próximo/anterior problema vigente
@@ -415,14 +416,8 @@ impl PhpIdeApp {
     pub fn request_close_tab(&mut self, i: usize) {
         // A console with an open transaction asks first (Commit, Rollback).
         if let Some(path) = self.ws.buffers.get(i).and_then(|b| b.path.clone()) {
-            if self
-                .db
-                .sql
-                .files
-                .get(&path)
-                .is_some_and(|file| file.in_transaction)
+            if self.guard_transactions(std::slice::from_ref(&path), GuardedClose::Tab(path.clone()))
             {
-                self.db.sql.close_guard = Some(path);
                 return;
             }
         }
@@ -436,6 +431,10 @@ impl PhpIdeApp {
 
     /// Close Others: confirma se alguma vítima estiver suja.
     pub fn request_close_others(&mut self, keep: usize) {
+        let closing = self.tab_paths(|index| index != keep);
+        if self.guard_transactions(&closing, GuardedClose::Others(keep)) {
+            return;
+        }
         let any_dirty = self
             .ws
             .buffers
@@ -451,6 +450,10 @@ impl PhpIdeApp {
 
     /// Close All / Close Unpinned: confirms when a closing tab is modified.
     pub fn request_close_all(&mut self, keep_pinned: bool) {
+        let closing = self.tab_paths(|index| !(keep_pinned && self.ws.buffers[index].pinned));
+        if self.guard_transactions(&closing, GuardedClose::All { keep_pinned }) {
+            return;
+        }
         let any_dirty = self
             .ws
             .buffers
@@ -465,6 +468,10 @@ impl PhpIdeApp {
 
     /// Close Project: back to the Home screen, asking about unsaved files.
     pub fn request_close_project(&mut self, ctx: &egui::Context) {
+        let closing = self.tab_paths(|_| true);
+        if self.guard_transactions(&closing, GuardedClose::Home) {
+            return;
+        }
         if self.ws.buffers.iter().any(|b| b.dirty) {
             self.pending_close = Some(PendingClose::Home);
         } else {

@@ -689,19 +689,181 @@ fn console_gate(url: &str, long_query: &str) {
         .query_by_label_contains("has changes in a transaction that is not committed")
         .is_some());
     click(&mut h, "Rollback");
-    step_until(&mut h, "the tab to close", |h| {
-        !h.state()
-            .ws
-            .buffers
-            .iter()
-            .any(|b| b.path.as_deref() == Some(path.as_path()))
-    });
+    let closed = |path: PathBuf| {
+        move |h: &Harness<'static, PhpIdeApp>| {
+            !h.state()
+                .ws
+                .buffers
+                .iter()
+                .any(|b| b.path.as_deref() == Some(path.as_path()))
+        }
+    };
+    step_until(&mut h, "the tab to close", closed(path.clone()));
     assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "3");
+
+    // Close All Tabs asks too; Commit, then every tab closes.
+    h.get_by_label("console gate").click();
+    h.run_steps(2);
+    click(&mut h, "Open Console");
+    step_until(&mut h, "the console again", |h| {
+        h.state()
+            .ws
+            .active_buffer()
+            .is_some_and(|b| b.name() == "console gate.sql")
+    });
+    h.get_by_label("Auto-commit").click();
+    h.run_steps(2);
+    click(&mut h, "Manual commit");
+    set_text(&mut h, &path, "DELETE FROM gate_orders WHERE id = 1|");
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    assert!(console_file(&h, &path).in_transaction);
+    h.state_mut().request_close_all(false);
+    h.run_steps(2);
+    assert!(h
+        .query_by_label_contains("console gate.sql has changes in a transaction")
+        .is_some());
+    click(&mut h, "Commit");
+    step_until(&mut h, "Close All to finish", closed(path.clone()));
+    assert!(h.state().ws.buffers.is_empty());
+    assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "2");
     h.state_mut().db.shutdown();
     setup(
         url,
         &["DROP TABLE gate_orders", "DROP TABLE gate_customers"],
     );
+}
+
+/// Close Project, opening another project and quitting ask about every
+/// console with a transaction open (16.5), and go on once they ended.
+#[test]
+fn closing_the_project_or_quitting_asks_about_open_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let names = ["one", "two"];
+    let urls: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let url = format!("sqlite://{}", root.join(format!("{name}.db")).display());
+            setup(
+                &url,
+                &[
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+                    "INSERT INTO t VALUES (1), (2)",
+                ],
+            );
+            url
+        })
+        .collect();
+    let mut h = harness(&root, Vec::new());
+    let mut paths = Vec::new();
+    {
+        let app = h.state_mut();
+        app.db = DatabaseState::with_secret_store(&root, Box::<SessionOnly>::default());
+        for (url, name) in urls.iter().zip(names) {
+            let mut source = DataSource::new(name, DriverKind::Sqlite);
+            source.apply_url(url, &root).unwrap();
+            let id = source.id.clone();
+            app.db.save_source(source, PasswordChange::Keep).unwrap();
+            app.db.open_console(&id, None);
+            let path = app.db.take_open_requests().remove(0);
+            std::fs::write(&path, "DELETE FROM t WHERE id > 0;\n").unwrap();
+            app.open_file_tab(&path, false);
+            app.db.sql.file(&path).manual = true;
+            paths.push(path);
+        }
+    }
+    let delete = |h: &mut Harness<'static, PhpIdeApp>, path: &Path| {
+        execute_at(h, path, "DELETE");
+        wait_run(h, path);
+        assert!(
+            console_file(h, path).in_transaction,
+            "{}",
+            last_log(h, path)
+        );
+    };
+    for path in &paths {
+        delete(&mut h, path);
+    }
+    let ctx = h.ctx.clone();
+    let then = |h: &Harness<'static, PhpIdeApp>| {
+        h.state()
+            .db
+            .sql
+            .close_guard
+            .as_ref()
+            .map(|guard| guard.then.clone())
+    };
+
+    // Close Project lists both consoles; Cancel keeps everything open.
+    h.state_mut().request_close_project(&ctx);
+    h.run_steps(2);
+    assert!(h
+        .query_by_label_contains("2 consoles have changes in transactions that are not committed")
+        .is_some());
+    assert_eq!(
+        h.state().db.sql.close_guard.as_ref().unwrap().paths.len(),
+        2
+    );
+    assert!(h.query_by_label("Rollback All").is_some());
+    click(&mut h, "Cancel");
+    assert_eq!(then(&h), None);
+    assert!(!h.state().welcome_open);
+    assert_eq!(h.state().ws.buffers.len(), 2);
+
+    // Opening another project asks the same.
+    let other = tempfile::tempdir().unwrap();
+    h.state_mut()
+        .request_load_project(other.path().to_path_buf(), &ctx);
+    h.run_steps(2);
+    assert_eq!(
+        then(&h),
+        Some(crate::database::GuardedClose::Project(
+            other.path().to_path_buf()
+        ))
+    );
+    click(&mut h, "Cancel");
+
+    // Quitting: the close is cancelled until both are rolled back, then
+    // the window is closed again.
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.step();
+    let sent = |h: &Harness<'static, PhpIdeApp>, command: &egui::ViewportCommand| {
+        h.output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|out| out.commands.contains(command))
+    };
+    assert!(sent(&h, &egui::ViewportCommand::CancelClose));
+    assert_eq!(then(&h), Some(crate::database::GuardedClose::Exit));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("before quitting").is_some());
+    h.get_by_label("Rollback All").click();
+    step_until(&mut h, "the window to close", |h| {
+        sent(h, &egui::ViewportCommand::Close)
+    });
+    for (url, path) in urls.iter().zip(&paths) {
+        assert!(!console_file(&h, path).in_transaction);
+        assert_eq!(count(url, "SELECT count(*) FROM t"), "2");
+    }
+
+    // Close Project with one transaction: Commit, then the Home screen.
+    delete(&mut h, &paths[0]);
+    h.state_mut().request_close_project(&ctx);
+    h.run_steps(2);
+    assert!(h
+        .query_by_label_contains("one.sql has changes in a transaction")
+        .is_some());
+    click(&mut h, "Commit");
+    step_until(&mut h, "the Home screen", |h| h.state().welcome_open);
+    assert_eq!(count(&urls[0], "SELECT count(*) FROM t"), "0");
+    assert_eq!(count(&urls[1], "SELECT count(*) FROM t"), "2");
 }
 
 #[test]

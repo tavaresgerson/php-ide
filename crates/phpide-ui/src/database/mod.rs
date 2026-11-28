@@ -20,6 +20,7 @@ mod sql_assist;
 mod sql_pane;
 mod worker;
 
+pub(crate) use console::GuardedClose;
 #[cfg(test)]
 pub(crate) use console::{ResultView, SqlFile as SqlFileView, SqlPrompt};
 pub(crate) use data_tabs::{show_data_tab, strip_tabs, DataTabs, StripAction};

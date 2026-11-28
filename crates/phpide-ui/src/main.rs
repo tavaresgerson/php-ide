@@ -521,8 +521,12 @@ impl PhpIdeApp {
         // Fechamento da janela com buffers sujos: cancela o close e abre a
         // confirmação (NFR-007-02). O modal reenvia ViewportCommand::Close.
         if ctx.input(|i| i.viewport().close_requested()) {
+            let consoles = self.tab_paths(|_| true);
             if matches!(self.pending_close, Some(PendingClose::Exit)) {
                 // Confirmação já resolvida como "sair": deixa fechar.
+            } else if self.guard_transactions(&consoles, database::GuardedClose::Exit) {
+                // Consoles with transactions open ask first (16.5).
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else if self.any_dirty() {
                 self.pending_close = Some(PendingClose::Exit);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

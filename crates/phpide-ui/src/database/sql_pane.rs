@@ -11,7 +11,10 @@ use phpide_db::Value;
 use phpide_icons::IconId;
 use phpide_sql::{caret_target, split_statements, CaretTarget};
 
-use super::console::{millis, LogKind, PendingRun, ResultView, SqlPrompt, MAX_ROWS};
+use super::console::{
+    millis, CloseGuard, GuardProgress, GuardedClose, LogKind, PendingRun, ResultView, SqlPrompt,
+    MAX_ROWS,
+};
 use super::Link;
 use crate::design::components::{
     paint_icon, splitter, Button, ButtonKind, DataGrid, Dialog, GridCell, GridSource, IconButton,
@@ -1106,59 +1109,124 @@ impl PhpIdeApp {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl PhpIdeApp {
-    /// Closing a console with an open transaction: Commit, Rollback or keep
-    /// the tab; the tab closes once the server confirmed.
-    pub(crate) fn sql_close_guard(&mut self, ctx: &egui::Context) {
-        let ready: Vec<PathBuf> = self
+    /// The paths of the editor tabs `closing` picks, by index.
+    pub(crate) fn tab_paths(&self, closing: impl Fn(usize) -> bool) -> Vec<PathBuf> {
+        self.ws
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| closing(*index))
+            .filter_map(|(_, buffer)| buffer.path.clone())
+            .collect()
+    }
+
+    /// Closing tabs whose consoles have a transaction open asks first
+    /// (16.5): `true` when it asked; `then` goes on once every transaction
+    /// was committed or rolled back. A question already shown keeps its
+    /// close.
+    pub(crate) fn guard_transactions(&mut self, closing: &[PathBuf], then: GuardedClose) -> bool {
+        if self.db.sql.close_guard.is_some() {
+            return true;
+        }
+        let paths = self
             .db
             .sql
-            .files
-            .iter()
-            .filter(|(_, file)| file.closable())
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in ready {
-            self.db.sql.file(&path).close_when_done = false;
-            if let Some(index) = self
-                .ws
-                .buffers
-                .iter()
-                .position(|buffer| buffer.path.as_deref() == Some(path.as_path()))
-            {
-                self.request_close_tab(index);
-            }
+            .open_transactions(closing.iter().map(PathBuf::as_path));
+        if paths.is_empty() {
+            return false;
         }
-        let Some(path) = self.db.sql.close_guard.clone() else {
+        self.db.sql.close_guard = Some(CloseGuard {
+            paths,
+            then,
+            ending: None,
+        });
+        true
+    }
+
+    /// The question about open transactions (Commit, Rollback or Cancel),
+    /// then the close it held once the servers confirmed.
+    pub(crate) fn sql_close_guard(&mut self, ctx: &egui::Context) {
+        let Some(guard) = self.db.sql.close_guard.clone() else {
             return;
         };
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        if guard.ending.is_some() {
+            match self.db.sql.guard_progress(&guard) {
+                GuardProgress::Waiting => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                }
+                GuardProgress::Failed => {
+                    self.db.sql.close_guard = None;
+                    let failed: Vec<String> = guard
+                        .paths
+                        .iter()
+                        .filter(|path| {
+                            self.db
+                                .sql
+                                .files
+                                .get(*path)
+                                .is_some_and(|file| file.in_transaction)
+                        })
+                        .map(|path| file_name(path))
+                        .collect();
+                    self.ws.message = format!(
+                        "{}: the transaction did not end (see Output); nothing was closed",
+                        failed.join(", ")
+                    );
+                }
+                GuardProgress::Done => {
+                    self.db.sql.close_guard = None;
+                    self.continue_close(guard.then, ctx);
+                }
+            }
+            return;
+        }
+        let names: Vec<String> = guard.paths.iter().map(|path| file_name(path)).collect();
+        let before = if guard.then == GuardedClose::Exit {
+            "quitting"
+        } else {
+            "closing"
+        };
+        let text = if let [name] = names.as_slice() {
+            format!(
+                "{name} has changes in a transaction that is not committed. \
+                 Commit or roll them back before {before}."
+            )
+        } else {
+            format!(
+                "{} consoles have changes in transactions that are not committed: {}. \
+                 Commit or roll them back before {before}.",
+                names.len(),
+                names.join(", ")
+            )
+        };
+        let all = if names.len() > 1 { " All" } else { "" };
         let mut choice: Option<Option<bool>> = None;
         let response = Dialog::new("sql-close-transaction", "Transaction open")
             .width(480.0)
             .show(
                 ctx,
                 |ui| {
-                    ui.label(format!(
-                        "{name} has changes in a transaction that is not committed. \
-                         Commit or roll them back before closing."
-                    ));
+                    ui.label(text);
                 },
                 |ui| {
                     if Button::new("Cancel").show(ui).clicked() {
                         choice = Some(None);
                     }
-                    if Button::new("Rollback")
+                    if Button::new(format!("Rollback{all}"))
                         .kind(ButtonKind::Danger)
                         .show(ui)
                         .clicked()
                     {
                         choice = Some(Some(false));
                     }
-                    if Button::primary("Commit").show(ui).clicked() {
+                    if Button::primary(format!("Commit{all}")).show(ui).clicked() {
                         choice = Some(Some(true));
                     }
                 },
@@ -1169,10 +1237,38 @@ impl PhpIdeApp {
         let Some(choice) = choice else {
             return;
         };
-        self.db.sql.close_guard = None;
-        if let Some(commit) = choice {
-            self.db.end_transaction(&path, commit);
-            self.db.sql.file(&path).close_when_done = true;
+        let Some(commit) = choice else {
+            self.db.sql.close_guard = None;
+            return;
+        };
+        for path in &guard.paths {
+            self.db.end_transaction(path, commit);
+        }
+        if let Some(guard) = &mut self.db.sql.close_guard {
+            guard.ending = Some(commit);
+        }
+        ctx.request_repaint();
+    }
+
+    /// The close a question about transactions held, asked again: dirty
+    /// files still ask, and a transaction opened meanwhile asks again.
+    fn continue_close(&mut self, then: GuardedClose, ctx: &egui::Context) {
+        match then {
+            GuardedClose::Tab(path) => {
+                if let Some(index) = self
+                    .ws
+                    .buffers
+                    .iter()
+                    .position(|buffer| buffer.path.as_deref() == Some(path.as_path()))
+                {
+                    self.request_close_tab(index);
+                }
+            }
+            GuardedClose::Others(keep) => self.request_close_others(keep),
+            GuardedClose::All { keep_pinned } => self.request_close_all(keep_pinned),
+            GuardedClose::Home => self.request_close_project(ctx),
+            GuardedClose::Project(root) => self.request_load_project(root, ctx),
+            GuardedClose::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 }

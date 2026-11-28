@@ -246,6 +246,13 @@ impl PhpIdeApp {
     /// Troca de projeto a partir da UI: com buffers sujos, confirma antes
     /// (NFR-007-02); limpo, carrega direto.
     pub fn request_load_project(&mut self, root: PathBuf, ctx: &egui::Context) {
+        let closing = self.tab_paths(|_| true);
+        if self.guard_transactions(
+            &closing,
+            crate::database::GuardedClose::Project(root.clone()),
+        ) {
+            return;
+        }
         if self.ws.buffers.iter().any(|b| b.dirty) {
             self.pending_close = Some(PendingClose::Project(root));
         } else {
