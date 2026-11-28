@@ -61,10 +61,27 @@ version comes from `crates/phpide-ui/Cargo.toml`.
 5. No placeholder presented as a working feature: hide it until it works.
 6. UI text is in English.
 
-## Frozen features: disposable databases without root
+## Database tests against real servers
 
-Only needed for `phpide-db` work (`--features experimental`). The packages
-are extracted under `target/tmp/db`; nothing is installed system-wide.
+`phpide-db`, the Database tool window and the SQL consoles have tests
+against real servers. With Docker, `scripts/db-test-servers.sh` starts
+PostgreSQL 17 (plain and with TLS), MySQL 8.4 and MariaDB 11.4 and prints
+the variables the tests read:
+
+```bash
+eval "$(scripts/db-test-servers.sh up)"
+cargo test -p phpide-db
+cargo test -p phpide-ui -- database gate_sql_console
+scripts/db-test-servers.sh down
+```
+
+A test whose server is missing prints `BLOCKED` and passes; the CI
+`database` job fails on any `BLOCKED`. `PHPIDE_TEST_KEYRING=1` uses the real
+keyring (GNOME Keyring) and `PHPIDE_TEST_SSH=1` runs the SSH tunnel tests
+through an `sshd` the test starts itself.
+
+Without Docker or root, the packages can be extracted under `target/tmp/db`
+(nothing is installed system-wide):
 
 ```bash
 mkdir -p target/tmp/db/postgres-pkg && cd target/tmp/db/postgres-pkg
@@ -85,7 +102,6 @@ root/usr/sbin/mariadbd --no-defaults --basedir="$PWD/root/usr" --datadir="$PWD/.
 
 ```bash
 export PHPIDE_TEST_POSTGRES_URL='postgresql://gate@127.0.0.1:55432/postgres'
-export PHPIDE_TEST_MYSQL_URL='mysql://root@127.0.0.1:33306/mysql'
-cargo test -p phpide-db real_ -- --nocapture --test-threads=1
-cargo test -p phpide-ui --features experimental controller_flow_when_fixture -- --nocapture --test-threads=1
+export PHPIDE_TEST_MARIADB_URL='mysql://root@127.0.0.1:33306/mysql'
+cargo test -p phpide-db
 ```

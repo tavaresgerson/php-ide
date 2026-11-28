@@ -952,3 +952,12 @@ fn gate_sql_console_mysql() {
     };
     console_gate(&url, "SELECT SLEEP(30)");
 }
+
+#[test]
+fn gate_sql_console_mariadb() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_MARIADB_URL") else {
+        eprintln!("BLOCKED: PHPIDE_TEST_MARIADB_URL missing; the MariaDB console gate did not run");
+        return;
+    };
+    console_gate(&url, "SELECT SLEEP(30)");
+}

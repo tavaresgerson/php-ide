@@ -127,7 +127,12 @@ impl Driver for MysqlDriver {
         let version: Option<String> = conn
             .query_first::<String, _>("SELECT VERSION()")
             .map_err(|error| db_error("mysql.test", error))?;
-        Ok(format!("MySQL/MariaDB {}", version.unwrap_or_default()))
+        let version = version.unwrap_or_default();
+        // MariaDB names itself in its version: `11.4.14-MariaDB-ubu2404`.
+        Ok(match version.split_once("-MariaDB") {
+            Some((number, _)) => format!("MariaDB {number}"),
+            None => format!("MySQL {version}"),
+        })
     }
 
     fn connect(&self, url: &str) -> Result<Box<dyn DbSession>, IdeError> {
@@ -539,17 +544,23 @@ mod tests {
 
     #[test]
     fn real_mysql_contract_when_fixture_is_configured() {
-        let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; real driver not checked");
-            return;
-        };
+        for url in crate::test_servers::mysql_family("the real driver") {
+            mysql_contract(url);
+        }
+    }
+
+    fn mysql_contract(url: String) {
         let driver = MysqlDriver;
         let invalid = url.replace("root@", "root:wrong@");
         assert_eq!(
             driver.test(&invalid).unwrap_err().kind,
             ErrorKind::PermissionDenied
         );
-        assert!(driver.test(&url).unwrap().contains("MySQL"));
+        let version = driver.test(&url).unwrap();
+        assert!(
+            version.starts_with("MySQL 8") || version.starts_with("MariaDB 1"),
+            "{version}"
+        );
         let mut a = driver.connect(&url).unwrap();
         a.execute("DROP TABLE IF EXISTS phpide_gate", &QueryOptions::default())
             .unwrap();
@@ -647,10 +658,12 @@ mod tests {
 
     #[test]
     fn real_mysql_reads_and_edits_every_type_when_fixture_is_configured() {
-        let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; real driver not checked");
-            return;
-        };
+        for url in crate::test_servers::mysql_family("the types") {
+            mysql_types(url);
+        }
+    }
+
+    fn mysql_types(url: String) {
         let mut s = MysqlDriver.connect(&url).unwrap();
         let run = |s: &mut Box<dyn DbSession>, sql: &str| {
             s.execute(sql, &QueryOptions::default())
@@ -669,12 +682,24 @@ mod tests {
              'AB', '2024-01-01 10:00:00.500', '2024-02-29', 12.50, 1, 'ana'), \
              (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
         );
+        // MariaDB's JSON is LONGTEXT with a check: its documents are text.
+        let ExecResult::Rows { rows: version, .. } = run(&mut s, "SELECT VERSION()") else {
+            panic!("version")
+        };
+        let mariadb = version[0][0].display().contains("MariaDB");
+        let json = |text: &str| {
+            if mariadb {
+                Value::Text(text.into())
+            } else {
+                Value::Json(text.into())
+            }
+        };
         let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT * FROM phpide_types ORDER BY id")
         else {
             panic!("rows")
         };
         let row = &rows[0];
-        assert_eq!(row[1], Value::Json("{\"a\": 1}".into()));
+        assert_eq!(row[1], json("{\"a\": 1}"));
         assert_eq!(row[2], Value::Int(10), "BIT as a number");
         assert_eq!(row[3], Value::Text("ok".into()));
         assert_eq!(row[4], Value::Text("a,c".into()));
@@ -695,7 +720,7 @@ mod tests {
             }],
         };
         for (index, column, new) in [
-            (1, "doc", Value::Json("{\"a\": 2}".into())),
+            (1, "doc", json("{\"a\": 2}")),
             (2, "flags", Value::Int(5)),
             (3, "mood", Value::Text("sad".into())),
             (6, "bin", Value::Bytes(vec![0, 255])),
@@ -711,12 +736,8 @@ mod tests {
         }
         // A stale JSON document is a conflict, not a silent overwrite.
         assert_eq!(
-            s.update_row(&edit(
-                "doc",
-                Value::Json("{\"a\": 1}".into()),
-                Value::Json("{}".into())
-            ))
-            .unwrap(),
+            s.update_row(&edit("doc", json("{\"a\": 1}"), json("{}")))
+                .unwrap(),
             0
         );
         let ExecResult::Rows { rows, .. } = run(
@@ -725,7 +746,7 @@ mod tests {
         ) else {
             panic!("rows")
         };
-        assert_eq!(rows[0][0], Value::Json("{\"a\": 2}".into()));
+        assert_eq!(rows[0][0], json("{\"a\": 2}"));
         assert_eq!(rows[0][1], Value::Int(5));
         assert_eq!(rows[0][2], Value::Text("sad".into()));
         assert_eq!(rows[0][3], Value::Bytes(vec![0, 255]));

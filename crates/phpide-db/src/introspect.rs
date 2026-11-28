@@ -1422,12 +1422,33 @@ mod mysql {
         Ok(SchemaList { schemas, current })
     }
 
+    /// MariaDB writes a column's default as an expression (`'anon'`,
+    /// `NULL`, `current_timestamp()`), MySQL as the value (`anon`, no
+    /// default, `CURRENT_TIMESTAMP`): both end up in MySQL's form.
+    pub(super) fn mariadb_default(default: Option<String>) -> Option<String> {
+        let default = default?;
+        if default == "NULL" {
+            return None;
+        }
+        match default
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            Some(inner) => Some(inner.replace("''", "'")),
+            None => Some(default),
+        }
+    }
+
     pub(super) fn read(
         session: &mut dyn DbSession,
         schema: &str,
         only: Option<&str>,
     ) -> Result<Schema, IdeError> {
         let s = literal(KIND, schema);
+        let mariadb = rows(session, "SELECT VERSION()")?
+            .first()
+            .and_then(|row| optional(row, 0))
+            .is_some_and(|version| version.contains("MariaDB"));
         let filter = |column: &str| {
             only.map(|name| format!(" AND {column} = {}", literal(KIND, name)))
                 .unwrap_or_default()
@@ -1479,7 +1500,11 @@ mod mysql {
                 name: string(row, 1),
                 type_name: string(row, 2),
                 nullable: flag(row, 3),
-                default: text(row.get(4)),
+                default: if mariadb {
+                    mariadb_default(text(row.get(4)))
+                } else {
+                    text(row.get(4))
+                },
                 comment: optional(row, 5),
                 auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
                 generated,
@@ -2341,13 +2366,33 @@ mod tests {
     }
 
     #[test]
+    fn mariadb_defaults_read_like_mysql_ones() {
+        let read = |text: Option<&str>| mysql::mariadb_default(text.map(str::to_string));
+        assert_eq!(read(Some("'anon'")).as_deref(), Some("anon"));
+        assert_eq!(read(Some("'it''s'")).as_deref(), Some("it's"));
+        assert_eq!(read(Some("''")).as_deref(), Some(""));
+        assert_eq!(read(Some("NULL")), None, "DEFAULT NULL");
+        assert_eq!(read(None), None, "no default");
+        assert_eq!(read(Some("0")).as_deref(), Some("0"));
+        assert_eq!(
+            read(Some("current_timestamp()")).as_deref(),
+            Some("current_timestamp()")
+        );
+    }
+
+    #[test]
     fn mysql_catalog_when_configured() {
-        let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; MySQL introspection not checked");
-            return;
-        };
+        for url in crate::test_servers::mysql_family("the introspection") {
+            mysql_catalog(url);
+        }
+    }
+
+    fn mysql_catalog(url: String) {
         let driver = driver_for(&url).unwrap();
         let mut session = driver.connect(&url).unwrap();
+        // MariaDB keeps the display width of integers (MySQL 8 dropped it).
+        let mariadb = driver.test(&url).unwrap().starts_with("MariaDB");
+        let int = if mariadb { "int(11)" } else { "int" };
         run(
             &mut *session,
             &[
@@ -2460,10 +2505,15 @@ mod tests {
                 (
                     "order_count",
                     RoutineKind::Function,
-                    "customer int",
-                    Some("int")
+                    format!("customer {int}").as_str(),
+                    Some(int)
                 ),
-                ("purge", RoutineKind::Procedure, "IN days int", None)
+                (
+                    "purge",
+                    RoutineKind::Procedure,
+                    format!("IN days {int}").as_str(),
+                    None
+                )
             ]
         );
 
@@ -2481,10 +2531,13 @@ mod tests {
             orders_ddl.contains("CONSTRAINT `orders_customer_fk` FOREIGN KEY"),
             "{orders_ddl}"
         );
-        assert!(
-            orders_ddl.contains("TRIGGER `orders_touch`"),
-            "{orders_ddl}"
-        );
+        // MariaDB keeps the trigger's statement as it was typed.
+        let trigger = if mariadb {
+            "TRIGGER phpide_intro.orders_touch"
+        } else {
+            "TRIGGER `orders_touch`"
+        };
+        assert!(orders_ddl.contains(trigger), "{orders_ddl}");
         let view = ddl(
             &mut *session,
             "phpide_intro",

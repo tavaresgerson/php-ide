@@ -554,3 +554,8 @@ fn postgres_console_when_configured() {
 fn mysql_console_when_configured() {
     remote_console("PHPIDE_TEST_MYSQL_URL", "SELECT SLEEP(30)");
 }
+
+#[test]
+fn mariadb_console_when_configured() {
+    remote_console("PHPIDE_TEST_MARIADB_URL", "SELECT SLEEP(30)");
+}

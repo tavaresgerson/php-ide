@@ -37,6 +37,24 @@ pub use grid::{paginate, GridPage};
 pub use statements::{split_statements, statement_at, statement_ranges};
 pub use value::Value;
 
+/// The servers of the tests that need real ones (`scripts/db-test-servers.sh`).
+#[cfg(test)]
+pub(crate) mod test_servers {
+    /// MySQL and MariaDB, the ones configured; the others are reported.
+    pub(crate) fn mysql_family(what: &str) -> Vec<String> {
+        ["PHPIDE_TEST_MYSQL_URL", "PHPIDE_TEST_MARIADB_URL"]
+            .into_iter()
+            .filter_map(|variable| match std::env::var(variable) {
+                Ok(url) => Some(url),
+                Err(_) => {
+                    eprintln!("BLOCKED: {variable} missing; {what} not checked there");
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Gates de modelo e integração dos três drivers reais e do fake.
@@ -372,6 +390,16 @@ mod tests {
                 ],
                 "DROP USER 'phpide_enc'@'%'",
             ),
+            (
+                "PHPIDE_TEST_MARIADB_URL",
+                DriverKind::MySql,
+                vec![
+                    "DROP USER IF EXISTS 'phpide_enc'@'%'".to_string(),
+                    format!("CREATE USER 'phpide_enc'@'%' IDENTIFIED BY '{PASSWORD}'"),
+                    "GRANT ALL ON phpide.* TO 'phpide_enc'@'%'".to_string(),
+                ],
+                "DROP USER 'phpide_enc'@'%'",
+            ),
         ];
         let mut checked = 0;
         for (variable, kind, setup, cleanup) in fixtures {
@@ -411,7 +439,11 @@ mod tests {
     #[test]
     fn console_results_capped_returning_and_typed_transactions() {
         let mut urls = vec![("sqlite".to_string(), "sqlite://:memory:".to_string())];
-        for variable in ["PHPIDE_TEST_POSTGRES_URL", "PHPIDE_TEST_MYSQL_URL"] {
+        for variable in [
+            "PHPIDE_TEST_POSTGRES_URL",
+            "PHPIDE_TEST_MYSQL_URL",
+            "PHPIDE_TEST_MARIADB_URL",
+        ] {
             match std::env::var(variable) {
                 Ok(url) => urls.push((variable.to_string(), url)),
                 Err(_) => {

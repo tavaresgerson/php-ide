@@ -302,3 +302,8 @@ fn postgres_controller_flow_when_configured() {
 fn mysql_controller_flow_when_configured() {
     remote_flow("PHPIDE_TEST_MYSQL_URL", |database| database.to_string());
 }
+
+#[test]
+fn mariadb_flow_when_configured() {
+    remote_flow("PHPIDE_TEST_MARIADB_URL", |database| database.to_string());
+}

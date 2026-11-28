@@ -71,10 +71,11 @@ jobs:
           if-no-files-found: ignore
 
   database:
-    # Real PostgreSQL (plain and with TLS) and MySQL, started by
+    # Real PostgreSQL (plain and with TLS), MySQL and MariaDB, started by
     # scripts/db-test-servers.sh, a real GNOME Keyring in a private D-Bus
-    # session and SSH tunnels through an sshd run by the test itself. Tests that need them print "BLOCKED" and return when they are
-    # missing: this job fails if any did. Not yet a dependency of `package`.
+    # session and SSH tunnels through an sshd run by the test itself.
+    # Tests that need them print "BLOCKED" and return when they are
+    # missing: this job fails if any did. `package` waits for it.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +85,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gnome-keyring dbus-daemon openssh-client openssh-server
-      - name: Database servers (PostgreSQL 17, PostgreSQL 17 with TLS, MySQL 8.4)
+      - name: Database servers (PostgreSQL 17, PostgreSQL 17 with TLS, MySQL 8.4, MariaDB 11.4)
         run: scripts/db-test-servers.sh up | sed 's/^export //' >> "$GITHUB_ENV"
       - name: phpide-db against the servers and the keyring
         shell: bash
@@ -110,7 +111,7 @@ jobs:
           fi
 
   package:
-    needs: [lint, test]
+    needs: [lint, test, database]
     runs-on: ubuntu-22.04 # oldest supported glibc for the binary
     steps:
       - uses: actions/checkout@v4

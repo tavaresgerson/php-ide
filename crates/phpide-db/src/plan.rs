@@ -1,8 +1,9 @@
 //! Execution plans (Phase 16.4): EXPLAIN and EXPLAIN ANALYZE as a tree of
 //! nodes with cost, rows and time, from each server's own format:
 //! PostgreSQL `EXPLAIN (FORMAT JSON)`, MySQL 8.3+ `EXPLAIN FORMAT=JSON`
-//! (format 2, a tree), older MySQL `FORMAT=TREE` text, any MySQL-like
-//! server's table form, and SQLite `EXPLAIN QUERY PLAN`.
+//! (format 2, a tree), older MySQL `FORMAT=TREE` text, MariaDB `EXPLAIN` /
+//! `ANALYZE FORMAT=JSON`, any MySQL-like server's table form, and SQLite
+//! `EXPLAIN QUERY PLAN`.
 //!
 //! EXPLAIN ANALYZE runs the statement: it runs in a transaction (or a
 //! savepoint of the session's own) that is rolled back afterwards, so a
@@ -375,8 +376,184 @@ pub fn parse_mysql_tree(raw: &str) -> Option<Plan> {
     })
 }
 
-/// The classic table form of EXPLAIN (MariaDB, older servers): one node
-/// per table, in join order.
+/// What a MySQL-family access type does, in words.
+fn access_label(access: &str) -> &str {
+    match access {
+        "ALL" => "Full scan",
+        "index" => "Full index scan",
+        "range" => "Range scan",
+        "ref" | "ref_or_null" => "Index lookup",
+        "eq_ref" => "Unique index lookup",
+        "const" | "system" => "Single row",
+        "index_merge" => "Index merge",
+        "fulltext" => "Full-text search",
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MariaDB
+
+/// A node of MariaDB's `EXPLAIN FORMAT=JSON` (or `ANALYZE FORMAT=JSON`)
+/// under `key`. MariaDB gives each operation its own time (a query block
+/// its total): times are summed up the tree, as the other servers give
+/// them.
+fn mariadb_node(key: &str, value: &Json) -> Option<PlanNode> {
+    let detail = |details: &mut Vec<(String, String)>, label: &str, field: &str| {
+        if let Some(text) = text(&value[field]) {
+            details.push((label.to_string(), text));
+        }
+    };
+    let mut details = Vec::new();
+    let mut children = mariadb_children(value);
+    let operation = match key {
+        "query_block" => {
+            detail(&mut details, "Having", "having_condition");
+            match (value["operation"].as_str(), value["select_id"].as_u64()) {
+                (Some(operation), Some(id)) => format!("{operation} #{id}"),
+                (None, Some(id)) => format!("Select #{id}"),
+                (_, None) => "Query".to_string(),
+            }
+        }
+        "table" => {
+            let table = value["table_name"].as_str().unwrap_or("?");
+            if let Some(message) = value["message"].as_str() {
+                message.to_string()
+            } else {
+                let access = value["access_type"].as_str().unwrap_or("");
+                let mut operation = format!("{} on {table}", access_label(access));
+                if let Some(index) = value["key"].as_str() {
+                    operation.push_str(&format!(" using {index}"));
+                }
+                if value["delete"].as_u64() == Some(1) {
+                    operation = format!("Delete: {operation}");
+                } else if value["update"].as_u64() == Some(1) {
+                    operation = format!("Update: {operation}");
+                }
+                detail(&mut details, "Ref", "ref");
+                detail(&mut details, "Condition", "attached_condition");
+                if let Some(filtered) = number(&value["filtered"]) {
+                    let actual = number(&value["r_filtered"])
+                        .map(|actual| format!(" (actual {actual}%)"))
+                        .unwrap_or_default();
+                    details.push(("Filtered".into(), format!("{filtered}%{actual}")));
+                }
+                if value["using_index"].as_bool() == Some(true) {
+                    details.push(("Covering index".into(), "yes".into()));
+                }
+                operation
+            }
+        }
+        "filesort" => {
+            detail(&mut details, "Sort", "sort_key");
+            "Sort".to_string()
+        }
+        "temporary_table" => "Temporary table".to_string(),
+        "nested_loop" => {
+            children = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(mariadb_children)
+                .collect();
+            if children.len() == 1 {
+                return children.pop();
+            }
+            "Nested loop".to_string()
+        }
+        "block-nl-join" => {
+            detail(&mut details, "Join", "join_type");
+            detail(&mut details, "Buffer", "buffer_type");
+            detail(&mut details, "Condition", "attached_condition");
+            "Block nested loop".to_string()
+        }
+        "union_result" => {
+            let table = value["table_name"].as_str().unwrap_or("");
+            format!("Union {table}").trim_end().to_string()
+        }
+        "expression_cache" => "Expression cache".to_string(),
+        "materialized" => "Materialize".to_string(),
+        "read_sorted_file" => "Read sorted file".to_string(),
+        "duplicates_removal" => {
+            if let Some(items) = value.as_array() {
+                children = items.iter().flat_map(mariadb_children).collect();
+            }
+            "Remove duplicates".to_string()
+        }
+        "window_functions_computation" => "Window functions".to_string(),
+        "range-checked-for-each-record" => "Range checked for each record".to_string(),
+        _ => return None,
+    };
+    let own = match key {
+        "table" => {
+            let table = number(&value["r_table_time_ms"]);
+            let other = number(&value["r_other_time_ms"]);
+            (table.is_some() || other.is_some())
+                .then(|| table.unwrap_or(0.0) + other.unwrap_or(0.0))
+        }
+        _ => number(&value["r_total_time_ms"]),
+    };
+    let below: Vec<f64> = children.iter().filter_map(|child| child.time_ms).collect();
+    let time_ms = if key == "query_block" {
+        own
+    } else if own.is_some() || !below.is_empty() {
+        Some(own.unwrap_or(0.0) + below.iter().sum::<f64>())
+    } else {
+        None
+    };
+    Some(PlanNode {
+        operation,
+        details,
+        cost: number(&value["cost"]),
+        rows: number(&value["rows"]),
+        actual_rows: number(&value["r_rows"]),
+        time_ms,
+        loops: number(&value["r_loops"]).or_else(|| number(&value["loops"])),
+        children,
+    })
+}
+
+/// The operations under a MariaDB plan object (a query block's tables,
+/// sorts, subqueries; a union's selects).
+fn mariadb_children(value: &Json) -> Vec<PlanNode> {
+    let mut out = Vec::new();
+    let Some(object) = value.as_object() else {
+        return out;
+    };
+    for (key, child) in object {
+        match key.as_str() {
+            "subqueries" | "query_specifications" => {
+                for item in child.as_array().into_iter().flatten() {
+                    out.extend(mariadb_children(item));
+                }
+            }
+            _ => out.extend(mariadb_node(key, child)),
+        }
+    }
+    out
+}
+
+/// MariaDB's `EXPLAIN FORMAT=JSON` and `ANALYZE FORMAT=JSON` answers.
+pub fn parse_mariadb_json(raw: &str) -> Result<Plan, String> {
+    let json: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let block = json
+        .get("query_block")
+        .ok_or("no query block in the answer")?;
+    let mut root = mariadb_node("query_block", block).ok_or("no plan in the answer")?;
+    fill_costs(&mut root);
+    let planning_ms = number(&json["query_optimization"]["r_total_time_ms"]);
+    Ok(Plan {
+        analyzed: root.time_ms.is_some() || planning_ms.is_some(),
+        execution_ms: root.time_ms,
+        root,
+        planning_ms,
+        raw: raw.to_string(),
+        note: None,
+    })
+}
+
+/// The classic table form of EXPLAIN (older servers): one node per table,
+/// in join order.
 fn table_plan(columns: &[String], rows: &[Vec<Value>]) -> Plan {
     let at = |name: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(name));
     let get = |row: &Vec<Value>, name: &str| -> Option<String> {
@@ -395,7 +572,7 @@ fn table_plan(columns: &[String], rows: &[Vec<Value>]) -> Plan {
                 }
             }
             PlanNode {
-                operation: format!("{access} on {table}"),
+                operation: format!("{} on {table}", access_label(&access)),
                 details,
                 rows: get(row, "rows").and_then(|r| r.parse().ok()),
                 ..PlanNode::default()
@@ -488,6 +665,14 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
         }
         DriverKind::MySql => {
             let analyze_word = if analyze { "ANALYZE " } else { "" };
+            let mariadb = first_text(session, "SELECT VERSION()")
+                .is_ok_and(|version| version.contains("MariaDB"));
+            if mariadb {
+                // ANALYZE runs the statement and reports what it did.
+                let verb = if analyze { "ANALYZE" } else { "EXPLAIN" };
+                let raw = first_text(session, &format!("{verb} FORMAT=JSON {body}"))?;
+                return parse_mariadb_json(&raw).map_err(plan_error);
+            }
             if session
                 .execute(
                     "SET explain_json_format_version = 2",
@@ -678,12 +863,128 @@ mod tests {
         );
     }
 
+    /// MariaDB 11.4 `EXPLAIN`/`ANALYZE FORMAT=JSON` of a sorted, grouped
+    /// join, a union with a materialized subquery, and a DELETE.
+    const MARIADB_ANALYZE: &str = r#"{"query_optimization": {"r_total_time_ms": 0.134},
+      "query_block": {"select_id": 1, "cost": 0.5421036, "r_loops": 1, "r_total_time_ms": 0.888,
+        "filesort": {"sort_key": "sum(o.total) desc", "r_loops": 1, "r_total_time_ms": 0.019,
+          "temporary_table": {"nested_loop": [
+            {"table": {"table_name": "o", "access_type": "ALL", "possible_keys": ["cid"], "loops": 1,
+              "r_loops": 1, "rows": 500, "r_rows": 500, "cost": 0.0940644, "r_table_time_ms": 0.103,
+              "r_other_time_ms": 0.061, "filtered": 100, "r_filtered": 89,
+              "attached_condition": "o.total > 10 and o.cid is not null"}},
+            {"table": {"table_name": "c", "access_type": "eq_ref", "possible_keys": ["PRIMARY"],
+              "key": "PRIMARY", "ref": ["phpide.o.cid"], "loops": 500, "r_loops": 445, "rows": 1,
+              "r_rows": 1, "cost": 0.4480392, "r_table_time_ms": 0.321, "r_other_time_ms": 0.367,
+              "filtered": 100, "r_filtered": 100}}]}}}}"#;
+
+    const MARIADB_UNION: &str = r#"{"query_block":{"union_result":{"table_name":"<union1,2>",
+      "access_type":"ALL","query_specifications":[
+        {"query_block":{"select_id":1,"cost":0.0028,"nested_loop":[{"table":{"table_name":"px_c",
+          "access_type":"range","key":"PRIMARY","rows":2,"cost":0.0028,"filtered":100,
+          "attached_condition":"px_c.`id` < 3"}}]}},
+        {"query_block":{"select_id":2,"operation":"UNION","cost":0.378,"nested_loop":[
+          {"table":{"table_name":"px_o","access_type":"index","key":"cid","rows":500,"cost":0.08,
+            "filtered":100,"using_index":true}},
+          {"table":{"table_name":"<subquery3>","access_type":"eq_ref","key":"distinct_key",
+            "ref":["func"],"rows":1,"filtered":100,"materialized":{"unique":1,"query_block":{
+              "select_id":3,"nested_loop":[{"table":{"table_name":"px_o","access_type":"ALL",
+              "rows":500,"cost":0.094,"filtered":100,"attached_condition":"px_o.total = 7"}}]}}}}]}}]}}}"#;
+
+    #[test]
+    fn mariadb_json_plans_become_trees() {
+        let plan = parse_mariadb_json(MARIADB_ANALYZE).unwrap();
+        assert!(plan.analyzed);
+        assert_eq!(plan.planning_ms, Some(0.134));
+        let nodes: Vec<(usize, &str)> = plan
+            .root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "Select #1"),
+                (1, "Sort"),
+                (2, "Temporary table"),
+                (3, "Nested loop"),
+                (4, "Full scan on o"),
+                (4, "Unique index lookup on c using PRIMARY"),
+            ]
+        );
+        let scan = &plan.root.walk()[4].1;
+        assert_eq!((scan.rows, scan.actual_rows), (Some(500.0), Some(500.0)));
+        assert!(
+            (scan.time_ms.unwrap() - 0.164).abs() < 1e-9,
+            "table + other"
+        );
+        assert!(scan
+            .details
+            .contains(&("Filtered".to_string(), "100% (actual 89%)".to_string())));
+        // The sort's own time plus what it read; the block's total as given.
+        let sort = &plan.root.children[0];
+        assert!((sort.time_ms.unwrap() - (0.019 + 0.164 + 0.688)).abs() < 1e-9);
+        assert_eq!(plan.root.time_ms, Some(0.888));
+        assert_eq!(plan.execution_ms, Some(0.888));
+        assert_eq!(plan.root.cost, Some(0.5421036));
+        assert_eq!(
+            plan.hot_spots(1),
+            [5],
+            "the lookups into c took the most time"
+        );
+
+        let plan = parse_mariadb_json(MARIADB_UNION).unwrap();
+        assert!(!plan.analyzed);
+        let nodes: Vec<(usize, &str)> = plan
+            .root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "Query"),
+                (1, "Union <union1,2>"),
+                (2, "Select #1"),
+                (3, "Range scan on px_c using PRIMARY"),
+                (2, "UNION #2"),
+                (3, "Nested loop"),
+                (4, "Full index scan on px_o using cid"),
+                (4, "Unique index lookup on <subquery3> using distinct_key"),
+                (5, "Materialize"),
+                (6, "Select #3"),
+                (7, "Full scan on px_o"),
+            ]
+        );
+
+        let delete = parse_mariadb_json(
+            r#"{"query_block":{"select_id":1,"table":{"delete":1,"table_name":"px_o",
+            "access_type":"ALL","rows":500,"attached_condition":"px_o.total = 3"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delete.root.children[0].operation,
+            "Delete: Full scan on px_o"
+        );
+        let none = parse_mariadb_json(
+            r#"{"query_block":{"select_id":1,"table":{"message":"No tables used"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(none.root.children[0].operation, "No tables used");
+    }
+
     /// Real servers: plans of a join, and EXPLAIN ANALYZE of a DELETE that
     /// leaves the rows where they were.
     #[test]
     fn real_servers_explain_and_analyze_without_changing_data() {
         let mut urls = vec!["sqlite://:memory:".to_string()];
-        for variable in ["PHPIDE_TEST_POSTGRES_URL", "PHPIDE_TEST_MYSQL_URL"] {
+        for variable in [
+            "PHPIDE_TEST_POSTGRES_URL",
+            "PHPIDE_TEST_MYSQL_URL",
+            "PHPIDE_TEST_MARIADB_URL",
+        ] {
             match std::env::var(variable) {
                 Ok(url) => urls.push(url),
                 Err(_) => eprintln!("BLOCKED: {variable} missing; plans not checked there"),

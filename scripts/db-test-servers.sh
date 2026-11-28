@@ -11,6 +11,7 @@
 #   phpide-pg      PostgreSQL 17, no TLS           127.0.0.1:55432
 #   phpide-pg-tls  PostgreSQL 17, TLS (test CA)    127.0.0.1:55433
 #   phpide-mysql   MySQL 8.4, its own TLS certs    127.0.0.1:53306
+#   phpide-mariadb MariaDB 11.4 (LTS)              127.0.0.1:53307
 #
 # The PostgreSQL TLS certificate is issued by a throwaway CA for the name
 # "localhost" only, so verify-full passes for localhost and fails for
@@ -21,11 +22,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${PHPIDE_DB_TEST_DIR:-$ROOT/target/db-test}"
 PG_IMAGE=postgres:17
 MYSQL_IMAGE=mysql:8.4
+MARIADB_IMAGE=mariadb:11.4
 
 env_lines() {
   cat <<EOF
 export PHPIDE_TEST_POSTGRES_URL=postgresql://postgres:gate@127.0.0.1:55432/phpide
 export PHPIDE_TEST_MYSQL_URL=mysql://root@127.0.0.1:53306/phpide
+export PHPIDE_TEST_MARIADB_URL=mysql://root@127.0.0.1:53307/phpide
 export PHPIDE_TEST_POSTGRES_TLS_URL=postgresql://postgres:gate@localhost:55433/phpide
 export PHPIDE_TEST_TLS_CA=$DIR/ca.crt
 export PHPIDE_TEST_MYSQL_CA=$DIR/mysql-ca.pem
@@ -72,16 +75,19 @@ up() {
       exec docker-entrypoint.sh postgres -c ssl=on \
         -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key'
   start phpide-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=phpide -p 127.0.0.1:53306:3306 "$MYSQL_IMAGE"
+  start phpide-mariadb -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_DATABASE=phpide \
+    -p 127.0.0.1:53307:3306 "$MARIADB_IMAGE"
   wait_for phpide-pg docker exec phpide-pg pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-pg-tls docker exec phpide-pg-tls pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-mysql docker exec phpide-mysql mysql -uroot -h 127.0.0.1 -e 'SELECT 1'
+  wait_for phpide-mariadb docker exec phpide-mariadb mariadb -uroot -h 127.0.0.1 -e 'SELECT 1'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
   env_lines
 }
 
 down() {
-  docker rm -f phpide-pg phpide-pg-tls phpide-mysql >/dev/null 2>&1 || true
+  docker rm -f phpide-pg phpide-pg-tls phpide-mysql phpide-mariadb >/dev/null 2>&1 || true
 }
 
 case "${1:-up}" in
