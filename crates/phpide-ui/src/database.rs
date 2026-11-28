@@ -6,7 +6,6 @@ use std::thread::JoinHandle;
 
 use eframe::egui;
 use phpide_db::console::split_statements;
-use phpide_db::drivers::remote::driver_for;
 use phpide_db::edit::{self, CellChange, PendingChanges};
 use phpide_db::grid::{paginate, GridPage};
 use phpide_db::secrets::{
@@ -63,7 +62,7 @@ impl Worker {
         let worker_cancelled = cancelled.clone();
         let join = std::thread::spawn(move || {
             let mut session: Option<Box<dyn DbSession>> =
-                match driver_for(&url).and_then(|driver| driver.connect(&url)) {
+                match phpide_db::drivers::remote::connect(&url) {
                     Ok(session) => {
                         *worker_cancel.lock().unwrap() = session.cancellation_callback();
                         Some(session)
@@ -350,9 +349,7 @@ impl DatabaseState {
         let (sender, receiver) = mpsc::channel();
         self.test_receiver = Some(receiver);
         std::thread::spawn(move || {
-            let result = driver_for(&url)
-                .and_then(|driver| driver.test(&url))
-                .map_err(|error| error.to_string());
+            let result = phpide_db::drivers::remote::test(&url).map_err(|error| error.to_string());
             let _ = sender.send(Event::Test(id, result));
         });
         self.running = true;
@@ -973,6 +970,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phpide_db::drivers::remote::driver_for;
     use phpide_db::secrets::SessionOnly;
     use std::time::Duration;
 

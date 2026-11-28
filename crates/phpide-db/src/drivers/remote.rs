@@ -22,3 +22,16 @@ pub fn driver_for(url: &str) -> Result<Box<dyn Driver>, IdeError> {
         DriverKind::MySql => crate::drivers::mysql::MysqlDriver::boxed(),
     })
 }
+
+/// Opens a session for a data source URL: picks the driver and goes through
+/// the SSH tunnel the URL asks for, if any (see [`crate::tunnel`]).
+pub fn connect(url: &str) -> Result<Box<dyn DbSession>, IdeError> {
+    let driver = driver_for(url)?;
+    crate::tunnel::connect(&*driver, url)
+}
+
+/// Test Connection for a data source URL, through its SSH tunnel if any.
+pub fn test(url: &str) -> Result<String, IdeError> {
+    let driver = driver_for(url)?;
+    crate::tunnel::test(&*driver, url)
+}

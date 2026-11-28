@@ -12,6 +12,7 @@ pub mod secret_service;
 pub mod secrets;
 pub mod statements;
 pub mod tls;
+pub mod tunnel;
 pub mod value;
 
 pub mod drivers {
