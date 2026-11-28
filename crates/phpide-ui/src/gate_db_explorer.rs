@@ -4,14 +4,11 @@ use std::path::Path;
 
 use eframe::egui;
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-
 use crate::database::{DatabaseState, Group, Node, ObjectKind, PasswordChange};
 use crate::toolwindows::ToolWindow;
 use crate::ui_tests::{harness, step_until};
 use phpide_db::datasource::{DataSource, SourceColor};
-use phpide_db::secrets::SecretStore;
+use phpide_db::secrets::ProjectSecrets;
 use phpide_db::{DriverKind, QueryOptions};
 
 /// A small shop in PostgreSQL: tables with keys, foreign keys, checks and
@@ -62,37 +59,16 @@ fn shop_schema(url: &str) {
     }
 }
 
-/// A keyring in memory that the test can look into.
-#[derive(Clone, Default)]
-struct FakeKeyring(Arc<Mutex<BTreeMap<String, String>>>);
-
-impl SecretStore for FakeKeyring {
-    fn backend_name(&self) -> &'static str {
-        "test keyring"
-    }
-    fn set(&mut self, key: &str, value: &str) -> Result<(), phpide_core::IdeError> {
-        self.0.lock().unwrap().insert(key.into(), value.into());
-        Ok(())
-    }
-    fn get(&self, key: &str) -> Result<Option<String>, phpide_core::IdeError> {
-        Ok(self.0.lock().unwrap().get(key).cloned())
-    }
-    fn delete(&mut self, key: &str) -> Result<(), phpide_core::IdeError> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-}
-
-/// Puts a Database controller with `keyring` in the app and shows the tool
-/// window.
-fn database(app: &mut crate::PhpIdeApp, root: &Path, keyring: &FakeKeyring) {
-    app.db = DatabaseState::with_secret_store(root, Box::new(keyring.clone()));
+/// Puts a Database controller in the app, with passwords in the project's
+/// local file as in the product, and shows the tool window.
+fn database(app: &mut crate::PhpIdeApp, root: &Path) {
+    app.db = DatabaseState::with_secret_store(root, Box::new(ProjectSecrets::new(root)));
     app.tw.set_visible(ToolWindow::Database, true);
 }
 
 /// A data source for `url` in the app's Database tool window.
 fn add_source(app: &mut crate::PhpIdeApp, root: &Path, url: &str, name: &str) -> String {
-    database(app, root, &FakeKeyring::default());
+    database(app, root);
     app.tw.set_visible(ToolWindow::Database, true);
     let driver = DriverKind::from_name(url.split("://").next().unwrap()).unwrap();
     let mut source = DataSource::new(name, driver);
@@ -304,9 +280,8 @@ fn gate_database_sqlite_from_env_through_the_ui() {
     }
     drop(setup);
     std::fs::write(root.join(".env"), "APP_NAME=Shop\nDB_CONNECTION=sqlite\n").unwrap();
-    let keyring = FakeKeyring::default();
     let mut h = harness(&root, Vec::new());
-    database(h.state_mut(), &root, &keyring);
+    database(h.state_mut(), &root);
 
     // The .env offer opens the dialog filled in.
     step_until(&mut h, "the .env offer", |h| {
@@ -404,8 +379,9 @@ fn gate_database_sqlite_from_env_through_the_ui() {
     h.state_mut().db.shutdown();
 }
 
-/// PostgreSQL typed as a URL: the password moves to the keyring and never
-/// reaches the files; Test Connection; browse; drop with confirmation.
+/// PostgreSQL typed as a URL: the password goes to the local file with the
+/// user, never to the shared one; Test Connection; browse with the saved
+/// password; drop with confirmation.
 #[test]
 fn gate_database_postgres_through_the_ui() {
     let Ok(url) = std::env::var("PHPIDE_TEST_POSTGRES_URL") else {
@@ -426,9 +402,8 @@ fn gate_database_postgres_through_the_ui() {
     let root = dir.path().to_path_buf();
     std::fs::create_dir(root.join(".git")).unwrap();
     std::fs::write(root.join("index.php"), "<?php\n").unwrap();
-    let keyring = FakeKeyring::default();
     let mut h = harness(&root, Vec::new());
-    database(h.state_mut(), &root, &keyring);
+    database(h.state_mut(), &root);
     h.run_steps(3);
 
     // New data source from the empty state; the URL fills the fields.
@@ -462,14 +437,6 @@ fn gate_database_postgres_through_the_ui() {
     });
     button(&mut h, "Save");
     assert!(h.state().db.dialog.is_none(), "{}", h.state().db.status);
-    let id = h.state().db.store.list[0].id.clone();
-    step_until(&mut h, "the password in the keyring", |_| {
-        keyring
-            .get(&phpide_db::datasource::password_key(&id))
-            .unwrap()
-            .as_deref()
-            == Some(password)
-    });
     let shared = std::fs::read_to_string(root.join(".phpide/datasources.json")).unwrap();
     // Neither the password nor the user (which lives in the local file).
     assert!(!shared.contains(password), "{shared}");
@@ -478,7 +445,11 @@ fn gate_database_postgres_through_the_ui() {
         "{shared}"
     );
     let local = std::fs::read_to_string(root.join(".phpide/datasources.local.json")).unwrap();
-    assert!(local.contains(user) && !local.contains(password), "{local}");
+    assert!(
+        local.contains(&format!("\"user\": \"{user}\""))
+            && local.contains(&format!("\"password\": \"{password}\"")),
+        "{local}"
+    );
     let ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
     assert!(
         ignore.contains("/.phpide/datasources.local.json"),

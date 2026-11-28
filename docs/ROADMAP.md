@@ -629,9 +629,13 @@ CI run.
       chosen above it (kept in Settings) with Fetch More; MariaDB 11.4
       runs in the tests and the CI, with its own JSON plans; Git failures
       always reach the Event Log; the CI `package` job waits for the
-      `database` job.
+      `database` job. Passwords moved from the system keyring to the
+      project's local file (D18 of `PLANO-2X.md`), so nothing depends on a
+      keyring that Windows or the Flatpak sandbox would not have.
   - Data sources: connection dialog per driver (host, port, user,
-    password from the system keyring, database, SSL/TLS, SSH tunnel),
+    password saved next to the user in the project's
+    `.phpide/datasources.local.json` (plain text, out of Git, the same on
+    every system), database, SSL/TLS, SSH tunnel),
     test connection, drivers for MySQL/MariaDB, PostgreSQL, SQLite,
     Oracle, Redis, Databricks, MongoDB, SQL Server and ClickHouse first.
   - Database Explorer tool window: schemas, tables, views, columns,

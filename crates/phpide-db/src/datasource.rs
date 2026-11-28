@@ -4,8 +4,10 @@
 //!   database, driver options, TLS, SSH tunnel, color, read-only, visible
 //!   schemas. Never credentials.
 //! - `.phpide/datasources.local.json` — this machine only (added to
-//!   `.gitignore`): the user name.
-//! - The password lives only in the keyring, under [`password_key`].
+//!   `.gitignore`): the user name and the password, as plain text (D18: the
+//!   same on every system; protecting the machine is the user's job). The
+//!   file is 0600 on Unix. [`read_secret`] and [`write_secret`] keep the
+//!   passwords there, under [`password_key`].
 //!
 //! The driver still receives a URL: [`DataSource::connection_url`] renders
 //! the fields as one (TLS and SSH as the URL parameters `tls` and `tunnel`
@@ -32,9 +34,11 @@ const FORMAT: u32 = 2;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Keyring entry holding a data source's password.
+const PASSWORD_PREFIX: &str = "datasource-password-";
+
+/// Secret entry holding a data source's password.
 pub fn password_key(id: &str) -> String {
-    format!("datasource-password-{id}")
+    format!("{PASSWORD_PREFIX}{id}")
 }
 
 /// Color of a data source, shown on its node, console tabs and grids.
@@ -180,7 +184,7 @@ pub struct DataSource {
     pub schemas: Vec<String>,
     /// From the local file.
     pub user: String,
-    /// Format 1 keyring entry (`user:password`) still to migrate.
+    /// Format 1 secret entry (`user:password`) still to migrate.
     legacy_secret: Option<String>,
 }
 
@@ -497,7 +501,7 @@ impl DriverKind {
     }
 }
 
-/// The URL the driver receives, with the password from the keyring.
+/// The URL the driver receives, with the saved password.
 pub fn connection_url(
     source: &DataSource,
     root: &Path,
@@ -597,6 +601,9 @@ struct LocalFile {
     version: u32,
     #[serde(default)]
     sources: BTreeMap<String, LocalSource>,
+    /// Other secrets, by key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secrets: BTreeMap<String, String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -604,10 +611,18 @@ struct LocalSource {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_secret: Option<String>,
 }
 
-/// Format 1: a list of URLs with a keyring entry holding `user:password`.
+impl LocalSource {
+    fn is_empty(&self) -> bool {
+        self.user.is_empty() && self.password.is_none() && self.legacy_secret.is_none()
+    }
+}
+
+/// Format 1: a list of URLs with a secret entry holding `user:password`.
 #[derive(Deserialize)]
 struct LegacySource {
     id: String,
@@ -694,16 +709,16 @@ impl DataSourceStore {
         Ok(())
     }
 
-    /// Whether format 1 credentials are waiting for the keyring.
+    /// Whether format 1 credentials are waiting to be moved.
     pub fn needs_credential_migration(&self) -> bool {
         self.list
             .iter()
             .any(|source| source.legacy_secret.is_some())
     }
 
-    /// Moves format 1 credentials (`user:password` in one keyring entry)
-    /// into the user name (local file) and the password entry. Old entries
-    /// are deleted only after the files are written.
+    /// Moves format 1 credentials (`user:password` in one secret entry)
+    /// into the user name and the password entry. Old entries are deleted
+    /// only after the files are written.
     pub fn migrate_credentials(
         &mut self,
         secrets: &mut dyn SecretStore,
@@ -848,6 +863,91 @@ fn read_files(root: &Path) -> Result<Vec<DataSource>, IdeError> {
     Ok(list)
 }
 
+fn read_local(root: &Path) -> Result<LocalFile, IdeError> {
+    let path = root.join(LOCAL_FILE);
+    match read_text(&path)? {
+        Some(text) => {
+            serde_json::from_str(&text).map_err(|error| parse_error(&path, error.to_string()))
+        }
+        None => Ok(LocalFile::default()),
+    }
+}
+
+/// Writes the local file: added to `.gitignore` first, 0600 on Unix.
+fn write_local(root: &Path, local: &LocalFile) -> Result<(), IdeError> {
+    let path = root.join(LOCAL_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| io_error("datasource.mkdir", dir, error))?;
+    }
+    ensure_local_file_ignored(root)
+        .map_err(|error| io_error("datasource.gitignore", &root.join(".gitignore"), error))?;
+    phpide_core::fsutil::write_atomic(&path, pretty(local).as_bytes())
+        .map_err(|error| io_error("datasource.write", &path, error))?;
+    owner_only(&path).map_err(|error| io_error("datasource.chmod", &path, error))
+}
+
+#[cfg(unix)]
+fn owner_only(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn owner_only(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A secret kept in the project's local file: a data source's password
+/// (under [`password_key`]) or another value.
+pub fn read_secret(root: &Path, key: &str) -> Result<Option<String>, IdeError> {
+    let local = read_local(root)?;
+    Ok(match key.strip_prefix(PASSWORD_PREFIX) {
+        Some(id) => local
+            .sources
+            .get(id)
+            .and_then(|entry| entry.password.clone()),
+        None => local.secrets.get(key).cloned(),
+    })
+}
+
+/// Saves (`Some`) or removes (`None`) a secret in the project's local file.
+/// The file is read again first, so other windows' changes are kept.
+pub fn write_secret(root: &Path, key: &str, value: Option<&str>) -> Result<(), IdeError> {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut local = read_local(root)?;
+    let changed = match (key.strip_prefix(PASSWORD_PREFIX), value) {
+        (Some(id), Some(value)) => {
+            let entry = local.sources.entry(id.to_string()).or_default();
+            entry.password.replace(value.to_string()).as_deref() != Some(value)
+        }
+        (Some(id), None) => {
+            let removed = local
+                .sources
+                .get_mut(id)
+                .is_some_and(|entry| entry.password.take().is_some());
+            if local.sources.get(id).is_some_and(LocalSource::is_empty) {
+                local.sources.remove(id);
+            }
+            removed
+        }
+        (None, Some(value)) => {
+            local
+                .secrets
+                .insert(key.to_string(), value.to_string())
+                .as_deref()
+                != Some(value)
+        }
+        (None, None) => local.secrets.remove(key).is_some(),
+    };
+    if !changed {
+        return Ok(());
+    }
+    local.version = FORMAT;
+    write_local(root, &local)
+}
+
 fn write_files(root: &Path, list: &[DataSource]) -> Result<(), IdeError> {
     let shared = SharedFile {
         version: FORMAT,
@@ -869,21 +969,28 @@ fn write_files(root: &Path, list: &[DataSource]) -> Result<(), IdeError> {
             })
             .collect(),
     };
+    // Passwords and other secrets are kept; a removed source's go with it.
+    let previous = read_local(root)?;
     let local = LocalFile {
         version: FORMAT,
         sources: list
             .iter()
-            .filter(|source| !source.user.is_empty() || source.legacy_secret.is_some())
             .map(|source| {
                 (
                     source.id.clone(),
                     LocalSource {
                         user: source.user.clone(),
+                        password: previous
+                            .sources
+                            .get(&source.id)
+                            .and_then(|entry| entry.password.clone()),
                         legacy_secret: source.legacy_secret.clone(),
                     },
                 )
             })
+            .filter(|(_, entry)| !entry.is_empty())
             .collect(),
+        secrets: previous.secrets,
     };
     let shared_path = root.join(SHARED_FILE);
     let local_path = root.join(LOCAL_FILE);
@@ -892,11 +999,8 @@ fn write_files(root: &Path, list: &[DataSource]) -> Result<(), IdeError> {
     }
     // The local file first: a crash between the two writes must not leave a
     // shared file without the user it needs.
-    if !local.sources.is_empty() || local_path.exists() {
-        ensure_local_file_ignored(root)
-            .map_err(|error| io_error("datasource.gitignore", &root.join(".gitignore"), error))?;
-        phpide_core::fsutil::write_atomic(&local_path, pretty(&local).as_bytes())
-            .map_err(|error| io_error("datasource.write", &local_path, error))?;
+    if !local.sources.is_empty() || !local.secrets.is_empty() || local_path.exists() {
+        write_local(root, &local)?;
     }
     phpide_core::fsutil::write_atomic(&shared_path, pretty(&shared).as_bytes())
         .map_err(|error| io_error("datasource.write", &shared_path, error))
@@ -933,7 +1037,7 @@ pub fn ensure_local_file_ignored(root: &Path) -> std::io::Result<bool> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("# PHP IDE: data source user names (passwords stay in the keyring)\n");
+    text.push_str("# PHP IDE: data source users and passwords (this machine only)\n");
     text.push_str(&format!("/{LOCAL_FILE}\n"));
     phpide_core::fsutil::write_atomic(&path, text.as_bytes())?;
     Ok(true)
@@ -1203,6 +1307,73 @@ mod tests {
         secrets.set("old", "carol:pw").unwrap();
         reloaded.migrate_credentials(&mut secrets).unwrap();
         assert_eq!(reloaded.find("ds-1").unwrap().user, "carol");
+    }
+
+    #[test]
+    fn passwords_live_in_the_local_file_next_to_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let mut store = DataSourceStore::for_project(dir.path());
+        let mut pg = DataSource::new("pg", DriverKind::PostgreSql);
+        pg.database = "app".into();
+        pg.user = "alice".into();
+        store.save(pg.clone()).unwrap();
+        let mut secrets = crate::secrets::ProjectSecrets::new(dir.path());
+        let key = password_key(&pg.id);
+        secrets.set(&key, "s3cr@t:pw").unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("s3cr@t:pw"));
+        assert_eq!(
+            connection_url(&pg, dir.path(), &secrets).unwrap(),
+            "postgresql://alice:s3cr%40t%3Apw@localhost/app"
+        );
+        let shared = std::fs::read_to_string(dir.path().join(SHARED_FILE)).unwrap();
+        assert!(
+            !shared.contains("s3cr") && !shared.contains("alice"),
+            "{shared}"
+        );
+        let local_path = dir.path().join(LOCAL_FILE);
+        let local = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local.contains("\"password\": \"s3cr@t:pw\""), "{local}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&local_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(
+            ignore.contains("/.phpide/datasources.local.json"),
+            "{ignore}"
+        );
+
+        // Saving the data source again (another window, too) keeps it.
+        pg.color = Some(SourceColor::Red);
+        DataSourceStore::for_project(dir.path())
+            .save(pg.clone())
+            .unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("s3cr@t:pw"));
+        // Other keys, and removal.
+        secrets.set("http-token", "abc").unwrap();
+        assert_eq!(secrets.get("http-token").unwrap().as_deref(), Some("abc"));
+        secrets.delete(&key).unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+        assert_eq!(store.find(&pg.id).map(|s| s.user.as_str()), Some("alice"));
+        secrets.set(&key, "again").unwrap();
+        // Removing the data source takes its password with it.
+        store.remove(&pg.id).unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+        let local = std::fs::read_to_string(&local_path).unwrap();
+        assert!(
+            !local.contains("again") && local.contains("http-token"),
+            "{local}"
+        );
+        // A secret that is not there changes nothing.
+        let before = std::fs::metadata(&local_path).unwrap().modified().unwrap();
+        secrets.delete("missing").unwrap();
+        assert_eq!(
+            std::fs::metadata(&local_path).unwrap().modified().unwrap(),
+            before
+        );
     }
 
     #[test]

@@ -72,8 +72,8 @@ jobs:
 
   database:
     # Real PostgreSQL (plain and with TLS), MySQL and MariaDB, started by
-    # scripts/db-test-servers.sh, a real GNOME Keyring in a private D-Bus
-    # session and SSH tunnels through an sshd run by the test itself.
+    # scripts/db-test-servers.sh, and SSH tunnels through an sshd run by the
+    # test itself.
     # Tests that need them print "BLOCKED" and return when they are
     # missing: this job fails if any did. `package` waits for it.
     runs-on: ubuntu-24.04
@@ -81,21 +81,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Keyring, D-Bus and OpenSSH (tunnel tests run their own sshd)
+      - name: OpenSSH (tunnel tests run their own sshd)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gnome-keyring dbus-daemon openssh-client openssh-server
+          sudo apt-get install -y --no-install-recommends openssh-client openssh-server
       - name: Database servers (PostgreSQL 17, PostgreSQL 17 with TLS, MySQL 8.4, MariaDB 11.4)
         run: scripts/db-test-servers.sh up | sed 's/^export //' >> "$GITHUB_ENV"
-      - name: phpide-db against the servers and the keyring
+      - name: phpide-db against the servers
         shell: bash
         env:
-          PHPIDE_TEST_KEYRING: "1"
           PHPIDE_TEST_SSH: "1"
-        run: |
-          dbus-run-session -- bash -o pipefail -c '
-            printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test -p phpide-db --locked -- --nocapture 2>&1 | tee db.log'
+        run: cargo test -p phpide-db --locked -- --nocapture 2>&1 | tee db.log
       - name: Database tool window (controller and UI gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked database -- --nocapture 2>&1 | tee -a db.log

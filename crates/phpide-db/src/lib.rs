@@ -14,7 +14,6 @@ pub mod env_detect;
 pub mod grid;
 pub mod introspect;
 pub mod plan;
-pub mod secret_service;
 pub mod secrets;
 pub mod statements;
 pub mod tls;
@@ -413,7 +412,7 @@ mod tests {
                 admin.execute(sql, &QueryOptions::default()).unwrap();
             }
             // The URL without credentials, as stored in datasources.json; the
-            // user in the local file and the password in the keyring.
+            // user and the password in the local file (here, in memory).
             let (scheme, rest) = admin_url.split_once("://").unwrap();
             let host = rest.split_once('@').map(|(_, host)| host).unwrap_or(rest);
             let root = std::path::Path::new("/");

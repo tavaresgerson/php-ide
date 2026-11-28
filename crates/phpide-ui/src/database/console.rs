@@ -703,14 +703,13 @@ impl DatabaseState {
         let id = self.sql.next();
         let max_rows = refetch.map_or(self.sql.max_rows, |(_, rows)| rows);
         let (root, secrets) = (self.root.clone(), self.secrets.clone());
-        let typed = self.fresh_passwords.get(&source.id).cloned();
         let file = self.sql.file(path);
         let failed = matches!(file.link, Some(Link::Failed(_)));
         if file.worker_source.as_deref() != Some(source.id.as_str()) || failed {
             file.close_worker();
         }
         if file.worker.is_none() {
-            file.worker = Some(Worker::console(source.clone(), root, secrets, typed));
+            file.worker = Some(Worker::console(source.clone(), root, secrets));
             file.worker_source = Some(source.id.clone());
             file.link = Some(Link::Connecting);
             file.log(

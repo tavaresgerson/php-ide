@@ -24,9 +24,7 @@ fn wait_for(state: &mut DatabaseState, what: &str, ready: impl Fn(&DatabaseState
 }
 
 fn state(root: &Path) -> DatabaseState {
-    let mut state = DatabaseState::with_secret_store(root, Box::<SessionOnly>::default());
-    wait_for(&mut state, "the keyring", |s| s.secrets_backend.is_some());
-    state
+    DatabaseState::with_secret_store(root, Box::<SessionOnly>::default())
 }
 
 fn exec(session: &mut dyn DbSession, statements: &[&str]) {

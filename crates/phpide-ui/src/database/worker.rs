@@ -2,8 +2,8 @@
 //! the explorer, and one for each SQL console or file that runs statements
 //! (its own session, so a long query or a transaction never blocks the
 //! explorer). The UI sends commands and reads events once per frame; nothing
-//! here runs on the UI thread. The password is read from the keyring by the
-//! worker (an unlock prompt blocks this thread, never the window).
+//! here runs on the UI thread. The worker reads the password from the
+//! project's local file (D18).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,32 +147,15 @@ fn send(events: &mpsc::Sender<Event>, event: Event) -> bool {
 }
 
 impl Worker {
-    /// `typed`: a password just saved, before the keyring has it.
-    pub fn start(
-        source: DataSource,
-        root: PathBuf,
-        secrets: SharedSecrets,
-        typed: Option<String>,
-    ) -> Self {
-        Self::spawn(source, root, secrets, typed, Role::Explorer)
+    pub fn start(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
+        Self::spawn(source, root, secrets, Role::Explorer)
     }
 
-    pub fn console(
-        source: DataSource,
-        root: PathBuf,
-        secrets: SharedSecrets,
-        typed: Option<String>,
-    ) -> Self {
-        Self::spawn(source, root, secrets, typed, Role::Console)
+    pub fn console(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
+        Self::spawn(source, root, secrets, Role::Console)
     }
 
-    fn spawn(
-        source: DataSource,
-        root: PathBuf,
-        secrets: SharedSecrets,
-        typed: Option<String>,
-        role: Role,
-    ) -> Self {
+    fn spawn(source: DataSource, root: PathBuf, secrets: SharedSecrets, role: Role) -> Self {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = mpsc::channel::<Event>();
         let cancel: Arc<Mutex<Option<CancelCallback>>> = Arc::new(Mutex::new(None));
@@ -186,7 +169,7 @@ impl Worker {
         let join = std::thread::Builder::new()
             .name(format!("{prefix}-{}", source.name))
             .spawn(move || {
-                let opened = password(&secrets, &source, typed)
+                let opened = password(&secrets, &source, None)
                     .and_then(|password| open(&source.connection_url(&root, password.as_deref())));
                 let mut session = match opened {
                     Ok((session, version)) => {
@@ -402,8 +385,8 @@ impl Drop for Worker {
     }
 }
 
-/// The password for `source`: `typed` when given, otherwise the keyring's
-/// (waiting for the keyring while it is still being opened).
+/// The password for `source`: `typed` when given (Test Connection from the
+/// dialog), otherwise the saved one.
 pub(super) fn password(
     secrets: &SharedSecrets,
     source: &DataSource,
@@ -415,18 +398,11 @@ pub(super) fn password(
     if !source.driver.is_network() || source.user.is_empty() {
         return Ok(None);
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(store) = secrets.lock().unwrap().as_ref() {
-            return store
-                .get(&password_key(&source.id))
-                .map_err(|error| error.to_string());
-        }
-        if Instant::now() > deadline {
-            return Err("the keyring did not open; enter the password again".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    secrets
+        .lock()
+        .unwrap()
+        .get(&password_key(&source.id))
+        .map_err(|error| error.to_string())
 }
 
 /// Opens a session and reads the server's name and version.

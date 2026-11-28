@@ -76,9 +76,8 @@ scripts/db-test-servers.sh down
 ```
 
 A test whose server is missing prints `BLOCKED` and passes; the CI
-`database` job fails on any `BLOCKED`. `PHPIDE_TEST_KEYRING=1` uses the real
-keyring (GNOME Keyring) and `PHPIDE_TEST_SSH=1` runs the SSH tunnel tests
-through an `sshd` the test starts itself.
+`database` job fails on any `BLOCKED`. `PHPIDE_TEST_SSH=1` runs the SSH
+tunnel tests through an `sshd` the test starts itself.
 
 Without Docker or root, the packages can be extracted under `target/tmp/db`
 (nothing is installed system-wide):

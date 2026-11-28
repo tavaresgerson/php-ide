@@ -1,6 +1,6 @@
 //! Data sources found in the project's `.env` (Phase 15.1): Laravel's
 //! `DB_CONNECTION`, `DB_HOST`… and Symfony/Doctrine's `DATABASE_URL`. The
-//! IDE offers them ready to save; the password goes to the keyring, like
+//! IDE offers them ready to save; the password goes to the local file, like
 //! one typed in the dialog.
 
 use std::collections::BTreeMap;

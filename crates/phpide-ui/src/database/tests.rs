@@ -1,6 +1,6 @@
 //! Controller tests: connect, catalog, data tabs, DDL and drop against
-//! SQLite (always) and PostgreSQL/MySQL (with `PHPIDE_TEST_*_URL`); the
-//! keyring in the background, format 1 migration, `.env` and the cache.
+//! SQLite (always) and PostgreSQL/MySQL (with `PHPIDE_TEST_*_URL`); format 1
+//! migration, `.env` and the cache.
 
 use std::time::{Duration, Instant};
 
@@ -31,9 +31,7 @@ fn run(session: &mut dyn DbSession, statements: &[&str]) {
 }
 
 fn state(root: &Path) -> DatabaseState {
-    let mut state = DatabaseState::with_secret_store(root, Box::<SessionOnly>::default());
-    wait_for(&mut state, "the keyring", |s| s.secrets_backend.is_some());
-    state
+    DatabaseState::with_secret_store(root, Box::<SessionOnly>::default())
 }
 
 fn labels(state: &DatabaseState) -> Vec<String> {
@@ -187,7 +185,7 @@ fn a_failed_connection_reports_and_can_be_retried() {
 }
 
 #[test]
-fn format_1_credentials_are_migrated_in_the_background() {
+fn format_1_credentials_are_migrated_when_the_project_opens() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".phpide")).unwrap();
     std::fs::write(
@@ -197,12 +195,12 @@ fn format_1_credentials_are_migrated_in_the_background() {
     .unwrap();
     let mut secrets = SessionOnly::default();
     secrets.set("old-key", "ana:secret").unwrap();
-    let mut state = DatabaseState::with_secret_store(dir.path(), Box::new(secrets));
-    wait_for(&mut state, "the migration", |s| {
-        s.source("ds-1").is_some_and(|source| source.user == "ana")
-    });
-    let guard = state.secrets.lock().unwrap();
-    let store = guard.as_ref().unwrap();
+    let state = DatabaseState::with_secret_store(dir.path(), Box::new(secrets));
+    assert_eq!(
+        state.source("ds-1").map(|source| source.user.as_str()),
+        Some("ana")
+    );
+    let store = state.secrets.lock().unwrap();
     assert_eq!(
         store.get(&password_key("ds-1")).unwrap().as_deref(),
         Some("secret")
@@ -231,14 +229,13 @@ fn env_offer_becomes_a_data_source() {
         )
         .unwrap();
     assert!(state.detected.is_empty(), "the offer goes away once added");
-    wait_for(&mut state, "the password", |s| {
-        s.secrets.lock().unwrap().as_ref().is_some_and(|store| {
-            store
-                .get(&password_key(&detected.source.id))
-                .unwrap()
-                .is_some()
-        })
-    });
+    assert!(state
+        .secrets
+        .lock()
+        .unwrap()
+        .get(&password_key(&detected.source.id))
+        .unwrap()
+        .is_some());
     let shared = std::fs::read_to_string(dir.path().join(".phpide/datasources.json")).unwrap();
     assert!(
         !shared.contains("s3cret") && !shared.contains("\"user\""),
@@ -246,7 +243,6 @@ fn env_offer_becomes_a_data_source() {
     );
     // Not offered again in a new window.
     let mut again = DatabaseState::with_secret_store(dir.path(), Box::<SessionOnly>::default());
-    wait_for(&mut again, "the keyring", |s| s.secrets_backend.is_some());
     std::thread::sleep(Duration::from_millis(100));
     again.poll();
     assert!(again.detected.is_empty());

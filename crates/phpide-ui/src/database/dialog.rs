@@ -1,6 +1,7 @@
 //! Data source dialog: driver, connection fields and the URL kept in step,
 //! TLS, SSH tunnel, color and read-only; Test Connection runs in the
-//! background. The password goes to the keyring, never to a file.
+//! background. The password is saved next to the user, in the project's
+//! `.phpide/datasources.local.json` (this machine only, out of Git).
 
 use eframe::egui;
 use phpide_db::datasource::{DataSource, SourceColor, SshSettings, TlsMode};
@@ -300,9 +301,9 @@ fn body(
         });
         field(ui, "Password", |ui| {
             let hint = if dialog.editing && !dialog.password_touched {
-                "Saved in the keyring — type to replace"
+                "Saved — type to replace"
             } else {
-                "Kept in the system keyring"
+                "Saved in .phpide/datasources.local.json"
             };
             let response = TextInput::new(&mut dialog.password)
                 .hint(hint)

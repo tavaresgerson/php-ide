@@ -3,9 +3,9 @@
 //!
 //! - One worker thread per connected data source (D9); the UI sends commands
 //!   and reads events once per frame.
-//! - The keyring is opened in the background (unlocking can prompt), then
-//!   format 1 credentials are migrated; `.env` and the catalog caches are
-//!   read there too. Passwords are only read by worker threads.
+//! - Passwords are kept in the project's `.phpide/datasources.local.json`
+//!   (D18); format 1 credentials move there when the project opens. `.env`
+//!   and the catalog caches are read in the background.
 //! - Each data source's catalog is cached in `~/.cache/phpide/db` (D12): the
 //!   explorer shows the cache at once and refreshes it once connected.
 //! - SQL consoles and `.sql` files (Phase 16) run on connections of their
@@ -38,11 +38,11 @@ use phpide_db::console_store::ConsoleStore;
 use phpide_db::datasource::{password_key, DataSource, DataSourceStore};
 use phpide_db::env_detect::{self, Detected};
 use phpide_db::introspect::{ObjectRef, Schema, SchemaList};
-use phpide_db::secrets::{open_secret_store, SecretStore, SessionOnly};
+use phpide_db::secrets::{open_secret_store, SecretStore};
 use phpide_db::DriverKind;
 
-/// The keyring, `None` while it is being opened.
-pub(crate) type SharedSecrets = Arc<Mutex<Option<Box<dyn SecretStore>>>>;
+/// Where passwords are kept: the project's local file (tests use memory).
+pub(crate) type SharedSecrets = Arc<Mutex<Box<dyn SecretStore>>>;
 
 /// State of a data source's connection.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,13 +71,8 @@ pub(crate) struct Catalog {
 }
 
 enum Background {
-    Secrets {
-        store: Box<dyn SecretStore>,
-        migrated: Result<usize, String>,
-    },
     Detected(Vec<Detected>),
     Cache(String, CachedCatalog),
-    SecretSaved(String, Result<(), String>),
     Test(u64, Result<String, String>),
 }
 
@@ -103,8 +98,6 @@ pub struct DatabaseState {
     root: PathBuf,
     pub(crate) store: DataSourceStore,
     secrets: SharedSecrets,
-    /// The keyring in use, once open.
-    pub(crate) secrets_backend: Option<String>,
     /// Shown above the explorer until dismissed.
     pub(crate) notice: Option<String>,
     background_tx: mpsc::Sender<Background>,
@@ -125,10 +118,6 @@ pub struct DatabaseState {
     pub(crate) status: String,
     tests: HashMap<u64, Option<Result<String, String>>>,
     next_test: u64,
-    /// Passwords saved this moment and not yet in the keyring (written in
-    /// the background): connections opened meanwhile use them. In memory
-    /// only, gone once the keyring has them.
-    fresh_passwords: HashMap<String, String>,
     /// Consoles and `.sql` files.
     pub(crate) sql: console::SqlFiles,
 }
@@ -156,23 +145,18 @@ impl DatabaseState {
         cache: Option<CatalogCache>,
         consoles: Option<ConsoleStore>,
     ) -> Self {
-        let store = DataSourceStore::for_project(root);
+        let mut store = DataSourceStore::for_project(root);
         let (background_tx, background_rx) = mpsc::channel();
-        let notice = store
+        let mut notice = store
             .load_error
             .as_ref()
             .map(|error| format!("The data source files could not be read: {error}"));
-        // Keyring (and format 1 migration) off the UI thread.
-        {
-            let sender = background_tx.clone();
-            let root = root.to_path_buf();
-            std::thread::spawn(move || {
-                let mut store = secrets.unwrap_or_else(open_secret_store);
-                let migrated = DataSourceStore::for_project(&root)
-                    .migrate_credentials(&mut *store)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send(Background::Secrets { store, migrated });
-            });
+        let mut secrets = secrets.unwrap_or_else(|| open_secret_store(root));
+        // Format 1 credentials move to the new entries.
+        if store.needs_credential_migration() {
+            if let Err(error) = store.migrate_credentials(&mut *secrets) {
+                notice = Some(format!("Saved credentials could not be moved: {error}"));
+            }
         }
         // `.env` and the catalog caches.
         {
@@ -194,8 +178,7 @@ impl DatabaseState {
         DatabaseState {
             root: root.to_path_buf(),
             store,
-            secrets: Arc::new(Mutex::new(None)),
-            secrets_backend: None,
+            secrets: Arc::new(Mutex::new(secrets)),
             notice,
             background_tx,
             background_rx,
@@ -213,7 +196,6 @@ impl DatabaseState {
             status: String::new(),
             tests: HashMap::new(),
             next_test: 0,
-            fresh_passwords: HashMap::new(),
             sql: console::SqlFiles::new(consoles),
         }
     }
@@ -274,8 +256,7 @@ impl DatabaseState {
         let Some(source) = self.source(id).cloned() else {
             return;
         };
-        let typed = self.fresh_passwords.get(id).cloned();
-        let worker = worker::Worker::start(source, self.root.clone(), self.secrets.clone(), typed);
+        let worker = worker::Worker::start(source, self.root.clone(), self.secrets.clone());
         self.connections.insert(
             id.to_string(),
             Connection {
@@ -418,49 +399,15 @@ impl DatabaseState {
         self.store
             .save(source.clone())
             .map_err(|error| error.to_string())?;
-        match &password {
-            PasswordChange::Set(typed) => {
-                self.fresh_passwords
-                    .insert(source.id.clone(), typed.clone());
-            }
-            PasswordChange::Clear => {
-                self.fresh_passwords.remove(&source.id);
-            }
-            PasswordChange::Keep => {}
-        }
-        if password != PasswordChange::Keep {
-            let id = source.id.clone();
-            let secrets = self.secrets.clone();
-            let sender = self.background_tx.clone();
-            let key = password_key(&source.id);
-            let change = password;
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                loop {
-                    let mut guard = secrets.lock().unwrap();
-                    if let Some(store) = guard.as_mut() {
-                        let result = match &change {
-                            PasswordChange::Set(password) => store.set(&key, password),
-                            PasswordChange::Clear => store.delete(&key),
-                            PasswordChange::Keep => Ok(()),
-                        };
-                        let _ = sender.send(Background::SecretSaved(
-                            id,
-                            result.map_err(|error| error.to_string()),
-                        ));
-                        return;
-                    }
-                    drop(guard);
-                    if std::time::Instant::now() > deadline {
-                        let _ = sender.send(Background::SecretSaved(
-                            id,
-                            Err("the keyring did not open; the password was not saved".into()),
-                        ));
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            });
+        // The password goes next to the user, in the local file.
+        let key = password_key(&source.id);
+        let saved = match &password {
+            PasswordChange::Set(typed) => self.secrets.lock().unwrap().set(&key, typed),
+            PasswordChange::Clear => self.secrets.lock().unwrap().delete(&key),
+            PasswordChange::Keep => Ok(()),
+        };
+        if let Err(error) = saved {
+            self.notice = Some(format!("The password was not saved: {error}"));
         }
         // A connection made with other settings is reopened.
         let reconnect = previous.is_some_and(|old| {
@@ -488,14 +435,7 @@ impl DatabaseState {
         self.catalogs.remove(id);
         self.tabs.close_source(id);
         self.forget_sql_source(id);
-        self.fresh_passwords.remove(id);
-        let secrets = self.secrets.clone();
-        let key = password_key(id);
-        std::thread::spawn(move || {
-            if let Some(store) = secrets.lock().unwrap().as_mut() {
-                let _ = store.delete(&key);
-            }
-        });
+        let _ = self.secrets.lock().unwrap().delete(&password_key(id));
     }
 
     /// Starts a Test Connection; [`DatabaseState::test_result`] reports it.
@@ -631,23 +571,6 @@ impl DatabaseState {
     pub fn poll(&mut self) {
         while let Ok(event) = self.background_rx.try_recv() {
             match event {
-                Background::Secrets { store, migrated } => {
-                    let backend = store.backend_name().to_string();
-                    if store.backend_name() == SessionOnly::default().backend_name() {
-                        self.notice =
-                            Some("No keyring: passwords are kept for this session only.".into());
-                    }
-                    *self.secrets.lock().unwrap() = Some(store);
-                    self.secrets_backend = Some(backend);
-                    match migrated {
-                        Ok(0) => {}
-                        Ok(_) => self.store = DataSourceStore::for_project(&self.root),
-                        Err(error) => {
-                            self.notice =
-                                Some(format!("Saved credentials could not be moved: {error}"))
-                        }
-                    }
-                }
                 Background::Detected(found) => {
                     self.detected = found
                         .into_iter()
@@ -669,13 +592,6 @@ impl DatabaseState {
                         catalog.schemas.entry(name).or_insert(schema);
                     }
                     catalog.revision += 1;
-                }
-                Background::SecretSaved(id, Err(error)) => {
-                    self.fresh_passwords.remove(&id);
-                    self.notice = Some(format!("The password was not saved: {error}"))
-                }
-                Background::SecretSaved(id, Ok(())) => {
-                    self.fresh_passwords.remove(&id);
                 }
                 Background::Test(id, result) => {
                     if let Some(slot) = self.tests.get_mut(&id) {
