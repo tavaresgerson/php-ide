@@ -489,6 +489,16 @@ impl PhpIdeApp {
                 buffer.request_cursor(line, 0);
             }
         }
+        // A table data tab (Database) shows in place of the editor.
+        self.db
+            .tabs
+            .follow_editor(self.ws.active_buffer().map(|b| b.id));
+        if self.db.tabs.active.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(editor_bg))
+                .show(ui, |ui| crate::database::show_data_tab(self, ui));
+            return;
+        }
         // A diff tab shows in place of the editor.
         self.diffs
             .follow_editor(self.ws.active_buffer().map(|b| b.id));

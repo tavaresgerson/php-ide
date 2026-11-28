@@ -18,6 +18,7 @@ pub struct TextInput<'a> {
     id_salt: Option<egui::Id>,
     enabled: bool,
     invalid: bool,
+    password: bool,
     forced: Option<State>,
 }
 
@@ -32,6 +33,7 @@ impl<'a> TextInput<'a> {
             id_salt: None,
             enabled: true,
             invalid: false,
+            password: false,
             forced: None,
         }
     }
@@ -76,6 +78,12 @@ impl<'a> TextInput<'a> {
         self
     }
 
+    /// Hides the text (passwords).
+    pub fn password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
     pub fn force(mut self, state: State) -> Self {
         self.forced = Some(state);
         self
@@ -113,6 +121,7 @@ impl<'a> TextInput<'a> {
             })
             .vertical_align(egui::Align::Center)
             .desired_width(inner.width())
+            .password(self.password)
             .interactive(enabled);
         if let Some(id) = self.id_salt {
             edit = edit.id_salt(id);

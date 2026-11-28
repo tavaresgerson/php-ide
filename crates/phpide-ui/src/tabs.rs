@@ -31,6 +31,8 @@ enum TabAction {
     Split(usize, SplitAxis),
     DiffFocus(usize),
     DiffClose(usize),
+    DataFocus(usize),
+    DataClose(usize),
 }
 
 /// Tab labels: the file name, with the parent folder in front when two
@@ -87,6 +89,7 @@ pub fn tab_strip(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                                 tab(app, ui, i, &labels[i], false, &mut actions);
                             }
                             diff_tabs(app, ui, &mut actions);
+                            data_tabs(app, ui, &mut actions);
                         },
                     );
                 } else {
@@ -107,6 +110,7 @@ pub fn tab_strip(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                                     );
                                 }
                                 diff_tabs(app, ui, &mut actions);
+                                data_tabs(app, ui, &mut actions);
                             });
                         });
                 }
@@ -154,6 +158,16 @@ fn diff_tabs(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<TabAction>) {
     }
 }
 
+/// Table data tabs (Database tool window) after the diff tabs.
+fn data_tabs(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<TabAction>) {
+    for action in crate::database::strip_tabs(app, ui) {
+        actions.push(match action {
+            crate::database::StripAction::Focus(k) => TabAction::DataFocus(k),
+            crate::database::StripAction::Close(k) => TabAction::DataClose(k),
+        });
+    }
+}
+
 fn tab(
     app: &PhpIdeApp,
     ui: &mut egui::Ui,
@@ -174,7 +188,7 @@ fn tab(
         .label_color(vcs_color)
         .close_left(app.settings.tab_close_button == "Left")
         .closable(app.settings.tab_close_button != "None")
-        .active(i == app.ws.active && app.diffs.active.is_none())
+        .active(i == app.ws.active && app.diffs.active.is_none() && app.db.tabs.active.is_none())
         .modified(buffer.dirty)
         .preview(buffer.preview)
         .pinned(buffer.pinned)
@@ -363,13 +377,21 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: TabAction) {
             if i < app.ws.buffers.len() {
                 app.ws.active = i;
                 app.diffs.active = None;
+                app.db.tabs.active = None;
             }
         }
         TabAction::DiffFocus(k) => {
             let active = app.ws.active_buffer().map(|b| b.id);
+            app.db.tabs.active = None;
             app.diffs.focus(k, active);
         }
         TabAction::DiffClose(k) => app.diffs.close(k),
+        TabAction::DataFocus(k) => {
+            let active = app.ws.active_buffer().map(|b| b.id);
+            app.diffs.active = None;
+            app.db.tabs.focus(k, active);
+        }
+        TabAction::DataClose(k) => app.db.tabs.close(k),
         TabAction::Close(i) => app.request_close_tab(i),
         TabAction::CloseOthers(i) => app.request_close_others(i),
         TabAction::CloseAll { keep_pinned } => app.request_close_all(keep_pinned),

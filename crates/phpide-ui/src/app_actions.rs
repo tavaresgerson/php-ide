@@ -102,8 +102,10 @@ impl PhpIdeApp {
                 }
             }
             Command::CloseTab => {
-                // A diff tab in front closes first.
-                if let Some(index) = self.diffs.active {
+                // A data or diff tab in front closes first.
+                if let Some(index) = self.db.tabs.active {
+                    self.db.tabs.close(index);
+                } else if let Some(index) = self.diffs.active {
                     self.diffs.close(index);
                 } else {
                     self.request_close_active();

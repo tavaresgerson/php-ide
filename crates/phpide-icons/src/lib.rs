@@ -114,6 +114,16 @@ icons! {
     Update => "update", "arrow-down", "Update project";
     Services => "services", "server", "Services";
     Database => "database", "database", "Database";
+    Key => "key", "key", "Primary key";
+    Column => "column", "table-column", "Column";
+    Function => "function", "math-function", "Routine";
+    Trigger => "trigger", "bolt", "Trigger";
+    Connect => "connect", "plug-connected", "Connect";
+    Disconnect => "disconnect", "plug-connected-x", "Disconnect";
+    Schema => "schema", "schema", "Schema";
+    Index => "index", "list-search", "Index";
+    Sequence => "sequence", "sort-ascending-numbers", "Sequence";
+    CheckConstraint => "check-constraint", "circle-check", "Check constraint";
     Notifications => "notifications", "bell", "Notifications";
     RemoteHost => "remote-host", "cloud", "Remote host";
     Plus => "plus", "plus", "Add";

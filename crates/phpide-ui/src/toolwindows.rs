@@ -176,7 +176,10 @@ impl ToolWindow {
             | ToolWindow::Bookmarks
             | ToolWindow::Services
             | ToolWindow::Commit => Anchor::Left,
-            ToolWindow::Structure | ToolWindow::Hierarchy | ToolWindow::RemoteHost => Anchor::Right,
+            ToolWindow::Structure
+            | ToolWindow::Hierarchy
+            | ToolWindow::RemoteHost
+            | ToolWindow::Database => Anchor::Right,
             _ => Anchor::Bottom,
         }
     }

@@ -610,6 +610,56 @@
       "name": "heading",
       "tabler": "heading",
       "file": "assets/heading.svg"
+    },
+    {
+      "name": "key",
+      "tabler": "key",
+      "file": "assets/key.svg"
+    },
+    {
+      "name": "column",
+      "tabler": "table-column",
+      "file": "assets/column.svg"
+    },
+    {
+      "name": "function",
+      "tabler": "math-function",
+      "file": "assets/function.svg"
+    },
+    {
+      "name": "trigger",
+      "tabler": "bolt",
+      "file": "assets/trigger.svg"
+    },
+    {
+      "name": "connect",
+      "tabler": "plug-connected",
+      "file": "assets/connect.svg"
+    },
+    {
+      "name": "disconnect",
+      "tabler": "plug-connected-x",
+      "file": "assets/disconnect.svg"
+    },
+    {
+      "name": "schema",
+      "tabler": "schema",
+      "file": "assets/schema.svg"
+    },
+    {
+      "name": "index",
+      "tabler": "list-search",
+      "file": "assets/index.svg"
+    },
+    {
+      "name": "sequence",
+      "tabler": "sort-ascending-numbers",
+      "file": "assets/sequence.svg"
+    },
+    {
+      "name": "check-constraint",
+      "tabler": "circle-check",
+      "file": "assets/check-constraint.svg"
     }
   ]
 }

@@ -561,6 +561,9 @@ impl PhpIdeApp {
         self.poll_symbol_query();
         self.exec.poll();
         self.db.poll();
+        for path in self.db.take_open_requests() {
+            self.open_file_tab(&path, false);
+        }
         // Estágio 8: sessões de execução + engine DBGp (eventos, testes,
         // cobertura) e sync do widget de listener na status bar.
         self.rd.poll();
@@ -745,6 +748,8 @@ impl PhpIdeApp {
 
 #[cfg(test)]
 mod gate_a11y;
+#[cfg(test)]
+mod gate_db_explorer;
 #[cfg(test)]
 mod gate_git;
 #[cfg(test)]

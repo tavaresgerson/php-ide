@@ -29,7 +29,26 @@ pub fn paginate(
     page_size: u64,
     opts: &QueryOptions,
 ) -> Result<GridPage, IdeError> {
-    let ident = quote_ident(session.kind(), table);
+    paginate_in(session, None, table, page, page_size, opts)
+}
+
+/// [`paginate`] for a table of `schema` (the session's default when `None`).
+pub fn paginate_in(
+    session: &mut dyn DbSession,
+    schema: Option<&str>,
+    table: &str,
+    page: u64,
+    page_size: u64,
+    opts: &QueryOptions,
+) -> Result<GridPage, IdeError> {
+    let ident = match schema {
+        Some(schema) => format!(
+            "{}.{}",
+            quote_ident(session.kind(), schema),
+            quote_ident(session.kind(), table)
+        ),
+        None => quote_ident(session.kind(), table),
+    };
     let mut sql = format!("SELECT * FROM {ident}");
     if !opts.filters.is_empty() {
         let filters = opts
