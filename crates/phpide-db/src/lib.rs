@@ -6,6 +6,7 @@
 
 pub mod catalog_cache;
 pub mod console;
+pub mod console_store;
 pub mod contracts;
 pub mod datasource;
 pub mod edit;
@@ -401,6 +402,88 @@ mod tests {
             checked += 1;
         }
         eprintln!("credential encoding checked on {checked} server(s)");
+    }
+
+    /// Console results (16.2): rows past the cap are never read, RETURNING
+    /// gives rows, and transactions typed in a console are tracked (a capped
+    /// read inside one keeps it open).
+    #[test]
+    fn console_results_capped_returning_and_typed_transactions() {
+        let mut urls = vec![("sqlite".to_string(), "sqlite://:memory:".to_string())];
+        for variable in ["PHPIDE_TEST_POSTGRES_URL", "PHPIDE_TEST_MYSQL_URL"] {
+            match std::env::var(variable) {
+                Ok(url) => urls.push((variable.to_string(), url)),
+                Err(_) => {
+                    eprintln!("BLOCKED: {variable} missing; console results not checked there")
+                }
+            }
+        }
+        let capped = QueryOptions {
+            max_rows: Some(5),
+            ..Default::default()
+        };
+        for (label, url) in urls {
+            let mut s = drivers::remote::connect(&url).unwrap();
+            let kind = s.kind();
+            let run = |s: &mut Box<dyn DbSession>, sql: &str, opts: &QueryOptions| {
+                s.execute(sql, opts)
+                    .unwrap_or_else(|error| panic!("{label}: {sql}: {error:?}"))
+            };
+            let plain = QueryOptions::default();
+            run(&mut s, "DROP TABLE IF EXISTS console_cap", &plain);
+            let id = match kind {
+                DriverKind::MySql => "id INT AUTO_INCREMENT PRIMARY KEY",
+                DriverKind::PostgreSql => "id SERIAL PRIMARY KEY",
+                _ => "id INTEGER PRIMARY KEY",
+            };
+            run(
+                &mut s,
+                &format!("CREATE TABLE console_cap ({id}, v INT)"),
+                &plain,
+            );
+            let values: Vec<String> = (1..=12).map(|v| format!("({v})")).collect();
+            let inserted = run(
+                &mut s,
+                &format!("INSERT INTO console_cap (v) VALUES {}", values.join(", ")),
+                &plain,
+            );
+            assert!(
+                matches!(inserted, ExecResult::Affected { count: 12, .. }),
+                "{inserted:?}"
+            );
+            let rows_of = |result: ExecResult| match result {
+                ExecResult::Rows { rows, total, .. } => (rows, total),
+                other => panic!("rows expected: {other:?}"),
+            };
+            let (rows, total) =
+                rows_of(run(&mut s, "SELECT v FROM console_cap ORDER BY v", &capped));
+            assert_eq!((rows.len(), total), (5, None), "capped at 5, more exist");
+            let (rows, total) = rows_of(run(
+                &mut s,
+                "SELECT v FROM console_cap WHERE v > 10",
+                &capped,
+            ));
+            assert_eq!((rows.len(), total), (2, Some(2)));
+            if kind != DriverKind::MySql {
+                let (rows, _) = rows_of(run(
+                    &mut s,
+                    "UPDATE console_cap SET v = v + 100 WHERE v = 1 RETURNING v",
+                    &capped,
+                ));
+                assert_eq!(rows[0][0].display(), "101");
+            }
+            run(&mut s, "BEGIN", &plain);
+            assert!(s.in_transaction());
+            run(&mut s, "DELETE FROM console_cap", &plain);
+            let (rows, _) = rows_of(run(&mut s, "SELECT count(*) FROM console_cap", &capped));
+            assert_eq!(rows[0][0].display(), "0");
+            assert!(s.in_transaction(), "the capped read kept the transaction");
+            run(&mut s, "ROLLBACK", &plain);
+            assert!(!s.in_transaction());
+            let (rows, _) = rows_of(run(&mut s, "SELECT count(*) FROM console_cap", &capped));
+            assert_eq!(rows[0][0].display(), "12");
+            run(&mut s, "DROP TABLE console_cap", &plain);
+        }
     }
 
     #[test]

@@ -254,11 +254,31 @@ fn row_value(value: mysql::Value, column: &mysql::Column) -> Value {
     }
 }
 
+const DIALECT: phpide_sql::Dialect = phpide_sql::Dialect::MySql;
+
+/// Statements that may return rows (a `WITH … UPDATE` or a `CALL` without a
+/// result set reports affected rows instead).
 fn read_statement(sql: &str) -> bool {
-    let normalized = sql.trim_start().to_ascii_lowercase();
-    ["select", "with", "show", "explain", "describe", "values"]
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
+    use phpide_sql::analysis::{first_keyword, has_top_level_word};
+    matches!(
+        first_keyword(sql, DIALECT).as_deref(),
+        Some(
+            "select"
+                | "with"
+                | "show"
+                | "explain"
+                | "describe"
+                | "desc"
+                | "values"
+                | "table"
+                | "call"
+                | "check"
+                | "analyze"
+                | "optimize"
+                | "repair"
+                | "checksum"
+        )
+    ) || has_top_level_word(sql, DIALECT, "returning")
 }
 
 impl DbSession for MysqlSession {
@@ -319,6 +339,11 @@ impl DbSession for MysqlSession {
         // A cancel requested before this statement started does not apply to it.
         self.cancel_requested.store(false, Ordering::SeqCst);
         let result = self.run(sql, opts);
+        if result.is_ok() {
+            if let Some(open) = phpide_sql::analysis::transaction_effect(sql, DIALECT) {
+                self.in_tx = open;
+            }
+        }
         if self.cancel_requested.swap(false, Ordering::SeqCst) {
             // Interrupted statements either fail (error 1317) or, for a lone
             // `SLEEP`, return early as if they had succeeded. Both are a cancel.
@@ -384,12 +409,27 @@ impl MysqlSession {
                 .query_iter(sql)
                 .map_err(|error| db_error("mysql.query", error))?;
             let columns_meta = result.columns().as_ref().to_vec();
+            if columns_meta.is_empty() {
+                let count = result.affected_rows();
+                drop(result);
+                return Ok(ExecResult::Affected {
+                    count,
+                    message: "ok".into(),
+                });
+            }
             let columns = columns_meta
                 .iter()
                 .map(|column| column.name_str().into_owned())
                 .collect::<Vec<_>>();
             let mut rows = Vec::new();
+            let mut complete = true;
             for row in result.by_ref() {
+                if opts.max_rows.is_some_and(|max| rows.len() as u64 >= max) {
+                    // The rest is read off the wire and dropped (memory
+                    // stays bounded).
+                    complete = false;
+                    break;
+                }
                 let row = row.map_err(|error| db_error("mysql.row", error))?;
                 rows.push(
                     columns_meta
@@ -401,7 +441,7 @@ impl MysqlSession {
                         .collect(),
                 );
             }
-            let total = if opts.limit.is_some() {
+            let total = if opts.limit.is_some() || !complete {
                 None
             } else {
                 Some(rows.len() as u64)

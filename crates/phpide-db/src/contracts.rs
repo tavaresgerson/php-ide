@@ -111,7 +111,11 @@ pub struct GridFilter {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryOptions {
+    /// Server-side page (`LIMIT`/`OFFSET`), for table data.
     pub limit: Option<u64>,
+    /// Console results: rows fetched at most. A result with more rows comes
+    /// back with these and `total: None`; the rest is never read.
+    pub max_rows: Option<u64>,
     pub offset: Option<u64>,
     pub order_by: Option<(String, bool)>,
     pub filters: Vec<GridFilter>,

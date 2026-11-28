@@ -1,91 +1,36 @@
 //! Splitting SQL text into statements — the one splitter used by the console,
-//! scripts and the editor (which statement is under the caret).
+//! scripts and the editor (structure, which statement is under the caret).
 //!
 //! Comments inside a statement are kept (optimizer hints such as
 //! `/*+ INDEX(t i) */` and MySQL `/*! … */` must reach the server); comments
 //! and blank space before and after a statement are not part of it, so a
 //! statement always starts with code. A chunk with only comments is no
-//! statement at all.
-//!
-//! Dialect rules:
-//! - all: `'…'`, `"…"` and `` `…` `` quotes (doubled quote escapes), `-- …` and
-//!   `/* … */` comments, `;` terminator;
-//! - PostgreSQL: dollar quoting (`$$ … $$`, `$tag$ … $tag$`) and nested block
-//!   comments;
-//! - MySQL/MariaDB: `# …` comments, backslash escapes in strings, `/*! … */`
-//!   (executable comments are code) and the client's `DELIMITER` command.
+//! statement at all. The lexical rules are the lexer's ([`crate::lexer`]).
 
 use std::ops::Range;
 
+use crate::lexer::{tokenize, TokenKind};
 use crate::Dialect;
 
 /// Byte ranges of each statement in `sql`, without the terminator.
 pub fn statement_ranges(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
-    let bytes = sql.as_bytes();
-    let postgres = dialect == Dialect::PostgreSql;
-    let mysql = dialect == Dialect::MySql;
     let mut ranges = Vec::new();
-    let mut delimiter = String::from(";");
     // First and one-past-last byte of code in the current statement.
     let mut code: Option<(usize, usize)> = None;
-    let mut index = 0;
-    let mark = |code: &mut Option<(usize, usize)>, start: usize, end: usize| {
-        *code = Some(match *code {
-            Some((first, _)) => (first, end),
-            None => (start, end),
-        });
-    };
-    while index < bytes.len() {
-        let rest = &bytes[index..];
-        if mysql && code.is_none() && at_line_start(bytes, index) {
-            if let Some(new) = delimiter_command(sql, index) {
-                if let Some(value) = new.value {
-                    delimiter = value;
+    for token in tokenize(sql, dialect) {
+        match token.kind {
+            TokenKind::Terminator => {
+                if let Some((first, last)) = code.take() {
+                    ranges.push(first..last);
                 }
-                index = new.next;
-                continue;
             }
-        }
-        if rest.starts_with(delimiter.as_bytes()) {
-            if let Some((first, last)) = code.take() {
-                ranges.push(first..last);
+            kind if kind.is_code() => {
+                code = Some(match code {
+                    Some((first, _)) => (first, token.range.end),
+                    None => (token.range.start, token.range.end),
+                });
             }
-            index += delimiter.len();
-            continue;
-        }
-        match bytes[index] {
-            b'-' if rest.starts_with(b"--") => index = line_end(bytes, index),
-            b'#' if mysql => index = line_end(bytes, index),
-            b'/' if rest.starts_with(b"/*") => {
-                let end = block_comment_end(bytes, index, postgres);
-                if mysql && rest.starts_with(b"/*!") {
-                    // Executable comment: runs on MySQL, so it is code.
-                    mark(&mut code, index, end);
-                }
-                index = end;
-            }
-            quote @ (b'\'' | b'"' | b'`') => {
-                let end = quote_end(bytes, index, quote, mysql && quote != b'`');
-                mark(&mut code, index, end);
-                index = end;
-            }
-            b'$' if postgres => match dollar_quote_end(sql, index) {
-                Some(end) => {
-                    mark(&mut code, index, end);
-                    index = end;
-                }
-                None => {
-                    mark(&mut code, index, index + 1);
-                    index += 1;
-                }
-            },
-            byte if byte.is_ascii_whitespace() => index += 1,
-            _ => {
-                // Bytes of a multi-byte character all land here, so the range
-                // always ends on a character boundary.
-                mark(&mut code, index, index + 1);
-                index += 1;
-            }
+            _ => {}
         }
     }
     if let Some((first, last)) = code {
@@ -114,117 +59,43 @@ pub fn statement_at(sql: &str, dialect: Dialect, caret: usize) -> Option<Range<u
         .cloned()
 }
 
-fn at_line_start(bytes: &[u8], index: usize) -> bool {
-    bytes[..index]
-        .iter()
-        .rev()
-        .take_while(|byte| **byte != b'\n')
-        .all(|byte| *byte == b' ' || *byte == b'\t' || *byte == b'\r')
+/// What Execute runs with the caret at `caret` and no selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaretTarget {
+    /// No statement in the text.
+    Nothing,
+    /// The statement the caret is in, or right after it on the same line.
+    Statement(Range<usize>),
+    /// The caret is between statements: the one before, the one after.
+    Between(Option<Range<usize>>, Option<Range<usize>>),
 }
 
-struct DelimiterCommand {
-    value: Option<String>,
-    next: usize,
-}
-
-/// `DELIMITER <token>` on its own line (a mysql client command, never sent).
-fn delimiter_command(sql: &str, index: usize) -> Option<DelimiterCommand> {
-    const WORD: &str = "delimiter";
-    let line = &sql[index..line_end(sql.as_bytes(), index)];
-    let head = line.get(..WORD.len())?;
-    if !head.eq_ignore_ascii_case(WORD) {
-        return None;
+/// The statement Execute should run for `caret`, or the two candidates when
+/// the caret sits between statements (asked, as in the JetBrains IDEs).
+pub fn caret_target(sql: &str, dialect: Dialect, caret: usize) -> CaretTarget {
+    let ranges = statement_ranges(sql, dialect);
+    if ranges.is_empty() {
+        return CaretTarget::Nothing;
     }
-    let tail = &line[WORD.len()..];
-    if !tail.starts_with([' ', '\t']) {
-        return None;
-    }
-    let value = tail.split_whitespace().next().map(str::to_string);
-    Some(DelimiterCommand {
-        value,
-        next: index + line.len(),
-    })
-}
-
-/// Index of the `\n` ending the line (or the end of the text).
-fn line_end(bytes: &[u8], index: usize) -> usize {
-    bytes[index..]
+    if let Some(range) = ranges
         .iter()
-        .position(|byte| *byte == b'\n')
-        .map_or(bytes.len(), |at| index + at)
-}
-
-/// One past the end of a `/* … */` comment (unterminated: end of text).
-fn block_comment_end(bytes: &[u8], index: usize, nested: bool) -> usize {
-    let mut depth = 0usize;
-    let mut at = index;
-    while at + 1 < bytes.len() {
-        if bytes[at] == b'/' && bytes[at + 1] == b'*' {
-            if depth == 0 || nested {
-                depth += 1;
-            }
-            at += 2;
-        } else if bytes[at] == b'*' && bytes[at + 1] == b'/' {
-            depth -= 1;
-            at += 2;
-            if depth == 0 {
-                return at;
-            }
-        } else {
-            at += 1;
+        .find(|range| range.start <= caret && caret <= range.end)
+    {
+        return CaretTarget::Statement(range.clone());
+    }
+    let before = ranges.iter().rev().find(|range| range.end < caret).cloned();
+    let after = ranges.iter().find(|range| range.start > caret).cloned();
+    // Right after a statement on its own line (`SELECT 1;|`): that one.
+    if let Some(range) = &before {
+        let gap = &sql[range.end..caret];
+        if !gap.contains('\n') {
+            return CaretTarget::Statement(range.clone());
         }
     }
-    bytes.len()
-}
-
-/// One past the closing quote (unterminated: end of text). A doubled quote is
-/// an escaped quote; with `backslash`, so is `\'`.
-fn quote_end(bytes: &[u8], index: usize, quote: u8, backslash: bool) -> usize {
-    let mut at = index + 1;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' if backslash => at += 2,
-            byte if byte == quote => {
-                if bytes.get(at + 1) == Some(&quote) {
-                    at += 2;
-                } else {
-                    return at + 1;
-                }
-            }
-            _ => at += 1,
-        }
+    match (before, after) {
+        (Some(only), None) | (None, Some(only)) => CaretTarget::Statement(only),
+        (before, after) => CaretTarget::Between(before, after),
     }
-    bytes.len()
-}
-
-/// One past a PostgreSQL dollar-quoted string starting at `index`, or `None`
-/// when the `$` does not open one (`$1` parameters, `a$b` identifiers).
-fn dollar_quote_end(sql: &str, index: usize) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    if index > 0 && is_ident(bytes[index - 1]) {
-        return None;
-    }
-    let tag_len = bytes[index + 1..]
-        .iter()
-        .position(|byte| !is_ident(*byte))
-        .unwrap_or(bytes.len() - index - 1);
-    if bytes.get(index + 1 + tag_len) != Some(&b'$') {
-        return None;
-    }
-    if tag_len > 0 && bytes[index + 1].is_ascii_digit() {
-        return None;
-    }
-    let tag = &sql[index..index + tag_len + 2];
-    let body = index + tag.len();
-    Some(
-        sql[body..]
-            .find(tag)
-            .map_or(sql.len(), |at| body + at + tag.len()),
-    )
-}
-
-fn is_ident(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 #[cfg(test)]
@@ -302,5 +173,22 @@ mod tests {
         assert_eq!(at(14), Some("SELECT ';'"));
         assert_eq!(at(sql.len()), Some("SELECT 3"));
         assert_eq!(statement_at("", LITE, 0), None);
+    }
+
+    #[test]
+    fn caret_between_statements_is_ambiguous() {
+        let sql = "SELECT 1;\n\nSELECT 2;\n";
+        let text = |range: &Range<usize>| &sql[range.clone()];
+        let target = |caret| caret_target(sql, LITE, caret);
+        assert!(matches!(target(3), CaretTarget::Statement(r) if text(&r) == "SELECT 1"));
+        assert!(matches!(target(9), CaretTarget::Statement(r) if text(&r) == "SELECT 1"));
+        match target(10) {
+            CaretTarget::Between(Some(before), Some(after)) => {
+                assert_eq!((text(&before), text(&after)), ("SELECT 1", "SELECT 2"));
+            }
+            other => panic!("ambiguous expected, got {other:?}"),
+        }
+        assert!(matches!(target(sql.len()), CaretTarget::Statement(r) if text(&r) == "SELECT 2"));
+        assert_eq!(caret_target("-- nothing", LITE, 0), CaretTarget::Nothing);
     }
 }

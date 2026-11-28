@@ -16,6 +16,44 @@ pub struct SqliteSession {
     in_tx: bool,
 }
 
+impl SqliteSession {
+    /// Statements with columns return rows (SELECT, PRAGMA, EXPLAIN,
+    /// RETURNING); the others report the rows they changed.
+    fn run(&mut self, sql: &str, max_rows: Option<u64>) -> Result<ExecResult, IdeError> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| io("prepare", e))?;
+        if stmt.column_count() == 0 {
+            let affected = stmt.execute([]).map_err(|e| io("execute", e))?;
+            return Ok(ExecResult::Affected {
+                count: affected as u64,
+                message: "ok".into(),
+            });
+        }
+        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let ncol = stmt.column_count();
+        let mut rows = Vec::new();
+        let mut complete = true;
+        let mut q = stmt.query([]).map_err(|e| io("query", e))?;
+        while let Some(r) = q.next().map_err(|e| io("next", e))? {
+            if max_rows.is_some_and(|max| rows.len() as u64 >= max) {
+                complete = false;
+                break;
+            }
+            let mut row = Vec::with_capacity(ncol);
+            for i in 0..ncol {
+                let v: rusqlite::types::Value = r.get(i).map_err(|e| io("get", e))?;
+                row.push(val(&v));
+            }
+            rows.push(row);
+        }
+        let total = complete.then_some(rows.len() as u64);
+        Ok(ExecResult::Rows {
+            columns: cols,
+            rows,
+            total,
+        })
+    }
+}
+
 impl SqliteDriver {
     pub fn boxed() -> Box<dyn Driver> {
         Box::new(SqliteDriver)
@@ -130,47 +168,21 @@ impl DbSession for SqliteSession {
     }
 
     fn execute(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
-        let trimmed = sql.trim().to_ascii_lowercase();
-        if trimmed.starts_with("select")
-            || trimmed.starts_with("with")
-            || trimmed.starts_with("pragma")
-        {
-            let full = if let Some(limit) = opts.limit {
+        let keyword = phpide_sql::analysis::first_keyword(sql, phpide_sql::Dialect::Standard);
+        let full = match opts.limit {
+            Some(limit) if matches!(keyword.as_deref(), Some("select" | "with" | "values")) => {
                 format!(
                     "{} LIMIT {} OFFSET {}",
-                    sql.trim_end_matches(';'),
+                    sql.trim_end().trim_end_matches(';'),
                     limit,
                     opts.offset.unwrap_or(0)
                 )
-            } else {
-                sql.to_string()
-            };
-            let mut stmt = self.conn.prepare(&full).map_err(|e| io("prepare", e))?;
-            let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-            let ncol = stmt.column_count();
-            let mut rows = Vec::new();
-            let mut q = stmt.query([]).map_err(|e| io("query", e))?;
-            while let Some(r) = q.next().map_err(|e| io("next", e))? {
-                let mut row = Vec::with_capacity(ncol);
-                for i in 0..ncol {
-                    let v: rusqlite::types::Value = r.get(i).map_err(|e| io("get", e))?;
-                    row.push(val(&v));
-                }
-                rows.push(row);
             }
-            let total = Some(rows.len() as u64);
-            Ok(ExecResult::Rows {
-                columns: cols,
-                rows,
-                total,
-            })
-        } else {
-            let affected = self.conn.execute(sql, []).map_err(|e| io("execute", e))?;
-            Ok(ExecResult::Affected {
-                count: affected as u64,
-                message: "ok".into(),
-            })
-        }
+            _ => sql.to_string(),
+        };
+        let result = self.run(&full, opts.max_rows);
+        self.in_tx = !self.conn.is_autocommit();
+        result
     }
 
     fn cancel(&self) {

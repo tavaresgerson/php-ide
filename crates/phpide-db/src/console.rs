@@ -10,26 +10,92 @@ use crate::contracts::{Driver, ExecResult, QueryOptions};
 
 pub use crate::statements::split_statements;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryEntry {
     pub sql: String,
     pub duration: Duration,
     pub summary: String,
+    /// When it ran (Unix seconds).
+    #[serde(default)]
+    pub at: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+impl HistoryEntry {
+    pub fn now(sql: &str, duration: Duration, summary: String) -> Self {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        HistoryEntry {
+            sql: sql.to_string(),
+            duration,
+            summary,
+            at,
+        }
+    }
+}
+
+/// The last [`History::MAX`] statements run on a data source, newest first.
+/// Running a statement again moves it to the top.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct History {
     entries: VecDeque<HistoryEntry>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HistoryFile {
+    format: u32,
+    entries: Vec<HistoryEntry>,
+}
+
+const HISTORY_FORMAT: u32 = 1;
 
 impl History {
     pub const MAX: usize = 200;
 
     pub fn push(&mut self, entry: HistoryEntry) {
+        self.entries.retain(|old| old.sql != entry.sql);
         if self.entries.len() >= Self::MAX {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+    }
+
+    /// Entries whose SQL has every word of `query` (any case), newest first.
+    pub fn search<'a>(&'a self, query: &str) -> impl Iterator<Item = &'a HistoryEntry> + 'a {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        self.entries().filter(move |entry| {
+            let sql = entry.sql.to_lowercase();
+            words.iter().all(|word| sql.contains(word.as_str()))
+        })
+    }
+
+    /// Reads a history file; a missing or unreadable one is an empty history.
+    pub fn load(path: &std::path::Path) -> History {
+        let Ok(bytes) = std::fs::read(path) else {
+            return History::default();
+        };
+        match serde_json::from_slice::<HistoryFile>(&bytes) {
+            Ok(file) if file.format == HISTORY_FORMAT => {
+                let mut history = History::default();
+                for entry in file.entries {
+                    history.push(entry);
+                }
+                history
+            }
+            _ => History::default(),
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = HistoryFile {
+            format: HISTORY_FORMAT,
+            entries: self.entries.iter().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
+        phpide_core::fsutil::write_atomic(path, &bytes)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &HistoryEntry> {
@@ -128,11 +194,8 @@ impl ConsoleSession {
             }
             Err(error) => format!("erro: {error}"),
         };
-        self.history.push(HistoryEntry {
-            sql: sql.to_string(),
-            duration: started.elapsed(),
-            summary,
-        });
+        self.history
+            .push(HistoryEntry::now(sql, started.elapsed(), summary));
         result
     }
 
@@ -373,13 +436,40 @@ mod tests {
     fn history_is_bounded_ring() {
         let mut history = History::default();
         for index in 0..(History::MAX + 20) {
-            history.push(HistoryEntry {
-                sql: format!("select {index}"),
-                duration: Duration::from_millis(index as u64),
-                summary: String::new(),
-            });
+            history.push(HistoryEntry::now(
+                &format!("select {index}"),
+                Duration::from_millis(index as u64),
+                String::new(),
+            ));
         }
         assert_eq!(history.len(), History::MAX);
+    }
+
+    #[test]
+    fn history_is_searched_and_saved() {
+        let mut history = History::default();
+        for sql in ["SELECT * FROM users", "UPDATE users SET a = 1", "SELECT 1"] {
+            history.push(HistoryEntry::now(
+                sql,
+                Duration::from_millis(3),
+                "ok".into(),
+            ));
+        }
+        // Running it again moves it to the top, once.
+        history.push(HistoryEntry::now(
+            "SELECT * FROM users",
+            Duration::ZERO,
+            "ok".into(),
+        ));
+        assert_eq!(history.len(), 3);
+        let found: Vec<&str> = history.search("users").map(|e| e.sql.as_str()).collect();
+        assert_eq!(found, ["SELECT * FROM users", "UPDATE users SET a = 1"]);
+        assert_eq!(history.search("select USERS").count(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history/ds-1.json");
+        history.save(&path).unwrap();
+        assert_eq!(History::load(&path), history);
+        assert!(History::load(&dir.path().join("missing.json")).is_empty());
     }
 
     #[test]

@@ -425,11 +425,171 @@ fn decode_bytea(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+const DIALECT: phpide_sql::Dialect = phpide_sql::Dialect::PostgreSql;
+
+/// Statements whose results are rows.
 fn read_statement(sql: &str) -> bool {
-    let normalized = sql.trim_start().to_ascii_lowercase();
-    ["select", "with", "show", "explain", "values"]
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
+    use phpide_sql::analysis::{first_keyword, has_top_level_word};
+    matches!(
+        first_keyword(sql, DIALECT).as_deref(),
+        Some("select" | "with" | "show" | "explain" | "values" | "table" | "fetch")
+    ) || has_top_level_word(sql, DIALECT, "returning")
+}
+
+/// Queries a cursor can hold, so their rows are fetched up to a cap.
+fn cursor_statement(sql: &str) -> bool {
+    use phpide_sql::analysis::{first_keyword, is_read_only};
+    matches!(
+        first_keyword(sql, DIALECT).as_deref(),
+        Some("select" | "with" | "values" | "table")
+    ) && is_read_only(sql, DIALECT)
+}
+
+/// Rows of a simple query, in text format, typed by the prepared columns.
+fn text_rows(
+    messages: Vec<postgres::SimpleQueryMessage>,
+    types: &[Type],
+) -> Result<Vec<Vec<Value>>, IdeError> {
+    let mut values = Vec::new();
+    for message in messages {
+        let postgres::SimpleQueryMessage::Row(row) = message else {
+            continue;
+        };
+        values.push(
+            types
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| match row.try_get(index) {
+                    Ok(Some(text)) => Ok(text_value(ty, text)),
+                    Ok(None) => Ok(Value::Null),
+                    Err(error) => Err(db_error("postgresql.value", error)),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    Ok(values)
+}
+
+/// Rows fetched under a cap, and whether they are all of them.
+type CappedRows = (Vec<Vec<Value>>, bool);
+
+impl PostgresSession {
+    /// The first `max` rows through a cursor, so a large result is never
+    /// read whole; `(rows, complete)`. `None` when no cursor can hold the
+    /// statement (nothing ran).
+    fn fetch_capped(
+        &mut self,
+        sql: &str,
+        max: u64,
+        types: &[Type],
+    ) -> Result<Option<CappedRows>, IdeError> {
+        // A transaction of its own, or a savepoint in the user's.
+        let own = !self.in_tx;
+        let (open, undo, close) = if own {
+            ("BEGIN", "ROLLBACK", "CLOSE phpide_cursor; COMMIT")
+        } else {
+            (
+                "SAVEPOINT phpide_fetch",
+                "ROLLBACK TO SAVEPOINT phpide_fetch; RELEASE SAVEPOINT phpide_fetch",
+                "CLOSE phpide_cursor; RELEASE SAVEPOINT phpide_fetch",
+            )
+        };
+        self.client
+            .batch_execute(open)
+            .map_err(|error| db_error("postgresql.cursor", error))?;
+        let body = sql.trim_end().trim_end_matches(';');
+        let declare = format!("DECLARE phpide_cursor NO SCROLL CURSOR FOR {body}");
+        if self.client.batch_execute(&declare).is_err() {
+            let _ = self.client.batch_execute(undo);
+            return Ok(None);
+        }
+        let messages = match self
+            .client
+            .simple_query(&format!("FETCH FORWARD {} FROM phpide_cursor", max + 1))
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                let _ = self.client.batch_execute(undo);
+                return Err(db_error("postgresql.query", error));
+            }
+        };
+        self.client
+            .batch_execute(close)
+            .map_err(|error| db_error("postgresql.cursor", error))?;
+        let mut rows = text_rows(messages, types)?;
+        let complete = rows.len() as u64 <= max;
+        rows.truncate(max as usize);
+        Ok(Some((rows, complete)))
+    }
+
+    fn execute_affected(&mut self, sql: &str) -> Result<ExecResult, IdeError> {
+        let affected = self
+            .client
+            .execute(sql, &[])
+            .map_err(|error| db_error("postgresql.execute", error))?;
+        Ok(ExecResult::Affected {
+            count: affected,
+            message: "ok".into(),
+        })
+    }
+
+    fn run(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
+        if !read_statement(sql) {
+            return self.execute_affected(sql);
+        }
+        let statement = self
+            .client
+            .prepare(sql)
+            .map_err(|error| db_error("postgresql.prepare", error))?;
+        let columns = statement
+            .columns()
+            .iter()
+            .map(|column| column.name().to_string())
+            .collect::<Vec<_>>();
+        let types = statement
+            .columns()
+            .iter()
+            .map(|column| column.type_().clone())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            // `WITH … DELETE` without RETURNING.
+            return self.execute_affected(sql);
+        }
+        if let Some(max) = opts.max_rows.filter(|_| cursor_statement(sql)) {
+            if let Some((rows, complete)) = self.fetch_capped(sql, max, &types)? {
+                let total = complete.then_some(rows.len() as u64);
+                return Ok(ExecResult::Rows {
+                    columns,
+                    rows,
+                    total,
+                });
+            }
+        }
+        // The prepared statement gives names and types; the rows come in
+        // text format, which every PostgreSQL type has. (Binary decoding
+        // needs a Rust type per column and failed the whole query on
+        // json, arrays, intervals and the like.)
+        let messages = self
+            .client
+            .simple_query(sql)
+            .map_err(|error| db_error("postgresql.query", error))?;
+        let mut rows = text_rows(messages, &types)?;
+        let mut complete = true;
+        if let Some(max) = opts.max_rows {
+            complete = rows.len() as u64 <= max;
+            rows.truncate(max as usize);
+        }
+        let total = if opts.limit.is_some() || !complete {
+            None
+        } else {
+            Some(rows.len() as u64)
+        };
+        Ok(ExecResult::Rows {
+            columns,
+            rows,
+            total,
+        })
+    }
 }
 
 impl DbSession for PostgresSession {
@@ -488,66 +648,13 @@ impl DbSession for PostgresSession {
     }
 
     fn execute(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
-        if read_statement(sql) {
-            let statement = self
-                .client
-                .prepare(sql)
-                .map_err(|error| db_error("postgresql.prepare", error))?;
-            let columns = statement
-                .columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect::<Vec<_>>();
-            let types = statement
-                .columns()
-                .iter()
-                .map(|column| column.type_().clone())
-                .collect::<Vec<_>>();
-            // The prepared statement gives names and types; the rows come in
-            // text format, which every PostgreSQL type has. (Binary decoding
-            // needs a Rust type per column and failed the whole query on
-            // json, arrays, intervals and the like.)
-            let messages = self
-                .client
-                .simple_query(sql)
-                .map_err(|error| db_error("postgresql.query", error))?;
-            let mut values = Vec::new();
-            for message in messages {
-                let postgres::SimpleQueryMessage::Row(row) = message else {
-                    continue;
-                };
-                values.push(
-                    types
-                        .iter()
-                        .enumerate()
-                        .map(|(index, ty)| match row.try_get(index) {
-                            Ok(Some(text)) => Ok(text_value(ty, text)),
-                            Ok(None) => Ok(Value::Null),
-                            Err(error) => Err(db_error("postgresql.value", error)),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
+        let result = self.run(sql, opts);
+        if result.is_ok() {
+            if let Some(open) = phpide_sql::analysis::transaction_effect(sql, DIALECT) {
+                self.in_tx = open;
             }
-            let total = if opts.limit.is_some() {
-                None
-            } else {
-                Some(values.len() as u64)
-            };
-            Ok(ExecResult::Rows {
-                columns,
-                rows: values,
-                total,
-            })
-        } else {
-            let affected = self
-                .client
-                .execute(sql, &[])
-                .map_err(|error| db_error("postgresql.execute", error))?;
-            Ok(ExecResult::Affected {
-                count: affected,
-                message: "ok".into(),
-            })
         }
+        result
     }
 
     fn cancel(&self) {
