@@ -196,7 +196,7 @@ fn sql_console_screenshots() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
     std::fs::create_dir_all(&out).unwrap();
     let mut h = harness(&root, Vec::new());
-    let (_, path) = console(
+    let (id, path) = console(
         &mut h,
         &root,
         &url,
@@ -255,6 +255,45 @@ fn sql_console_screenshots() {
     set_diagram(&mut h, &path);
     shoot(&mut h, ThemeId::Dark, "plan-analyzed-dark");
     shoot(&mut h, ThemeId::Light, "plan-analyzed-light");
+    // A result read in part: Fetch More and the limit above it.
+    h.ctx.data_mut(|d| d.insert_temp(fraction, 0.5f32));
+    h.state_mut().db.sql.max_rows = 100;
+    set_text(
+        &mut h,
+        &path,
+        "SELECT id, status, total, notes, placed_at FROM orders ORDER BY id;|",
+    );
+    execute_at(&mut h, &path, "SELECT id");
+    wait_run(&mut h, &path);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("fetch-more-{label}"));
+    }
+    // Closing the project with two consoles in transactions.
+    let report = root.join("report.sql");
+    std::fs::write(
+        &report,
+        "UPDATE orders SET status = 'closed' WHERE id = 9;\n",
+    )
+    .unwrap();
+    h.state_mut().open_file_tab(&report, false);
+    h.state_mut()
+        .db
+        .bind_sql(&report, Some(id.clone()), Some("shop".into()));
+    set_text(
+        &mut h,
+        &path,
+        "UPDATE orders SET status = 'paid' WHERE id = 7;|",
+    );
+    for file in [&path, &report] {
+        h.state_mut().db.sql.file(file).manual = true;
+        execute_at(&mut h, file, "UPDATE");
+        wait_run(&mut h, file);
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().request_close_project(&ctx);
+    shoot(&mut h, ThemeId::Dark, "close-transactions-dark");
+    shoot(&mut h, ThemeId::Light, "close-transactions-light");
+    h.state_mut().db.sql.close_guard = None;
     h.state_mut().db.shutdown();
     setup(&url, &["DROP SCHEMA shop CASCADE"]);
 }

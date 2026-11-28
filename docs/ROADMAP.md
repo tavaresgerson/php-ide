@@ -608,12 +608,12 @@ CI run.
 
 #### 2.x
 
-- [ ] **Database tools: a complete manager and modeler,** with the
+- [ ] **Database tools: a complete manager,** with the
       features and look of the JetBrains database tools
       (<https://www.jetbrains.com/help/webstorm/2026.3/relational-databases.html>).
       `phpide-db` has SQLite, PostgreSQL and MySQL drivers; this item
-      gives them the new UI and completes them. Plan in phases 14–24
-      (`PLANO-2X.md`). **Progress:** Phase 14 (driver fixes, keyring,
+      gives them the new UI and completes them. Plan in phases 14–23
+      (`PLANO-2X.md`); the modeler moved to 3.x (2026-11-28). **Progress:** Phase 14 (driver fixes, keyring,
       TLS, SSH tunnel, data grid, CI with real servers) and Phase 15
       (data sources in format 2 with `.env` detection, catalog
       introspection, Database Explorer, table data tabs) are done; the
@@ -623,7 +623,13 @@ CI run.
       history, completion and checks from the cached catalog, Ctrl+B /
       Ctrl+Q, EXPLAIN and EXPLAIN ANALYZE as a tree and a diagram, auto /
       manual transactions) is done, its gate green on SQLite, PostgreSQL
-      and MySQL.
+      and MySQL. Before Phase 17 (2026-11-28, tag `v0.22.0`): every close
+      (Close Others/All, Close Project, another project, quitting) asks
+      about consoles with open transactions; the rows read of a result are
+      chosen above it (kept in Settings) with Fetch More; MariaDB 11.4
+      runs in the tests and the CI, with its own JSON plans; Git failures
+      always reach the Event Log; the CI `package` job waits for the
+      `database` job.
   - Data sources: connection dialog per driver (host, port, user,
     password from the system keyring, database, SSL/TLS, SSH tunnel),
     test connection, drivers for MySQL/MariaDB, PostgreSQL, SQLite,
@@ -641,13 +647,10 @@ CI run.
   - Import and export: CSV, JSON, SQL inserts, Markdown/HTML tables;
     dump and restore through `mysqldump`, `pg_dump`, `pg_restore` and
     `psql` when installed.
-  - Modeling: database diagrams (tables and relations) generated from a
-    schema and editable; create and alter tables, columns, keys and
-    indexes through dialogs that show the DDL before running it; schema
-    compare and migration script between two data sources.
   - **Done when:** a gate against SQLite (always) and PostgreSQL/MySQL in
-    containers (CI) creates a schema from the modeler, edits data in the
-    grid, runs queries with completion and exports/imports a table.
+    containers (CI) connects and browses the explorer, runs queries with
+    completion, edits data in the grid and exports/imports a table, and
+    the additional drivers have their own gates.
 - [ ] **HTTP client like Bruno** (<https://www.usebruno.com>): collections
       stored as plain-text files in the repository (Bruno's `.bru` and
       OpenCollection YAML, so collections open in both tools), folders
@@ -662,6 +665,23 @@ CI run.
     a local test server, with an environment, a script and assertions,
     and the same files open unchanged in Bruno.
 
+#### 3.x
+
+- [ ] **Database modeler** (moved out of the 2.x database item on
+      2026-11-28: it is practically a tool of its own; the starting point
+      is section 8 of `PLANO-2X.md`), in the spirit of the JetBrains
+      modeler, MySQL Workbench and ChartDB: database diagrams (tables and
+      relations) generated from a schema and editable, with the layout
+      saved in the project and PNG/SVG export; create and alter tables,
+      columns, keys and indexes through dialogs that show the DDL before
+      running it; schema compare and migration script between two data
+      sources (later, Laravel/Doctrine migrations generated from the
+      compare). Builds on the 2.x introspection and read-only DDL.
+  - **Done when:** a gate against SQLite (always) and PostgreSQL/MySQL in
+    containers (CI) creates a schema from the modeler, compares it with
+    another schema and applies the migration, with diagram screenshots in
+    the three themes.
+
 #### Not scheduled yet
 
 Still frozen behind `experimental`, to be ordered later: framework
@@ -674,7 +694,7 @@ Portuguese plan in the claude.ai project keeps the same list.
 
 ### After v1.0, not scheduled yet
 
-On top of the 1.x/2.x list above:
+On top of the 1.x/2.x/3.x list above:
 
 - Editor and intelligence: code font ligatures (the text engine does not
   shape them; off by decision today).
@@ -687,8 +707,8 @@ On top of the 1.x/2.x list above:
 - Git: line-by-line staging inside a hunk; editing the right side of a
   diff; a three-way merge tool; interactive rebase; stash; cherry-pick and
   checkout of a revision from the log; credential prompts inside the IDE.
-- Database (part of the 2.x item): an explicit row count in the grid;
-  TLS and SSH tunnels.
+- Database (part of the 2.x item): an explicit row count in the grid
+  (Phase 17). TLS and SSH tunnels are done (Phase 14).
 - Optional / after-v1.0 requirements: RF-PRJ-09, RF-PRJ-15, RF-NAV-03,
   RF-NAV-09, RF-NAV-23, RF-NAV-27, RF-SEL-06, RF-TAB-12 (analysis colors),
   RF-TAB-13, RF-TAB-18, RF-HL-13, RF-HL-15.
@@ -703,7 +723,9 @@ On top of the 1.x/2.x list above:
 ## Known issues carried over
 
 - Database grid shows an unknown total by default on purpose; an explicit
-  count action is pending (after v1.0).
+  count action is pending (Phase 17).
+- MariaDB stores JSON as LONGTEXT: its documents read as text (MySQL's
+  as JSON).
 
 ## Baseline results
 
