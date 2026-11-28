@@ -16,6 +16,11 @@ mysql = { version = "28.0.4", default-features = false, features = ["minimal-rus
 mysql_common = "0.37.3"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 uuid = "1"
+# Secret Service (desktop keyring) over D-Bus; already in the tree through
+# eframe's accessibility (accesskit_unix), so this adds the blocking API only.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Direct (bus-less) connections for the fake Secret Service in the tests.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api", "p2p"] }

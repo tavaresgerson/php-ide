@@ -8,6 +8,7 @@ pub mod console;
 pub mod contracts;
 pub mod edit;
 pub mod grid;
+pub mod secret_service;
 pub mod secrets;
 pub mod statements;
 pub mod value;

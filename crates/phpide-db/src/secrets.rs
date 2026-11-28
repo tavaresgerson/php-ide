@@ -15,133 +15,12 @@ pub trait SecretStore: Send + Sync {
     fn delete(&mut self, key: &str) -> Result<(), IdeError>;
 }
 
-pub struct KeyringStore {
-    program: PathBuf,
-}
-
-impl Default for KeyringStore {
-    fn default() -> Self {
-        Self {
-            program: PathBuf::from("secret-tool"),
-        }
-    }
-}
-
-impl KeyringStore {
-    pub fn with_program(program: PathBuf) -> Self {
-        Self { program }
-    }
-
-    fn command(&self, operation: &str, key: &str) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.program);
-        command.args([operation, "chave", key]);
-        command
-    }
-}
-
-impl SecretStore for KeyringStore {
-    fn backend_name(&self) -> &'static str {
-        "keyring (secret-tool)"
-    }
-
-    fn set(&mut self, key: &str, value: &str) -> Result<(), IdeError> {
-        let mut child = self
-            .command("store", key)
-            .arg("--label=phpide")
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| io_err("secret-tool store", error))?;
-        {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().ok_or_else(|| {
-                io_err(
-                    "secret-tool stdin",
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin unavailable"),
-                )
-            })?;
-            stdin
-                .write_all(value.as_bytes())
-                .map_err(|error| io_err("secret-tool write", error))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| io_err("secret-tool wait", error))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(IdeError::new(
-                Component::Db,
-                "secret-tool store",
-                ErrorKind::Other,
-                "the keyring refused to store the secret",
-                "unlock the keyring and try again; the secret was not confirmed as saved",
-            )
-            .with_detail(format!(
-                "status={:?}, stderr={}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            )))
-        }
-    }
-
-    fn get(&self, key: &str) -> Result<Option<String>, IdeError> {
-        let output = self
-            .command("lookup", key)
-            .output()
-            .map_err(|error| io_err("secret-tool lookup", error))?;
-        // `secret-tool lookup` exits with 1 and prints nothing when there is
-        // no such secret: that is "no secret", not a keyring failure.
-        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
-            return Ok(None);
-        }
-        if !output.status.success() {
-            return Err(IdeError::new(
-                Component::Db,
-                "secret-tool lookup",
-                ErrorKind::Other,
-                "could not read from the keyring",
-                "unlock the keyring or enter the credential again",
-            )
-            .with_detail(String::from_utf8_lossy(&output.stderr)));
-        }
-        // Spaces can be part of a password: only a final newline is dropped.
-        let secret = String::from_utf8_lossy(&output.stdout);
-        Ok(Some(
-            secret.strip_suffix('\n').unwrap_or(&secret).to_string(),
-        ))
-    }
-
-    fn delete(&mut self, key: &str) -> Result<(), IdeError> {
-        let output = self
-            .command("clear", key)
-            .output()
-            .map_err(|error| io_err("secret-tool clear", error))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(IdeError::new(
-                Component::Db,
-                "secret-tool clear",
-                ErrorKind::Other,
-                "the keyring refused to delete the secret",
-                "check the keyring",
-            )
-            .with_detail(String::from_utf8_lossy(&output.stderr)))
-        }
-    }
-}
-
 pub struct FileKeyring {
     path: PathBuf,
     map: BTreeMap<String, String>,
 }
 
 impl FileKeyring {
-    pub fn open() -> Result<Self, IdeError> {
-        Self::open_at(data_dir()?.join("secrets.json"))
-    }
-
     pub fn open_at(path: PathBuf) -> Result<Self, IdeError> {
         let dir = path.parent().ok_or_else(|| {
             io_err(
@@ -290,20 +169,33 @@ fn data_dir() -> Result<PathBuf, IdeError> {
     Ok(base.join("phpide"))
 }
 
+/// The keyring of the desktop session (Secret Service over D-Bus). Without
+/// one, credentials live only in memory for this session — never in a file.
+/// Secrets left by the old plain-text fallback are moved into the keyring.
 pub fn open_secret_store() -> Box<dyn SecretStore> {
-    if std::process::Command::new("secret-tool")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-    {
-        Box::new(KeyringStore::default())
-    } else {
-        match FileKeyring::open() {
-            Ok(store) => Box::new(store),
-            Err(error) => Box::new(SessionOnly::with_reason(error.log_line())),
+    match crate::secret_service::SecretServiceStore::connect() {
+        Ok(mut store) => {
+            if let Ok(path) = data_dir().map(|dir| dir.join("secrets.json")) {
+                let _ = import_legacy_file(&mut store, &path);
+            }
+            Box::new(store)
         }
+        Err(error) => Box::new(SessionOnly::with_reason(error.log_line())),
     }
+}
+
+/// Moves every secret of the old plain-text store (`secrets.json`, 0600) into
+/// `store`, then deletes the file. Nothing is deleted unless all moved.
+pub fn import_legacy_file(store: &mut dyn SecretStore, path: &Path) -> Result<usize, IdeError> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let legacy = FileKeyring::open_at(path.to_path_buf())?;
+    for (key, value) in &legacy.map {
+        store.set(key, value)?;
+    }
+    std::fs::remove_file(path).map_err(|error| io_err("secrets import", error))?;
+    Ok(legacy.map.len())
 }
 
 fn io_err(operation: &str, error: std::io::Error) -> IdeError {
@@ -697,49 +589,6 @@ mod tests {
         assert_eq!(store.get("x").unwrap(), None);
     }
 
-    /// Writes a fake `secret-tool` and waits until it can run. Executing a
-    /// file right after writing it fails with "Text file busy" when another
-    /// test thread forks while the file is still open for writing.
-    #[cfg(unix)]
-    fn fake_secret_tool(dir: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let program = dir.join("secret-tool");
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for _ in 0..200 {
-            match std::process::Command::new(&program)
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                Err(error) if error.raw_os_error() == Some(libc_etxtbsy()) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                _ => return program,
-            }
-        }
-        panic!("{} stayed busy", program.display());
-    }
-
-    #[cfg(unix)]
-    const fn libc_etxtbsy() -> i32 {
-        26 // ETXTBSY on Linux and the BSDs
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keyring_missing_secret_is_none_and_spaces_are_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        // Like libsecret's secret-tool: nothing printed and exit 1 when the
-        // attribute has no secret; the raw secret (no newline) otherwise.
-        let program = fake_secret_tool(
-            dir.path(),
-            "#!/bin/sh\nif [ \"$3\" = present ]; then printf ' u:p w '; exit 0; fi\nexit 1\n",
-        );
-        let store = KeyringStore::with_program(program);
-        assert_eq!(store.get("absent").unwrap(), None);
-        assert_eq!(store.get("present").unwrap().as_deref(), Some(" u:p w "));
-    }
-
     #[test]
     fn credentials_are_percent_encoded_in_the_url() {
         let mut ds =
@@ -756,19 +605,6 @@ mod tests {
             resolve_url(&ds, &secrets).unwrap(),
             "postgresql://only-user@db:5432/app"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keyring_checks_exit_status_and_waits() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = fake_secret_tool(
-            dir.path(),
-            "#!/bin/sh\ncat >/dev/null\necho 'backend recusou' >&2\nexit 7\n",
-        );
-        let mut store = KeyringStore::with_program(program);
-        let error = store.set("key", "value").unwrap_err();
-        assert!(error.detail.unwrap().contains("backend recusou"));
     }
 
     #[test]
