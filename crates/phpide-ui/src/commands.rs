@@ -100,6 +100,9 @@ pub enum Command {
     ViewBreakpoints,
     Stop,
     ToggleBreakpoint,
+    /// SQL files and consoles: the statement under the caret or the
+    /// selection.
+    ExecuteSql,
     // Git
     GitCommit,
     GitPush,
@@ -252,6 +255,7 @@ pub fn icon(id: Command) -> Option<IconId> {
         K::RenameSymbol => I::Edit,
         K::ShowContextActions => I::Hint,
         K::RefreshTree => I::Refresh,
+        K::ExecuteSql => I::Run,
         _ => return None,
     })
 }
@@ -959,6 +963,13 @@ pub const REGISTRY: &[CommandSpec] = &[
     ),
     spec(K::Stop, C::Run, "Stop", &[ctrl(Key::F2)], true),
     spec(
+        K::ExecuteSql,
+        C::Run,
+        "Execute SQL",
+        &[ctrl(Key::Enter)],
+        true,
+    ),
+    spec(
         K::ToggleBreakpoint,
         C::Run,
         "Toggle Breakpoint",
@@ -1101,6 +1112,7 @@ impl Command {
                 | Command::ReformatCode
                 | Command::QuickDocumentation
                 | Command::ParameterInfo
+                | Command::ExecuteSql
         )
     }
 }

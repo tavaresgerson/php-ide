@@ -80,7 +80,13 @@ impl PhpIdeApp {
             Command::BlockStart => self.jump_block(true),
             Command::BlockEnd => self.jump_block(false),
             Command::ToggleBookmark => self.toggle_bookmark(),
-            Command::Stop => self.stop_execution(),
+            Command::Stop => {
+                // In a console or SQL file, Stop cancels the running query.
+                if !self.cancel_focused_sql() {
+                    self.stop_execution();
+                }
+            }
+            Command::ExecuteSql => self.execute_sql(),
             Command::ToggleBreakpoint => {
                 // While debugging, F9 resumes; otherwise it toggles a
                 // breakpoint on the caret line.
@@ -405,6 +411,19 @@ impl PhpIdeApp {
 
     /// Fecha a aba `i`; buffer sujo exige confirmação (salvar/descartar/cancelar).
     pub fn request_close_tab(&mut self, i: usize) {
+        // A console with an open transaction asks first (Commit, Rollback).
+        if let Some(path) = self.ws.buffers.get(i).and_then(|b| b.path.clone()) {
+            if self
+                .db
+                .sql
+                .files
+                .get(&path)
+                .is_some_and(|file| file.in_transaction)
+            {
+                self.db.sql.close_guard = Some(path);
+                return;
+            }
+        }
         let dirty = self.ws.buffers.get(i).map(|b| b.dirty).unwrap_or(false);
         if dirty {
             self.pending_close = Some(PendingClose::Tab(i));

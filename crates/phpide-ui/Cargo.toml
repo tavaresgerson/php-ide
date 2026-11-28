@@ -12,6 +12,7 @@ serde_json = "1"
 libc = "0.2"
 phpide-core = { path = "../phpide-core" }
 phpide-db = { path = "../phpide-db" }
+phpide-sql = { path = "../phpide-sql" }
 phpide-dbgp = { path = "../phpide-dbgp" }
 phpide-exec = { path = "../phpide-exec" }
 phpide-lsp = { path = "../phpide-lsp" }

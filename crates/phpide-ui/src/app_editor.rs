@@ -262,8 +262,11 @@ impl PhpIdeApp {
             return;
         };
         self.file_type_notice(ui, index);
-        if crate::markdown_view::is_markdown(&self.editors.detect(&self.ws.buffers[index])) {
+        let detected = self.editors.detect(&self.ws.buffers[index]);
+        if crate::markdown_view::is_markdown(&detected) {
             self.markdown_pane(ui, pane, index, style);
+        } else if crate::database::is_sql(&detected) {
+            self.sql_pane(ui, pane, index, style);
         } else {
             self.editor_pane_inner(ui, pane, index, style);
         }
@@ -474,6 +477,9 @@ impl PhpIdeApp {
     pub(crate) fn editor(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         self.editors.retain_open(&self.ws);
+        // Consoles and SQL files closed: their connections too.
+        let open = crate::database::open_paths(self);
+        self.db.retain_sql_files(|path| open.contains(path));
         self.editors.editor_focused = false;
         self.editors.set_file_types(
             &self.settings.file_type_patterns,

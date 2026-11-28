@@ -116,7 +116,18 @@ fn navigation_bar_contents(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         {
             app.tw.set_visible(ToolWindow::Project, true);
         }
-        if let Some(path) = path {
+        if let Some(path) = path.as_ref().filter(|path| app.db.sql.is_console(path)) {
+            // A database console lives in the user's data folder: its data
+            // source names it, not that path.
+            ui.label(egui::RichText::new("›").weak());
+            ui.label(egui::RichText::new("Database Consoles").weak());
+            ui.label(egui::RichText::new("›").weak());
+            let name = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ui.label(name);
+        } else if let Some(path) = path {
             // Each segment lists its folder: pick a file to open (RF-SEL-11).
             let relative = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
             let mut dir = root.clone();

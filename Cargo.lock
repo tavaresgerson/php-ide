@@ -3211,6 +3211,7 @@ dependencies = [
  "phpide-lsp",
  "phpide-php",
  "phpide-run",
+ "phpide-sql",
  "phpide-syntax",
  "phpide-term",
  "phpide-vcs",

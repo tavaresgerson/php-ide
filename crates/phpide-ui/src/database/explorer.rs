@@ -694,6 +694,8 @@ pub(crate) enum Action {
     AskDrop(Node),
     Drop(DropRequest),
     ToggleSchema(String, String),
+    /// The console of a data source, in a schema.
+    OpenConsole(String, Option<String>),
     FilterPush(String),
     FilterPop,
     FilterClear,
@@ -895,6 +897,15 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 actions.push(Action::Ddl(node.clone()));
             }
         }
+        if IconButton::new(IconId::Terminal, "Open Console")
+            .enabled(source_id.is_some())
+            .show(ui)
+            .clicked()
+        {
+            if let Some(node) = &selected {
+                actions.push(console_action(node));
+            }
+        }
         if busy {
             let _ = Spinner::show(ui, 14.0);
         }
@@ -964,6 +975,18 @@ fn notices(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// Open Console from a node: its data source, in its schema.
+fn console_action(node: &Node) -> Action {
+    let schema = match node {
+        Node::Schema(_, schema) | Node::Object(_, schema, ..) => Some(schema.clone()),
+        Node::Group(_, schema, ..) | Node::Folder(_, schema, ..) | Node::Item(_, schema, ..) => {
+            Some(schema.clone())
+        }
+        _ => None,
+    };
+    Action::OpenConsole(node.source().to_string(), schema)
+}
+
 fn push(ui: &mut egui::Ui, actions: &mut Vec<Action>, action: Action) {
     actions.push(action);
     ui.close();
@@ -983,6 +1006,9 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             }
             if menu_item(ui, Some(IconId::Refresh), "Refresh", "F5", true).clicked() {
                 push(ui, actions, Action::Refresh(node.clone()));
+            }
+            if menu_item(ui, Some(IconId::Terminal), "Open Console", "", true).clicked() {
+                push(ui, actions, console_action(node));
             }
             menu_separator(ui);
             if menu_item(ui, Some(IconId::Edit), "Properties…", "Shift+Enter", true).clicked() {
@@ -1023,6 +1049,9 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
         Node::Schema(id, schema) => {
             if menu_item(ui, Some(IconId::Refresh), "Refresh", "F5", true).clicked() {
                 push(ui, actions, Action::Refresh(node.clone()));
+            }
+            if menu_item(ui, Some(IconId::Terminal), "Open Console", "", true).clicked() {
+                push(ui, actions, console_action(node));
             }
             if menu_item(ui, Some(IconId::Copy), "Copy Name", "Ctrl+C", true).clicked() {
                 push(ui, actions, Action::Copy(schema.clone()));
@@ -1468,6 +1497,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
                 }
             }
         }
+        Action::OpenConsole(id, schema) => db.open_console(&id, schema.as_deref()),
         Action::Ddl(node) => {
             if let Some((id, schema, object)) = object_ref(db, &node) {
                 db.generate_ddl(&id, &schema, object);

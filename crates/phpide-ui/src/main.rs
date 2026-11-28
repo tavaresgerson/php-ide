@@ -736,6 +736,7 @@ impl PhpIdeApp {
         }
         self.editor(ui);
         self.dirty_close_modal(ctx);
+        self.sql_close_guard(ctx);
 
         if self.watcher.is_some() {
             // O watcher dispara entre frames; mantém a UI viva para aplicar mudanças.
@@ -770,6 +771,8 @@ mod gate_phpantom;
 mod gate_project_view;
 #[cfg(test)]
 mod gate_run;
+#[cfg(test)]
+mod gate_sql_console;
 #[cfg(test)]
 mod gate_ui_ed;
 

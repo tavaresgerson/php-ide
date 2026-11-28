@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use eframe::egui;
 use phpide_db::datasource::{DataSource, SourceColor};
 use phpide_db::grid::GridPage;
-use phpide_db::Value;
 use phpide_icons::IconId;
 
 use crate::design::components::{
@@ -190,21 +189,7 @@ impl GridSource for PageSource<'_> {
     }
 
     fn cell(&self, row: usize, column: usize) -> GridCell<'_> {
-        match self.0.rows.get(row).and_then(|values| values.get(column)) {
-            None | Some(Value::Null) => GridCell::null(),
-            Some(value @ (Value::Int(_) | Value::Float(_) | Value::Decimal(_))) => {
-                GridCell::number(value.display())
-            }
-            Some(value) => {
-                // One line per cell: a newline would hide the rest.
-                let text = value.display();
-                if text.contains('\n') {
-                    GridCell::text(text.replace('\n', "⏎"))
-                } else {
-                    GridCell::text(text)
-                }
-            }
-        }
+        super::sql_pane::value_cell(self.0.rows.get(row).and_then(|values| values.get(column)))
     }
 }
 

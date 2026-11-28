@@ -1,9 +1,12 @@
-//! One thread per connected data source (D9). The UI sends commands and reads
-//! events once per frame; nothing here runs on the UI thread. The password
-//! is read from the keyring by the worker (an unlock prompt blocks this
-//! thread, never the window).
+//! One thread per connection (D9): one for each connected data source in
+//! the explorer, and one for each SQL console or file that runs statements
+//! (its own session, so a long query or a transaction never blocks the
+//! explorer). The UI sends commands and reads events once per frame; nothing
+//! here runs on the UI thread. The password is read from the keyring by the
+//! worker (an unlock prompt blocks this thread, never the window).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -34,6 +37,17 @@ pub(super) enum Command {
         page: u64,
         size: u64,
     },
+    /// Console: the statements in order, stopping at the first error. With
+    /// `manual`, a transaction is opened before the first one that needs it.
+    Run {
+        run: u64,
+        statements: Vec<String>,
+        schema: Option<String>,
+        max_rows: u64,
+        manual: bool,
+    },
+    Commit,
+    Rollback,
     Shutdown,
 }
 
@@ -49,23 +63,75 @@ pub(super) enum Event {
         result: Result<(), String>,
     },
     Page(u64, Result<GridPage, String>),
+    /// One statement of a console run.
+    Statement {
+        run: u64,
+        index: usize,
+        outcome: Result<ExecResult, String>,
+        elapsed: Duration,
+    },
+    RunDone {
+        run: u64,
+        cancelled: bool,
+        in_transaction: bool,
+    },
+    /// After Commit or Rollback: whether a transaction is still open.
+    Transaction(Result<bool, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    /// Lists the schemas once connected.
+    Explorer,
+    Console,
 }
 
 pub(super) struct Worker {
     commands: mpsc::Sender<Command>,
     pub events: mpsc::Receiver<Event>,
     cancel: Arc<Mutex<Option<CancelCallback>>>,
+    /// The console run asked to stop.
+    stop: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
+}
+
+/// What a console shows for a failed statement: the server's own words
+/// (`relation "x" does not exist`), not the IDE's summary of the failure.
+fn statement_error(error: &phpide_core::IdeError) -> String {
+    match &error.detail {
+        Some(detail) if !detail.trim().is_empty() => {
+            detail.trim().trim_start_matches("db error: ").to_string()
+        }
+        _ => error.message.clone(),
+    }
+}
+
+fn send(events: &mpsc::Sender<Event>, event: Event) -> bool {
+    events.send(event).is_ok()
 }
 
 impl Worker {
     pub fn start(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
+        Self::spawn(source, root, secrets, Role::Explorer)
+    }
+
+    pub fn console(source: DataSource, root: PathBuf, secrets: SharedSecrets) -> Self {
+        Self::spawn(source, root, secrets, Role::Console)
+    }
+
+    fn spawn(source: DataSource, root: PathBuf, secrets: SharedSecrets, role: Role) -> Self {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = mpsc::channel::<Event>();
         let cancel: Arc<Mutex<Option<CancelCallback>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicU64::new(0));
         let worker_cancel = cancel.clone();
+        let worker_stop = stop.clone();
+        let prefix = match role {
+            Role::Explorer => "db",
+            Role::Console => "sql",
+        };
         let join = std::thread::Builder::new()
-            .name(format!("db-{}", source.name))
+            .name(format!("{prefix}-{}", source.name))
             .spawn(move || {
                 let opened = password(&secrets, &source, None)
                     .and_then(|password| open(&source.connection_url(&root, password.as_deref())));
@@ -80,8 +146,13 @@ impl Worker {
                         return;
                     }
                 };
-                let list = introspect::list_schemas(&mut *session).map_err(|e| e.to_string());
-                let _ = event_tx.send(Event::Schemas(list));
+                if role == Role::Explorer {
+                    let list = introspect::list_schemas(&mut *session).map_err(|e| e.to_string());
+                    let _ = event_tx.send(Event::Schemas(list));
+                }
+                let dialect = source.driver.dialect();
+                // The schema the session was switched to, for consoles.
+                let mut current_schema: Option<String> = None;
                 while let Ok(command) = command_rx.recv() {
                     let event = match command {
                         Command::Shutdown => {
@@ -130,8 +201,95 @@ impl Worker {
                             .map_err(|e| e.to_string());
                             Event::Page(tab, result)
                         }
+                        Command::Run {
+                            run,
+                            statements,
+                            schema,
+                            max_rows,
+                            manual,
+                        } => {
+                            let stopped = || worker_stop.load(Ordering::SeqCst) == run;
+                            let mut failed = false;
+                            if let Some(schema) =
+                                schema.filter(|schema| current_schema.as_ref() != Some(schema))
+                            {
+                                if let Some(sql) = dialect.use_schema(&schema) {
+                                    let started = Instant::now();
+                                    match session.execute(&sql, &QueryOptions::default()) {
+                                        Ok(_) => current_schema = Some(schema),
+                                        Err(error) => {
+                                            failed = true;
+                                            let outcome = Err(format!(
+                                                "could not switch to schema {schema}: {}",
+                                                statement_error(&error)
+                                            ));
+                                            send(
+                                                &event_tx,
+                                                Event::Statement {
+                                                    run,
+                                                    index: 0,
+                                                    outcome,
+                                                    elapsed: started.elapsed(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let options = QueryOptions {
+                                max_rows: Some(max_rows),
+                                ..Default::default()
+                            };
+                            for (index, sql) in statements.iter().enumerate() {
+                                if failed || stopped() {
+                                    break;
+                                }
+                                let started = Instant::now();
+                                let needs_transaction = manual
+                                    && !session.in_transaction()
+                                    && phpide_sql::analysis::transaction_effect(sql, dialect)
+                                        .is_none();
+                                let opened = if needs_transaction {
+                                    session.begin().map_err(|error| statement_error(&error))
+                                } else {
+                                    Ok(())
+                                };
+                                let outcome = opened.and_then(|()| {
+                                    session
+                                        .execute(sql, &options)
+                                        .map_err(|error| statement_error(&error))
+                                });
+                                failed = outcome.is_err();
+                                let event = Event::Statement {
+                                    run,
+                                    index,
+                                    outcome,
+                                    elapsed: started.elapsed(),
+                                };
+                                if !send(&event_tx, event) {
+                                    return;
+                                }
+                            }
+                            Event::RunDone {
+                                run,
+                                cancelled: stopped(),
+                                in_transaction: session.in_transaction(),
+                            }
+                        }
+                        Command::Commit => Event::Transaction(
+                            session
+                                .commit()
+                                .map(|()| session.in_transaction())
+                                .map_err(|error| statement_error(&error)),
+                        ),
+                        Command::Rollback => Event::Transaction(
+                            session
+                                .rollback()
+                                .map(|()| session.in_transaction())
+                                .map_err(|error| statement_error(&error)),
+                        ),
                     };
-                    if event_tx.send(event).is_err() {
+                    if !send(&event_tx, event) {
                         break;
                     }
                 }
@@ -141,6 +299,7 @@ impl Worker {
             commands: command_tx,
             events: event_rx,
             cancel,
+            stop,
             join: Some(join),
         }
     }
@@ -154,6 +313,13 @@ impl Worker {
         if let Some(cancel) = self.cancel.lock().unwrap().clone() {
             cancel();
         }
+    }
+
+    /// Stops console run `run`: the statement in flight is cancelled on the
+    /// server and the ones after it are not sent.
+    pub fn cancel_run(&self, run: u64) {
+        self.stop.store(run, Ordering::SeqCst);
+        self.cancel();
     }
 
     pub fn shutdown(&mut self) {

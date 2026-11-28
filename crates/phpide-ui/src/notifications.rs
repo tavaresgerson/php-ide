@@ -111,7 +111,7 @@ pub fn classify(text: &str) -> Tone {
     }
 }
 
-fn local_time() -> String {
+pub(crate) fn local_time() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as libc::time_t)

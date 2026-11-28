@@ -8,22 +8,30 @@
 //!   read there too. Passwords are only read by worker threads.
 //! - Each data source's catalog is cached in `~/.cache/phpide/db` (D12): the
 //!   explorer shows the cache at once and refreshes it once connected.
+//! - SQL consoles and `.sql` files (Phase 16) run on connections of their
+//!   own; see [`console`] and [`sql_pane`].
 
+mod console;
 mod data_tabs;
 mod dialog;
 mod explorer;
+mod sql_pane;
 mod worker;
 
+#[cfg(test)]
+pub(crate) use console::ResultView;
 pub(crate) use data_tabs::{show_data_tab, strip_tabs, DataTabs, StripAction};
 pub(crate) use explorer::show;
 #[cfg(test)]
 pub(crate) use explorer::{Folder, Group, Node, ObjectKind};
+pub(crate) use sql_pane::{is_sql, open_paths};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 use phpide_db::catalog_cache::{CachedCatalog, CatalogCache};
+use phpide_db::console_store::ConsoleStore;
 use phpide_db::datasource::{password_key, DataSource, DataSourceStore};
 use phpide_db::env_detect::{self, Detected};
 use phpide_db::introspect::{ObjectRef, Schema, SchemaList};
@@ -111,23 +119,32 @@ pub struct DatabaseState {
     pub(crate) status: String,
     tests: HashMap<u64, Option<Result<String, String>>>,
     next_test: u64,
+    /// Consoles and `.sql` files.
+    pub(crate) sql: console::SqlFiles,
 }
 
 impl DatabaseState {
     pub fn new(root: &Path) -> Self {
-        Self::build(root, None, CatalogCache::user_default())
+        Self::build(
+            root,
+            None,
+            CatalogCache::user_default(),
+            ConsoleStore::user_default(),
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn with_secret_store(root: &Path, secrets: Box<dyn SecretStore>) -> Self {
         let cache = CatalogCache::new(root.join(".phpide/test-catalog-cache"));
-        Self::build(root, Some(secrets), Some(cache))
+        let consoles = ConsoleStore::new(root.join(".phpide/test-consoles"));
+        Self::build(root, Some(secrets), Some(cache), Some(consoles))
     }
 
     fn build(
         root: &Path,
         secrets: Option<Box<dyn SecretStore>>,
         cache: Option<CatalogCache>,
+        consoles: Option<ConsoleStore>,
     ) -> Self {
         let store = DataSourceStore::for_project(root);
         let (background_tx, background_rx) = mpsc::channel();
@@ -186,6 +203,7 @@ impl DatabaseState {
             status: String::new(),
             tests: HashMap::new(),
             next_test: 0,
+            sql: console::SqlFiles::new(consoles),
         }
     }
 
@@ -199,6 +217,7 @@ impl DatabaseState {
             connection.worker.shutdown();
         }
         self.pending.clear();
+        self.sql.shutdown();
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -443,6 +462,7 @@ impl DatabaseState {
         }
         self.catalogs.remove(id);
         self.tabs.close_source(id);
+        self.forget_sql_source(id);
         let secrets = self.secrets.clone();
         let key = password_key(id);
         std::thread::spawn(move || {
@@ -644,6 +664,7 @@ impl DatabaseState {
         for (id, event) in events {
             self.handle(&id, event);
         }
+        self.poll_sql();
     }
 
     fn handle(&mut self, id: &str, event: worker::Event) {
@@ -735,6 +756,8 @@ impl DatabaseState {
                 Err(error) => self.notice = Some(error),
             },
             Event::Page(tab, result) => self.tabs.loaded(tab, result),
+            // Console events come from console workers only.
+            Event::Statement { .. } | Event::RunDone { .. } | Event::Transaction(_) => {}
         }
     }
 }
@@ -745,5 +768,7 @@ impl Drop for DatabaseState {
     }
 }
 
+#[cfg(test)]
+mod console_tests;
 #[cfg(test)]
 mod tests;
