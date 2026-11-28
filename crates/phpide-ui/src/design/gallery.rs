@@ -2,13 +2,16 @@
 //! and density. Run it with `phpide --gallery`; tests snapshot it for each
 //! theme × density (`tests/snapshots/gallery-*.png`).
 
+use std::borrow::Cow;
+
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use phpide_icons::{file_icon, IconId};
 
 use super::components::{
     menu_frame, menu_item, menu_separator, panel_frame, splitter, toast_card, tooltip_contents,
-    Button, ButtonKind, Checkbox, Dialog, EmptyState, IconButton, ListRow, PanelHeader,
-    ProgressBar, Select, Spinner, SplitAxis, State, StatusItem, Tab, TextInput, Toast, Tone,
+    Button, ButtonKind, CellState, Checkbox, DataGrid, DataGridState, Dialog, EmptyState, GridCell,
+    GridPos, GridSource, IconButton, ListRow, PanelHeader, ProgressBar, RowState, Select,
+    Selection, SelectionKind, Spinner, SplitAxis, State, StatusItem, Tab, TextInput, Toast, Tone,
     ToolbarWidget, TreeRow,
 };
 use super::theme::{current, install, Theme, ThemeId};
@@ -22,6 +25,7 @@ pub struct GalleryState {
     pub checked: bool,
     pub unchecked: bool,
     pub select: usize,
+    pub grid: DataGridState,
 }
 
 impl Default for GalleryState {
@@ -33,6 +37,82 @@ impl Default for GalleryState {
             checked: true,
             unchecked: false,
             select: 1,
+            grid: demo_grid_state(),
+        }
+    }
+}
+
+/// The demo grid with a block of cells selected.
+fn demo_grid_state() -> DataGridState {
+    let mut grid = DataGridState::new();
+    grid.sync(DemoTable::HEADERS.len());
+    grid.select(Some(Selection {
+        anchor: GridPos { row: 5, column: 1 },
+        cursor: GridPos { row: 6, column: 2 },
+        kind: SelectionKind::Cells,
+    }));
+    grid
+}
+
+/// Rows of the demo grid: one of each cell and row state.
+struct DemoTable;
+
+impl DemoTable {
+    const HEADERS: [&'static str; 5] = ["id", "email", "name", "plan", "credits"];
+    const ROWS: [(
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    ); 8] = [
+        ("ana@example.com", "Ana Souza", Some("pro"), "120"),
+        ("bruno@example.com", "Bruno Lima", None, "0"),
+        ("carla@example.com", "Carla Dias", Some("free"), "15"),
+        ("diego@example", "Diego Alves", Some("pro"), "42"),
+        ("elisa@example.com", "Elisa Rocha", Some("team"), "980"),
+        ("fabio@example.com", "Fábio Nunes", Some("free"), "7"),
+        ("gabi@example.com", "Gabriela Melo", None, "64"),
+        ("hugo@example.com", "Hugo Prado", Some("pro"), "3"),
+    ];
+}
+
+impl GridSource for DemoTable {
+    fn row_count(&self) -> usize {
+        Self::ROWS.len()
+    }
+
+    fn column_count(&self) -> usize {
+        Self::HEADERS.len()
+    }
+
+    fn header(&self, column: usize) -> Cow<'_, str> {
+        Cow::Borrowed(Self::HEADERS[column])
+    }
+
+    fn cell(&self, row: usize, column: usize) -> GridCell<'_> {
+        let (email, name, plan, credits) = Self::ROWS[row];
+        match column {
+            0 => GridCell::number((row + 1).to_string()),
+            1 => GridCell::text(email),
+            2 => GridCell::text(name),
+            3 => plan.map_or_else(GridCell::null, GridCell::text),
+            _ => GridCell::number(credits),
+        }
+    }
+
+    fn cell_state(&self, row: usize, column: usize) -> CellState {
+        match (row, column) {
+            (2, 2) | (4, 4) => CellState::Changed,
+            (3, 1) => CellState::Error,
+            _ => CellState::Normal,
+        }
+    }
+
+    fn row_state(&self, row: usize) -> RowState {
+        match row {
+            1 => RowState::Deleted,
+            7 => RowState::Inserted,
+            _ => RowState::Normal,
         }
     }
 }
@@ -566,6 +646,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut GalleryState) -> f32 {
                     let job = phpide_php::highlight(SAMPLE_PHP, &theme.syntax_style());
                     ui.label(job);
                 });
+        });
+    });
+
+    section(ui, "Data grid", |ui| {
+        caption(
+            ui,
+            "Changed cells, an invalid cell, NULL, a deleted and an inserted row, a selection",
+        );
+        ui.add_space(space::S3);
+        let width = ui.available_width();
+        ui.allocate_ui(egui::vec2(width, 276.0), |ui| {
+            DataGrid::new("gallery-grid", &mut state.grid, &DemoTable)
+                .label("Demo table")
+                .show(ui);
         });
     });
 

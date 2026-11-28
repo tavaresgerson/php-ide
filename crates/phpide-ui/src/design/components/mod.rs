@@ -4,12 +4,17 @@
 //! interaction state side by side.
 
 mod buttons;
+mod data_grid;
 mod inputs;
 mod navigation;
 mod surfaces;
 mod toast;
 
 pub use buttons::{Button, ButtonKind, IconButton, ToolbarWidget};
+pub use data_grid::{
+    CellKind, CellState, DataGrid, DataGridResponse, DataGridState, GridCell, GridGeometry,
+    GridPos, GridSource, RowState, Selection, SelectionKind,
+};
 pub use inputs::{Checkbox, Select, TextInput};
 pub use navigation::{
     menu_check_item, menu_frame, menu_item, menu_radio_item, menu_separator, menu_submenu, ListRow,
