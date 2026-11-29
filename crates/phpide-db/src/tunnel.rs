@@ -805,6 +805,32 @@ mod tests {
             .any(|db| db.name == "admin"));
         drop((redis, mongo));
 
+        // Their TLS through the tunnel checks the server's own name too
+        // (the bridge sends it, not the tunnel's 127.0.0.1).
+        let (Ok(redis_tls), Ok(mongo_tls)) = (
+            std::env::var("PHPIDE_TEST_REDIS_TLS_URL"),
+            std::env::var("PHPIDE_TEST_MONGO_TLS_URL"),
+        ) else {
+            panic!("PHPIDE_TEST_SSH needs the servers of scripts/db-test-servers.sh");
+        };
+        let folder = std::path::Path::new(&ca).parent().unwrap();
+        let full = format!("sslmode=verify-full&sslrootcert={ca}&{ssh}");
+        let mut redis = crate::nosql::redis::connect(&with(&redis_tls, &full)).unwrap();
+        assert_eq!(redis.command(0, "PING", false).unwrap().0, "PONG");
+        let client = format!(
+            "sslcert={}&sslkey={}",
+            folder.join("client.crt").display(),
+            folder.join("client.key").display()
+        );
+        let mongo =
+            crate::nosql::mongo::connect(&with(&mongo_tls, &format!("{full}&{client}"))).unwrap();
+        assert!(mongo.version.starts_with("MongoDB"), "{}", mongo.version);
+        drop((redis, mongo));
+        // By address the name does not match, through the tunnel as well.
+        let by_address = with(&redis_tls.replace("localhost", "127.0.0.1"), &full);
+        let error = crate::nosql::redis::connect(&by_address).err().unwrap();
+        assert!(error.message.contains("not for the name"), "{error:?}");
+
         // The tunnel closes with its session.
         let (url, tunnel) = open_for_url(&with(&pg, &ssh)).unwrap();
         let port = tunnel.as_ref().unwrap().local_port();

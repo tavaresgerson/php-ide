@@ -14,15 +14,22 @@
 #   phpide-mariadb MariaDB 11.4 (LTS)              127.0.0.1:53307
 #   phpide-redis   Redis 7, password "gate"        127.0.0.1:56379
 #   phpide-redis-tls Redis 7, TLS only (test CA)   127.0.0.1:56380
+#                  (a client certificate is optional, checked if sent)
 #   phpide-mongo   MongoDB 7, user root/gate       127.0.0.1:57017
 #   phpide-mongo-tls MongoDB 7, TLS only, no auth  127.0.0.1:57018
+#                  (a client certificate is required)
 #
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
 #
 # The TLS certificate (PostgreSQL, Redis and MongoDB) is issued by a
 # throwaway CA for the name "localhost" only, so verify-full passes for
-# localhost and fails for 127.0.0.1 (verify-ca passes for both).
+# localhost and fails for 127.0.0.1 (verify-ca passes for both). Next to the
+# CA ($PHPIDE_TEST_TLS_CA): client.crt/client.key, a client certificate of
+# the same CA (client.pem: both in one file), and stranger.crt/stranger.key,
+# one of another CA, which the servers refuse.
+#
+# A container whose settings changed in this script is created again.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -89,6 +96,25 @@ certificates() {
   chmod 644 "$DIR"/*.crt "$DIR"/*.key
 }
 
+# A client certificate of the test CA, and one of a stranger CA.
+client_certificates() {
+  [ -f "$DIR/stranger.crt" ] && return
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' \
+    > "$DIR/client.ext"
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=phpide client" \
+    -keyout "$DIR/client.key" -out "$DIR/client.csr" 2>/dev/null
+  openssl x509 -req -in "$DIR/client.csr" -CA "$DIR/ca.crt" -CAkey "$DIR/ca.key" \
+    -CAcreateserial -days 3650 -extfile "$DIR/client.ext" -out "$DIR/client.crt" 2>/dev/null
+  cat "$DIR/client.crt" "$DIR/client.key" > "$DIR/client.pem"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=stranger CA" \
+    -keyout "$DIR/stranger-ca.key" -out "$DIR/stranger-ca.crt" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=stranger" \
+    -keyout "$DIR/stranger.key" -out "$DIR/stranger.csr" 2>/dev/null
+  openssl x509 -req -in "$DIR/stranger.csr" -CA "$DIR/stranger-ca.crt" -CAkey "$DIR/stranger-ca.key" \
+    -CAcreateserial -days 3650 -extfile "$DIR/client.ext" -out "$DIR/stranger.crt" 2>/dev/null
+  chmod 644 "$DIR"/*.crt "$DIR"/*.key "$DIR/client.pem"
+}
+
 # MongoDB takes the certificate and its key in one file.
 mongo_pem() {
   [ -f "$DIR/server.pem" ] || cat "$DIR/server.crt" "$DIR/server.key" > "$DIR/server.pem"
@@ -97,11 +123,19 @@ mongo_pem() {
 
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
+# Starts (or reuses) a container; one made with other settings is replaced.
 start() {
   local name=$1; shift
-  if running "$name"; then return; fi
-  if docker inspect "$name" >/dev/null 2>&1; then docker start "$name" >/dev/null; return; fi
-  docker run -d --name "$name" "$@" >/dev/null
+  local settings
+  settings=$(printf '%s\n' "$@" | sha256sum | cut -c1-16)
+  if docker inspect "$name" >/dev/null 2>&1; then
+    if [ "$(docker inspect -f '{{index .Config.Labels "phpide.settings"}}' "$name")" = "$settings" ]; then
+      running "$name" || docker start "$name" >/dev/null
+      return
+    fi
+    docker rm -f "$name" >/dev/null
+  fi
+  docker run -d --name "$name" --label "phpide.settings=$settings" "$@" >/dev/null
 }
 
 wait_for() {
@@ -112,6 +146,7 @@ wait_for() {
 
 up() {
   certificates
+  client_certificates
   start phpide-pg -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=phpide -p 127.0.0.1:55432:5432 "$PG_IMAGE"
   # The key must belong to the server user with mode 0600: copy it in first.
   start phpide-pg-tls -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=phpide -p 127.0.0.1:55433:5432 \
@@ -125,7 +160,7 @@ up() {
     -p 127.0.0.1:53307:3306 "$MARIADB_IMAGE"
   start phpide-redis -p 127.0.0.1:56379:6379 "$REDIS_IMAGE" redis-server --requirepass gate
   start phpide-redis-tls -p 127.0.0.1:56380:6379 -v "$DIR:/certs:ro" "$REDIS_IMAGE" \
-    redis-server --requirepass gate --port 0 --tls-port 6379 --tls-auth-clients no \
+    redis-server --requirepass gate --port 0 --tls-port 6379 --tls-auth-clients optional \
       --tls-cert-file /certs/server.crt --tls-key-file /certs/server.key \
       --tls-ca-cert-file /certs/ca.crt
   start phpide-mongo -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=gate \
@@ -133,7 +168,7 @@ up() {
   mongo_pem
   start phpide-mongo-tls -p 127.0.0.1:57018:27017 -v "$DIR:/certs:ro" "$MONGO_IMAGE" \
     mongod --bind_ip_all --tlsMode requireTLS --tlsCertificateKeyFile /certs/server.pem \
-      --tlsCAFile /certs/ca.crt --tlsAllowConnectionsWithoutCertificates
+      --tlsCAFile /certs/ca.crt
   wait_for phpide-pg docker exec phpide-pg pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-pg-tls docker exec phpide-pg-tls pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-mysql docker exec phpide-mysql mysql -uroot -h 127.0.0.1 -e 'SELECT 1'
@@ -144,7 +179,8 @@ up() {
   wait_for phpide-redis-tls docker exec phpide-redis-tls redis-cli --tls --cacert /certs/ca.crt \
     -h localhost -a gate --no-auth-warning ping
   wait_for phpide-mongo-tls docker exec phpide-mongo-tls mongosh --quiet --tls \
-    --tlsCAFile /certs/ca.crt --host localhost --eval 'db.runCommand({ ping: 1 }).ok'
+    --tlsCAFile /certs/ca.crt --tlsCertificateKeyFile /certs/client.pem --host localhost \
+    --eval 'db.runCommand({ ping: 1 }).ok'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
   tools

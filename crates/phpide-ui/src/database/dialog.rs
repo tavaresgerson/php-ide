@@ -395,16 +395,11 @@ fn body(
                 changed = true;
             }
         });
-        // Redis and MongoDB take the CA file only (no client certificate).
-        let sql = dialog.source.driver.is_sql();
         for (label, value, salt) in [
             ("CA file", &mut dialog.source.tls.ca, "ca"),
             ("Client certificate", &mut dialog.source.tls.cert, "cert"),
             ("Client key", &mut dialog.source.tls.key, "key"),
         ] {
-            if !sql && salt != "ca" {
-                continue;
-            }
             field(ui, label, |ui| {
                 let mut path = value.clone().unwrap_or_default();
                 let response = TextInput::new(&mut path)

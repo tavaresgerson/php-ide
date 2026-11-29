@@ -41,8 +41,8 @@ benchmarks.
 ```bash
 bash scripts/package-deb.sh                        # target/package/phpide_<version>_<arch>.deb
 APPIMAGETOOL=/path/to/appimagetool bash scripts/package-appimage.sh
-flatpak-builder --user --install --force-clean --build-args=--share=network \
-  build-dir packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
+flatpak-builder --user --install-deps-from=flathub --install --force-clean \
+  target/flatpak/build packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
 ```
 
 All three install the same files through `scripts/install-files.sh`. The

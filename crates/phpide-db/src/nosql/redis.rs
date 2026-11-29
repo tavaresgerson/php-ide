@@ -10,9 +10,9 @@ use std::time::Duration;
 use phpide_core::{Component, ErrorKind, IdeError};
 use redis::Value as Reply;
 
+use super::tls_bridge::{self, Local, TlsBridge};
 use super::{bytes_text, nosql_error, open, Endpoint, ExportReport, ImportReport};
 use crate::contracts::DriverKind;
-use crate::datasource::{percent_encode, TlsMode};
 use crate::tunnel::SshTunnel;
 
 /// A command's longest wait for the server.
@@ -53,6 +53,8 @@ pub struct RedisSession {
     /// A command timed out or the connection failed: an answer may still
     /// come, out of turn, so the connection is not used again.
     broken: bool,
+    /// TLS (dropped before the tunnel it goes through).
+    _bridge: Option<TlsBridge>,
     _tunnel: Option<SshTunnel>,
 }
 
@@ -77,61 +79,46 @@ fn reads(command: &str, args: &[String]) -> bool {
     }
 }
 
-fn client(endpoint: &Endpoint) -> Result<redis::Client, IdeError> {
-    let tls = !matches!(endpoint.tls, TlsMode::Disable | TlsMode::Prefer);
-    let scheme = if tls { "rediss" } else { "redis" };
-    let userinfo = match (endpoint.user.as_str(), endpoint.password.as_deref()) {
-        (user, Some(password)) => {
-            format!("{}:{}@", percent_encode(user), percent_encode(password))
-        }
-        ("", None) => String::new(),
-        (user, None) => format!("{}@", percent_encode(user)),
-    };
-    let host = if endpoint.host.contains(':') {
-        format!("[{}]", endpoint.host)
-    } else {
-        endpoint.host.clone()
+/// The client for the server, or for the TLS bridge in front of it.
+fn client(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Result<redis::Client, IdeError> {
+    use redis::IntoConnectionInfo;
+    let address = match bridge.map(TlsBridge::local) {
+        None => redis::ConnectionAddr::Tcp(endpoint.host.clone(), endpoint.port),
+        #[cfg(unix)]
+        Some(Local::Socket(path)) => redis::ConnectionAddr::Unix(path.clone()),
+        Some(Local::Port(port)) => redis::ConnectionAddr::Tcp("127.0.0.1".into(), *port),
     };
     let db = endpoint.database.trim().parse::<i64>().unwrap_or(0);
-    // Require: encrypted but not verified (as libpq's sslmode=require).
-    let fragment = if endpoint.tls == TlsMode::Require {
-        "#insecure"
-    } else {
-        ""
-    };
-    let url = format!(
-        "{scheme}://{userinfo}{host}:{}/{db}{fragment}",
-        endpoint.port
-    );
-    let opened = match (&endpoint.ca, tls) {
-        (Some(ca), true) if endpoint.tls != TlsMode::Require => {
-            let root = std::fs::read(ca).map_err(|error| {
-                nosql_error(
-                    "redis.tls",
-                    format!("{ca}: {error}"),
-                    "check the CA certificate file",
-                )
-            })?;
-            redis::Client::build_with_tls(
-                url,
-                redis::TlsCertificates {
-                    client_tls: None,
-                    root_cert: Some(root),
-                },
-            )
-        }
-        _ => redis::Client::open(url),
-    };
-    opened.map_err(|error| redis_error("redis.url", error))
+    let mut settings = redis::RedisConnectionInfo::default().set_db(db);
+    if !endpoint.user.is_empty() {
+        settings = settings.set_username(&endpoint.user);
+    }
+    if let Some(password) = &endpoint.password {
+        settings = settings.set_password(password);
+    }
+    let info = address
+        .into_connection_info()
+        .map_err(|error| redis_error("redis.url", error))?
+        .set_redis_settings(settings);
+    redis::Client::open(info).map_err(|error| redis_error("redis.url", error))
 }
 
 /// Connects to the Redis of a data source URL.
 pub fn connect(url: &str) -> Result<RedisSession, IdeError> {
     let (endpoint, tunnel) = open(url, DriverKind::Redis)?;
-    let client = client(&endpoint)?;
+    let bridge = tls_bridge::open(&endpoint)?;
+    let client = client(&endpoint, bridge.as_ref())?;
+    // What the bridge saw (a refused client certificate…) says more than
+    // the closed connection the client got.
+    let failed = |operation: &str, error: redis::RedisError| {
+        bridge
+            .as_ref()
+            .and_then(TlsBridge::failure)
+            .unwrap_or_else(|| redis_error(operation, error))
+    };
     let conn = client
         .get_connection_with_timeout(Duration::from_secs(10))
-        .map_err(|error| redis_error("redis.connect", error))?;
+        .map_err(|error| failed("redis.connect", error))?;
     let _ = conn.set_read_timeout(Some(TIMEOUT));
     let _ = conn.set_write_timeout(Some(TIMEOUT));
     let db = endpoint.database.trim().parse::<i64>().unwrap_or(0);
@@ -141,12 +128,14 @@ pub fn connect(url: &str) -> Result<RedisSession, IdeError> {
         default_db: db,
         version: String::new(),
         broken: false,
+        _bridge: None,
         _tunnel: tunnel,
     };
     let info: String = redis::cmd("INFO")
         .arg("server")
         .query(&mut session.conn)
-        .map_err(|error| redis_error("redis.info", error))?;
+        .map_err(|error| failed("redis.info", error))?;
+    session._bridge = bridge;
     let field = |name: &str| {
         info.lines()
             .find_map(|line| line.strip_prefix(name))

@@ -1,5 +1,5 @@
-//! TLS for the network drivers (PostgreSQL, MySQL/MariaDB), with rustls and
-//! the ring backend.
+//! TLS for the network drivers (PostgreSQL, MySQL/MariaDB; Redis and MongoDB
+//! through `nosql::tls_bridge`), with rustls and the ring backend.
 //!
 //! A data source URL carries the libpq parameter names for both drivers; they
 //! are read here and removed before the URL reaches the driver:

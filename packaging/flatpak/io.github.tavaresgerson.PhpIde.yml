@@ -1,13 +1,13 @@
 # Flatpak manifest for PHP IDE.
 #
-# Local build (the cargo step downloads crates, so it needs the network):
-#   flatpak-builder --user --install --force-clean \
-#     --build-args=--share=network build-dir \
-#     packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
+# Local build (flatpak-builder, or `flatpak run org.flatpak.Builder`):
+#   flatpak-builder --user --install-deps-from=flathub --install --force-clean \
+#     target/flatpak/build packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
 #
-# Flathub builds offline: generate cargo-sources.json with
-# flatpak-cargo-generator (flatpak-builder-tools) from Cargo.lock, add it to
-# the sources below and drop --share=network.
+# The cargo step downloads crates, so the phpide module's build has the
+# network (build-args below). Flathub builds offline: generate
+# cargo-sources.json with flatpak-cargo-generator (flatpak-builder-tools)
+# from Cargo.lock, add it to the sources below and drop the build-args.
 #
 # Inside the sandbox the IDE runs the user's PHP, Composer, Git, ssh,
 # database tools and language servers on the host through
@@ -20,7 +20,9 @@
 # checks it from a sandbox.
 app-id: io.github.tavaresgerson.PhpIde
 runtime: org.freedesktop.Platform
-runtime-version: "24.08"
+# Freedesktop SDK releases come each August with two years of support:
+# 26.08 until 2028-09 (24.08 ended in 2026-09).
+runtime-version: "26.08"
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -65,6 +67,9 @@ modules:
         sha256: dbef2ff1c462128500e7c44ae794de6f98f3efb6f6d213dffb0621a0a68c0de1
   - name: phpide
     buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
     build-commands:
       - cargo build --release --locked -p phpide-ui
       - >-
@@ -74,6 +79,12 @@ modules:
     sources:
       - type: dir
         path: ../..
+        # A local build's own output and checkout stay out of the copy.
+        skip:
+          - target
+          - .git
+          - third_party/node_modules
+          - third_party/phpantom
       # PHPantom, the bundled PHP language server: the release pinned in
       # third_party/phpantom.lock (scripts/fetch-phpantom.sh --update
       # rewrites the url and sha256 lines marked "# phpantom <arch>").

@@ -3506,7 +3506,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
+ "tokio",
  "tokio-postgres-rustls",
+ "tokio-rustls",
  "uuid",
 ]
 
@@ -4028,8 +4030,6 @@ dependencies = [
  "combine",
  "itoa",
  "percent-encoding",
- "rustls",
- "rustls-native-certs",
  "ryu",
  "socket2",
  "url",

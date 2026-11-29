@@ -175,8 +175,7 @@ jobs:
       - name: Build
         run: |
           flatpak-builder --user --install-deps-from=flathub --force-clean \
-            --build-args=--share=network --repo=repo build-dir \
-            packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
+            --repo=repo build-dir packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
           flatpak build-bundle repo PHP_IDE.flatpak io.github.tavaresgerson.PhpIde
       - uses: actions/upload-artifact@v4
         with:

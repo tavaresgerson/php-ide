@@ -5,3 +5,4 @@ third_party/node_modules/
 .phpunit.result.cache
 Claude outputs/
 third_party/phpantom/
+.flatpak-builder/

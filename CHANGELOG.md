@@ -25,8 +25,8 @@ Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
   `psql`, `mysqldump` and `mysql`, the command line shown and editable,
   their output in the dialog, a warning when the tool is older than the
   server, and the password in a 0600 file that is removed afterwards.
-- Redis and MongoDB (Phase 22): data sources with TLS (`sslmode`,
-  `sslrootcert`) and SSH tunnels like the other databases. The explorer
+- Redis and MongoDB (Phase 22): data sources with TLS (`sslmode`, CA,
+  client certificate) and SSH tunnels like the other databases. The explorer
   shows Redis databases and their keys, read with SCAN a page at a time,
   grouped by `:`, with a key pattern; and MongoDB databases, collections,
   views and indexes. A Redis key opens in a tab by type (string, hash,
@@ -46,6 +46,26 @@ Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
 - Flatpak: the Terminal opens the user's shell on the host through
   `host-spawn` (bundled), with job control, Ctrl+C/Ctrl+Z, resize, the
   working folder followed and no process left behind.
+- Redis and MongoDB TLS goes through a bridge of the IDE's own with the
+  rustls setup of PostgreSQL and MySQL, so every `sslmode` means the same
+  for all five drivers: `verify-ca` checks the chain and not the name,
+  `prefer` uses TLS when the server speaks it, a client certificate and
+  key can be set (two files, or one PEM with both), and `verify-full`
+  through an SSH tunnel checks the server's own name, not the tunnel's
+  `127.0.0.1`. A failure says what went wrong (a certificate for another
+  name, an unknown CA, a client certificate wanted or refused) at once,
+  where MongoDB used to wait for its server selection timeout. MongoDB's
+  own TLS options in a pasted URL (`tls=true`, `tlsCAFile`,
+  `tlsCertificateKeyFile`…) are read as the data source's. The local end
+  is a Unix socket in a folder only the user can open.
+- Flatpak: runtime 26.08 (24.08's support ended in September 2026).
+
+### Fixed
+
+- Flatpak build: `flatpak-builder` has no `--build-args` option, so the
+  CI's Flatpak job (tags only) could not build; the network for cargo is
+  now a build-arg of the module in the manifest. A local build no longer
+  copies `target/`.
 
 ## [Unreleased] — 1.2
 

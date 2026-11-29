@@ -9,10 +9,11 @@ use std::time::Duration;
 
 pub use mongodb::bson;
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::{ClientOptions, Tls, TlsOptions};
+use mongodb::options::{ClientOptions, ServerAddress, Tls, TlsOptions};
 use mongodb::sync::{Client, Collection};
 use phpide_core::{Component, ErrorKind, IdeError};
 
+use super::tls_bridge::{self, Local, TlsBridge};
 use super::{nosql_error, open, Endpoint, ExportReport, ImportReport};
 use crate::contracts::DriverKind;
 use crate::datasource::{percent_encode, TlsMode};
@@ -87,10 +88,13 @@ pub struct MongoSession {
     pub default_db: String,
     /// `MongoDB 7.0.14`.
     pub version: String,
+    /// TLS (dropped before the tunnel it goes through).
+    _bridge: Option<TlsBridge>,
     _tunnel: Option<SshTunnel>,
 }
 
-fn client_options(endpoint: &Endpoint) -> Result<ClientOptions, IdeError> {
+/// The client's settings, and the TLS bridge it connects to (if any).
+fn client_options(endpoint: &Endpoint) -> Result<(ClientOptions, Option<TlsBridge>), IdeError> {
     let userinfo = match (endpoint.user.as_str(), endpoint.password.as_deref()) {
         ("", _) => String::new(),
         (user, Some(password)) => {
@@ -139,39 +143,74 @@ fn client_options(endpoint: &Endpoint) -> Result<ClientOptions, IdeError> {
     if !given("directConnection") && !given("replicaSet") && !given("loadBalanced") {
         options.direct_connection = Some(true);
     }
-    match endpoint.tls {
-        // MongoDB has no "TLS if offered": the URL's own `tls=` decides.
-        TlsMode::Disable | TlsMode::Prefer => {}
-        TlsMode::Require => {
-            let mut tls = TlsOptions::default();
-            tls.allow_invalid_certificates = Some(true);
-            options.tls = Some(Tls::Enabled(tls));
+    // One server (or a load balancer): TLS through the bridge.
+    if options.direct_connection == Some(true) || options.load_balanced == Some(true) {
+        let bridge = tls_bridge::open(endpoint)?;
+        if let Some(bridge) = &bridge {
+            options.hosts = vec![match bridge.local() {
+                #[cfg(unix)]
+                Local::Socket(path) => ServerAddress::Unix { path: path.clone() },
+                Local::Port(port) => ServerAddress::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: Some(*port),
+                },
+            }];
         }
-        TlsMode::VerifyCa | TlsMode::VerifyFull => {
-            let mut tls = TlsOptions::default();
-            tls.ca_file_path = endpoint.ca.as_ref().map(PathBuf::from);
-            options.tls = Some(Tls::Enabled(tls));
-        }
+        options.tls = Some(Tls::Disabled);
+        return Ok((options, bridge));
     }
-    Ok(options)
+    // Replica set discovery: the driver goes on to the members it learns
+    // of, so it does TLS itself (its rustls checks the name even under
+    // verify-ca).
+    options.tls = Some(if tls_bridge::speaks_tls(endpoint)? {
+        let mut tls = TlsOptions::default();
+        match endpoint.tls {
+            TlsMode::Prefer | TlsMode::Require => tls.allow_invalid_certificates = Some(true),
+            _ => tls.ca_file_path = endpoint.ca.as_ref().map(PathBuf::from),
+        }
+        match (&endpoint.cert, &endpoint.key) {
+            (None, None) => {}
+            (Some(cert), Some(key)) if cert == key => {
+                tls.cert_key_file_path = Some(PathBuf::from(cert));
+            }
+            _ => {
+                return Err(nosql_error(
+                    "mongo.tls",
+                    "with replica set discovery the client certificate and its key must be one file",
+                    "put both in one PEM file and set it as sslcert and sslkey, or use directConnection=true",
+                ))
+            }
+        }
+        Tls::Enabled(tls)
+    } else {
+        Tls::Disabled
+    });
+    Ok((options, None))
 }
 
 /// Connects to the MongoDB of a data source URL.
 pub fn connect(url: &str) -> Result<MongoSession, IdeError> {
     let (endpoint, tunnel) = open(url, DriverKind::MongoDb)?;
-    let options = client_options(&endpoint)?;
+    let (options, bridge) = client_options(&endpoint)?;
     let client =
         Client::with_options(options).map_err(|error| mongo_error("mongo.connect", error))?;
     let info = client
         .database("admin")
         .run_command(doc! { "buildInfo": 1 })
         .run()
-        .map_err(|error| mongo_error("mongo.connect", error))?;
+        .map_err(|error| {
+            // What the bridge saw says more than a server selection timeout.
+            bridge
+                .as_ref()
+                .and_then(TlsBridge::failure)
+                .unwrap_or_else(|| mongo_error("mongo.connect", error))
+        })?;
     let version = format!("MongoDB {}", info.get_str("version").unwrap_or("?"));
     Ok(MongoSession {
         client,
         default_db: endpoint.database.clone(),
         version,
+        _bridge: bridge,
         _tunnel: tunnel,
     })
 }

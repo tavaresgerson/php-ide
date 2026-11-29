@@ -6,11 +6,14 @@
 //!
 //! The data source URL is the IDE's own (`redis://user:pass@host:port/db`,
 //! `mongodb://user:pass@host:port/db?authSource=admin`), with the same TLS
-//! (`sslmode`, `sslrootcert`) and SSH tunnel (`ssh*`) parameters as the SQL
-//! databases; it is turned into each client's settings here.
+//! (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) and SSH tunnel (`ssh*`)
+//! parameters as the SQL databases; it is turned into each client's settings
+//! here. TLS goes through `tls_bridge`, with the SQL databases' rustls
+//! setup.
 
 pub mod mongo;
 pub mod redis;
+pub(crate) mod tls_bridge;
 
 use std::collections::BTreeMap;
 
@@ -57,6 +60,9 @@ pub struct Endpoint {
     pub kind: DriverKind,
     pub host: String,
     pub port: u16,
+    /// The server's own name, the host of the URL (also through an SSH
+    /// tunnel, where `host` is the tunnel's end): TLS checks it.
+    pub server_name: String,
     pub user: String,
     pub password: Option<String>,
     /// Redis: the database number; MongoDB: the database (and the default
@@ -65,6 +71,9 @@ pub struct Endpoint {
     pub tls: TlsMode,
     /// CA certificate file (verify modes).
     pub ca: Option<String>,
+    /// Client certificate (PEM chain) and its key, for servers that ask.
+    pub cert: Option<String>,
+    pub key: Option<String>,
     /// Other URL parameters (MongoDB passes them on: `authSource`,
     /// `replicaSet`…).
     pub options: BTreeMap<String, String>,
@@ -72,6 +81,11 @@ pub struct Endpoint {
 
 /// Opens the SSH tunnel the URL asks for, if any, and reads the endpoint.
 pub(crate) fn open(url: &str, kind: DriverKind) -> Result<(Endpoint, Option<SshTunnel>), IdeError> {
+    let server_name = {
+        let mut source = DataSource::new("", kind);
+        source.apply_url(url, std::path::Path::new(""))?;
+        source.host
+    };
     let (url, tunnel) = crate::tunnel::open_for_url(url)?;
     let mut source = DataSource::new("", kind);
     let password = source.apply_url(&url, std::path::Path::new(""))?;
@@ -85,20 +99,65 @@ pub(crate) fn open(url: &str, kind: DriverKind) -> Result<(Endpoint, Option<SshT
     let port = source
         .effective_port()
         .ok_or_else(|| nosql_error("nosql.url", "no port", "check the data source"))?;
-    Ok((
-        Endpoint {
-            kind,
-            host: source.host.clone(),
-            port,
-            user: source.user.clone(),
-            password: password.filter(|password| !password.is_empty()),
-            database: source.database.clone(),
-            tls: source.tls.mode,
-            ca: source.tls.ca.clone(),
-            options: source.options.clone(),
-        },
-        tunnel,
-    ))
+    let mut endpoint = Endpoint {
+        kind,
+        host: source.host.clone(),
+        port,
+        server_name,
+        user: source.user.clone(),
+        password: password.filter(|password| !password.is_empty()),
+        database: source.database.clone(),
+        tls: source.tls.mode,
+        ca: source.tls.ca.clone(),
+        cert: source.tls.cert.clone(),
+        key: source.tls.key.clone(),
+        options: source.options.clone(),
+    };
+    if kind == DriverKind::MongoDb {
+        mongo_tls_options(&mut endpoint);
+    }
+    Ok((endpoint, tunnel))
+}
+
+/// MongoDB's own TLS options in a pasted URL (`tls=true`, `tlsCAFile`…)
+/// read as the IDE's: the bridge does the TLS, so the client must not.
+fn mongo_tls_options(endpoint: &mut Endpoint) {
+    let mut take = |name: &str| {
+        let key = endpoint
+            .options
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(name))
+            .cloned()?;
+        endpoint.options.remove(&key)
+    };
+    let yes = |value: Option<String>| value.map(|value| value.eq_ignore_ascii_case("true"));
+    let enabled = yes(take("tls")).or(yes(take("ssl")));
+    let insecure = yes(take("tlsInsecure")) == Some(true)
+        || yes(take("tlsAllowInvalidCertificates")) == Some(true);
+    let any_name = yes(take("tlsAllowInvalidHostnames")) == Some(true);
+    let ca = take("tlsCAFile");
+    let pair = take("tlsCertificateKeyFile");
+    match enabled {
+        Some(true) if matches!(endpoint.tls, TlsMode::Disable | TlsMode::Prefer) => {
+            endpoint.tls = if insecure {
+                TlsMode::Require
+            } else if any_name {
+                TlsMode::VerifyCa
+            } else {
+                TlsMode::VerifyFull
+            };
+        }
+        Some(false) if endpoint.tls == TlsMode::Prefer => endpoint.tls = TlsMode::Disable,
+        _ => {}
+    }
+    if endpoint.ca.is_none() {
+        endpoint.ca = ca;
+    }
+    // One PEM file with both: the certificates and the key are read apart.
+    if endpoint.cert.is_none() && endpoint.key.is_none() {
+        endpoint.key = pair.clone();
+        endpoint.cert = pair;
+    }
 }
 
 /// Bytes as text: UTF-8 as it is, anything else escaped (`\xNN`).
@@ -143,6 +202,49 @@ pub fn text_bytes(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mongo_tls_options_become_the_ides() {
+        let endpoint = |url: &str| open(url, DriverKind::MongoDb).unwrap().0;
+        let plain = endpoint("mongodb://h:27017/db?authSource=admin");
+        assert_eq!(plain.tls, TlsMode::Prefer);
+        assert_eq!(plain.server_name, "h");
+        assert!(plain.options.contains_key("authSource"));
+
+        let full =
+            endpoint("mongodb://h/db?tls=true&tlsCAFile=/ca.pem&tlsCertificateKeyFile=/me.pem");
+        assert_eq!(full.tls, TlsMode::VerifyFull);
+        assert_eq!(full.ca.as_deref(), Some("/ca.pem"));
+        assert_eq!(full.cert.as_deref(), Some("/me.pem"));
+        assert_eq!(full.key.as_deref(), Some("/me.pem"));
+        assert!(full.options.is_empty(), "{:?}", full.options);
+
+        assert_eq!(
+            endpoint("mongodb://h/db?ssl=true&tlsInsecure=true").tls,
+            TlsMode::Require
+        );
+        assert_eq!(
+            endpoint("mongodb://h/db?TLS=true&tlsAllowInvalidHostnames=true").tls,
+            TlsMode::VerifyCa
+        );
+        assert_eq!(endpoint("mongodb://h/db?tls=false").tls, TlsMode::Disable);
+        // The IDE's own settings win.
+        let own = endpoint(
+            "mongodb://h/db?sslmode=require&sslrootcert=/mine.pem&tls=true&tlsCAFile=/theirs.pem",
+        );
+        assert_eq!(own.tls, TlsMode::Require);
+        assert_eq!(own.ca.as_deref(), Some("/mine.pem"));
+        // Redis keeps its URL as it is.
+        let redis = open(
+            "redis://h:6379/2?sslmode=verify-ca&sslcert=/c.pem&sslkey=/k.pem",
+            DriverKind::Redis,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(redis.tls, TlsMode::VerifyCa);
+        assert_eq!(redis.cert.as_deref(), Some("/c.pem"));
+        assert_eq!(redis.key.as_deref(), Some("/k.pem"));
+    }
 
     #[test]
     fn binary_text_goes_both_ways() {
@@ -477,32 +579,152 @@ mod server_tests {
         ) else {
             return;
         };
+        let folder = std::path::Path::new(&ca).parent().unwrap().to_path_buf();
+        let file = |name: &str| folder.join(name).display().to_string();
         let with = |url: &str, params: &str| {
             let separator = if url.contains('?') { '&' } else { '?' };
             format!("{url}{separator}{params}")
         };
+        let client = |cert: &str, key: &str| format!("sslcert={}&sslkey={}", file(cert), file(key));
         // The certificate names localhost, not 127.0.0.1.
         let by_address = |url: &str| url.replace("localhost", "127.0.0.1");
         let full = format!("sslmode=verify-full&sslrootcert={ca}");
-        // A refused MongoDB connection gives up sooner than the default.
-        let quick = "serverSelectionTimeoutMS=2000";
+        let chain = format!("sslmode=verify-ca&sslrootcert={ca}");
+        // The MongoDB server wants a client certificate of the test CA;
+        // Redis takes one if sent.
+        let mongo_url = with(&mongo_url, &client("client.crt", "client.key"));
+        let redis_ping = |url: &str| {
+            let mut session = redis::connect(url).unwrap();
+            assert_eq!(session.command(0, "PING", false).unwrap().0, "PONG");
+        };
+        let mongo_ok = |url: &str| {
+            let session = mongo::connect(url).unwrap();
+            assert!(
+                session.version.starts_with("MongoDB 7"),
+                "{}",
+                session.version
+            );
+        };
 
         // verify-full, by the certificate's name.
+        redis_ping(&with(&redis_url, &full));
+        mongo_ok(&with(&mongo_url, &full));
+        // Big values both ways through the bridge, and a connection the
+        // server closes.
         let mut session = redis::connect(&with(&redis_url, &full)).unwrap();
-        assert_eq!(session.command(0, "PING", false).unwrap().0, "PONG");
-        let mongo = mongo::connect(&with(&mongo_url, &full)).unwrap();
-        assert!(mongo.version.starts_with("MongoDB 7"), "{}", mongo.version);
+        let big = vec![b'x'; 3 << 20];
+        session.command(9, "DEL big", false).unwrap();
+        session
+            .create(9, b"big", &super::redis::Edit::SetString(big.clone()))
+            .unwrap();
+        assert!(session
+            .command(9, "STRLEN big", false)
+            .unwrap()
+            .0
+            .contains("3145728"));
+        session.command(9, "DEL big", false).unwrap();
+        let _ = session.command(0, "CLIENT KILL SKIPME no", false);
+        assert!(session.command(0, "PING", false).is_err());
+        assert!(!session.is_open());
+        drop(session);
+        let session = mongo::connect(&with(&mongo_url, &full)).unwrap();
+        let _ = session.command("phpide_tls", "{dropDatabase: 1}", false);
+        let text = "y".repeat(4 << 20);
+        session
+            .insert("phpide_tls", "big", doc! { "text": text.clone() })
+            .unwrap();
+        assert_eq!(
+            session
+                .count("phpide_tls", "big", &format!("{{text: '{text}'}}"))
+                .unwrap(),
+            1
+        );
+        session
+            .command("phpide_tls", "{dropDatabase: 1}", false)
+            .unwrap();
+        drop(session);
+        // verify-ca: the chain, by any name.
+        redis_ping(&with(&by_address(&redis_url), &chain));
+        mongo_ok(&with(&by_address(&mongo_url), &chain));
         // require: encrypted, the certificate not checked.
-        redis::connect(&with(&by_address(&redis_url), "sslmode=require")).unwrap();
-        mongo::connect(&with(&by_address(&mongo_url), "sslmode=require")).unwrap();
-        // verify-full by address: the name does not match.
-        assert!(redis::connect(&with(&by_address(&redis_url), &full)).is_err());
+        redis_ping(&with(&by_address(&redis_url), "sslmode=require"));
+        mongo_ok(&with(&by_address(&mongo_url), "sslmode=require"));
+        // prefer (the default): these ports speak only TLS, so TLS. (The
+        // servers without TLS of the other tests get plain under prefer.)
+        redis_ping(&with(&redis_url, "sslmode=prefer"));
+        mongo_ok(&mongo_url);
+
+        // verify-full by address: the name does not match, and that is
+        // what both say, at once (MongoDB used to wait for its server
+        // selection timeout).
+        let started = std::time::Instant::now();
+        for error in [
+            redis::connect(&with(&by_address(&redis_url), &full))
+                .err()
+                .unwrap(),
+            mongo::connect(&with(&by_address(&mongo_url), &full))
+                .err()
+                .unwrap(),
+        ] {
+            assert!(
+                error.message.contains("not for the name 127.0.0.1"),
+                "{error:?}"
+            );
+            assert!(error.action.contains("verify-ca"), "{error:?}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Another CA.
+        let other_ca = format!("sslmode=verify-ca&sslrootcert={}", file("stranger-ca.crt"));
+        let error = redis::connect(&with(&redis_url, &other_ca)).err().unwrap();
         assert!(
-            mongo::connect(&with(&by_address(&mongo_url), &format!("{full}&{quick}"))).is_err()
+            error.message.contains("not signed by a trusted CA"),
+            "{error:?}"
         );
         // Without TLS, a server that takes only TLS refuses.
+        let quick = "serverSelectionTimeoutMS=2000";
         assert!(redis::connect(&with(&redis_url, "sslmode=disable")).is_err());
         assert!(mongo::connect(&with(&mongo_url, &format!("sslmode=disable&{quick}"))).is_err());
+
+        // Client certificates: one of the server's CA goes in; none, or a
+        // stranger's, is refused in so many words.
+        redis_ping(&with(
+            &redis_url,
+            &format!("{full}&{}", client("client.crt", "client.key")),
+        ));
+        let bare = with(&std::env::var("PHPIDE_TEST_MONGO_TLS_URL").unwrap(), &full);
+        let error = mongo::connect(&bare).err().unwrap();
+        assert!(error.message.contains("client certificate"), "{error:?}");
+        assert!(error.action.contains("sslcert"), "{error:?}");
+        let strangers = client("stranger.crt", "stranger.key");
+        for error in [
+            redis::connect(&with(&redis_url, &format!("{full}&{strangers}")))
+                .err()
+                .unwrap(),
+            mongo::connect(&with(&bare, &strangers)).err().unwrap(),
+        ] {
+            assert!(error.message.contains("refused"), "{error:?}");
+            assert!(error.action.contains("sslcert"), "{error:?}");
+        }
+        // The certificate and its key in one file.
+        mongo_ok(&with(&bare, &client("client.pem", "client.pem")));
+        // A key that is not there says so.
+        let error = redis::connect(&with(
+            &redis_url,
+            &format!("{full}&{}", client("client.crt", "nonexistent.key")),
+        ))
+        .err()
+        .unwrap();
+        assert!(error.message.contains("nonexistent.key"), "{error:?}");
+
+        // Replica set discovery: the driver does TLS itself, with the
+        // certificate and key in one file.
+        let discovery = with(&bare, &format!("directConnection=false&{quick}"));
+        mongo_ok(&with(&discovery, &client("client.pem", "client.pem")));
+        let error = mongo::connect(&with(&discovery, &client("client.crt", "client.key")))
+            .err()
+            .unwrap();
+        assert!(error.message.contains("one file"), "{error:?}");
+
         // A CA file that is not there says so.
         let missing = with(
             &redis_url,

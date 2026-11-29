@@ -430,7 +430,10 @@ running host tools through `flatpak-spawn` was left for later (done on
 2026-11-29: PHP, Composer, Git, ssh and the language servers of the host
 run through `flatpak-spawn --host`, and the Terminal opens the user's shell
 on the host through `host-spawn`, with job control, Ctrl+C/Ctrl+Z, resize
-and the working folder followed). The version
+and the working folder followed). The Flatpak was built here on 2026-11-29
+(`org.flatpak.Builder`, runtime 26.08): the CI's command had an option
+flatpak-builder does not have (`--build-args`), now a build-arg of the
+manifest. The version
 stays 0.1.0 until the maintainer tags 1.0. The workflow itself did not run
 either: it was not in `.github/workflows/` (fixed in Phase 9).
 
@@ -646,7 +649,10 @@ CI run.
       the password kept out of the command line) are done, their gates
       green on SQLite, PostgreSQL, MySQL and MariaDB; a million rows were
       measured in the CI. Phase 22 (2026-11-29) is done too: Redis and
-      MongoDB data sources (TLS and SSH tunnel as the others), the
+      MongoDB data sources (TLS and SSH tunnel as the others: their TLS
+      goes through a local bridge with the SQL drivers' rustls setup, so
+      verify-ca, prefer, client certificates and verify-full through a
+      tunnel behave the same), the
       explorer with Redis databases and their keys (SCAN, never KEYS,
       grouped by `:`) and MongoDB databases, collections, views and
       indexes; a Redis key's tab by type (string, hash, list, set, sorted
@@ -728,8 +734,8 @@ On top of the 1.x/2.x/3.x list above:
   shape them; off by decision today).
 - Terminal: Windows (ConPTY); mouse reporting to programs; its own window (dropped from 1.x by the maintainer)
   (1.x).
-- Packaging: Flathub submission (offline cargo sources); the Flatpak
-  runtime moved to a supported version.
+- Packaging: Flathub submission (offline cargo sources). (The Flatpak
+  runtime moved to 26.08, supported until 2028-09, on 2026-11-29.)
 - Recent Locations with syntax colors in the snippets; IntelliJ `.icls`
   color scheme import.
 - Git: line-by-line staging inside a hunk; editing the right side of a
