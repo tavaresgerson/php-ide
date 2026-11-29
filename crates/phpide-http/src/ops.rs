@@ -199,6 +199,116 @@ pub fn rename_collection(c: &Collection, name: &str) -> Result<(), String> {
     phpide_core::fsutil::write_atomic(&path, text.as_bytes()).map_err(msg)
 }
 
+/// Replaces the collection's own headers, auth and variables (what its
+/// requests inherit).
+pub fn set_collection_defaults(
+    c: &Collection,
+    defaults: &crate::model::Defaults,
+) -> Result<(), String> {
+    let (path, text) = match c.format {
+        Format::Yaml => {
+            let path = c.root.join("opencollection.yml");
+            let mut doc = yaml::parse(&fs::read_to_string(&path).map_err(msg)?).map_err(msg)?;
+            let old = yaml_map::read_collection(&doc);
+            let new = CollectionRoot {
+                defaults: defaults.clone(),
+                ..old.clone()
+            };
+            yaml_map::write_collection(&mut doc, &old, &new);
+            (path, yaml::emit(&doc))
+        }
+        Format::Bru => {
+            let path = c.root.join("collection.bru");
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let mut doc = crate::bru::BruDoc::parse(&text).map_err(msg)?;
+            let old = crate::bru_map::read_defaults(&doc);
+            crate::bru_map::write_defaults(&mut doc, &old, defaults);
+            (path, doc.render())
+        }
+    };
+    phpide_core::fsutil::write_atomic(&path, text.as_bytes()).map_err(msg)
+}
+
+/// Replaces a folder's own headers, auth and variables.
+pub fn set_folder_defaults(
+    c: &Collection,
+    dir: &Path,
+    defaults: &crate::model::Defaults,
+) -> Result<(), String> {
+    let file = dir.join(c.format.folder_file());
+    let mut folder = if file.is_file() {
+        File::<Folder>::open(c.format, &file).map_err(msg)?
+    } else {
+        File::new(
+            c.format,
+            Folder {
+                name: dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                ..Folder::default()
+            },
+        )
+    };
+    folder.value.defaults = defaults.clone();
+    folder.save(&file).map_err(msg).map(|_| ())
+}
+
+/// Adds an empty environment (`environments/<name>.<ext>`).
+pub fn create_environment(c: &Collection, name: &str) -> Result<PathBuf, String> {
+    let name = checked(name)?;
+    let dir = c.root.join("environments");
+    let path = dir.join(format!("{}.{}", file_name_for(name), c.format.ext()));
+    if path.exists() || c.environments.iter().any(|(n, _)| n == name) {
+        return Err(format!("The environment \"{name}\" already exists"));
+    }
+    fs::create_dir_all(&dir).map_err(msg)?;
+    File::new(
+        c.format,
+        crate::model::Environment {
+            name: name.to_string(),
+            ..crate::model::Environment::default()
+        },
+    )
+    .save(&path)
+    .map_err(msg)?;
+    Ok(path)
+}
+
+/// Writes an environment's variables (and color), keeping the rest of the
+/// file.
+pub fn save_environment(
+    c: &Collection,
+    path: &Path,
+    environment: &crate::model::Environment,
+) -> Result<(), String> {
+    let mut file = File::<crate::model::Environment>::open(c.format, path).map_err(msg)?;
+    let name = file.value.name.clone();
+    file.value = environment.clone();
+    file.value.name = name;
+    // Secret values never go to the file (D18).
+    for var in file.value.vars.iter_mut().filter(|v| v.secret) {
+        var.value.clear();
+    }
+    file.save(path).map_err(msg).map(|_| ())
+}
+
+/// Renames an environment (its file, and its name in a YAML file).
+pub fn rename_environment(c: &Collection, path: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = checked(name)?;
+    let target = path.with_file_name(format!("{}.{}", file_name_for(name), c.format.ext()));
+    if taken(path, &target) {
+        return Err(format!("The environment \"{name}\" already exists"));
+    }
+    let mut file = File::<crate::model::Environment>::open(c.format, path).map_err(msg)?;
+    if target != path {
+        fs::rename(path, &target).map_err(msg)?;
+    }
+    file.value.name = name.to_string();
+    file.save(&target).map_err(msg)?;
+    Ok(target)
+}
+
 /// Moves the folder or request at `path` one place up or down among its
 /// siblings of the same kind, numbering their `seq` from 1 as Bruno does
 /// (only files whose `seq` changes are written). Returns whether it moved.

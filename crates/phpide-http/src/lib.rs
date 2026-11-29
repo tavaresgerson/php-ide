@@ -9,12 +9,28 @@
 //! - [`collection`]: collections on disk, their tree, and files that save
 //!   only what changed.
 //! - [`ops`]: finding collections in a project, adding, renaming and
-//!   reordering folders and requests.
+//!   reordering folders, requests and environments.
+//! - [`vars`], [`secrets`] and [`prepare`]: variables by Bruno's
+//!   precedence, secret values kept out of Git, and a request turned into
+//!   the bytes to send; [`oauth2`] gets the tokens.
+//! - [`client`] and [`cookies`]: the HTTP transport.
+//! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in.
+//! - [`testing`]: an HTTP server for tests.
 
 pub mod bru;
 pub mod bru_map;
+pub mod client;
 pub mod collection;
+pub mod convert;
+pub mod cookies;
 pub mod model;
+pub mod oauth2;
 pub mod ops;
+pub mod postman;
+pub mod prepare;
+pub mod secrets;
+#[doc(hidden)]
+pub mod testing;
+pub mod vars;
 pub mod yaml;
 pub mod yaml_map;

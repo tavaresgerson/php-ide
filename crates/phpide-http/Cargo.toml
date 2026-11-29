@@ -3,9 +3,20 @@ name = "phpide-http"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "HTTP Client: Bruno collections (.bru and OpenCollection YAML), requests and environments"
+description = "HTTP Client: Bruno collections (.bru and OpenCollection YAML), the HTTP transport, environments, OAuth 2, cURL and Postman"
 
 [dependencies]
 phpide-core = { path = "../phpide-core" }
 serde_json = "1"
 yaml-rust2 = { version = "0.13", default-features = false }
+# The transport (19.4): rustls with ring and the system's roots, as the
+# database drivers; gzip/deflate; URLs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+flate2 = "1"
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+# PKCE (S256) and random values ($guid, boundaries, OAuth 2 state).
+sha2 = "0.10"
+getrandom = "0.3"
