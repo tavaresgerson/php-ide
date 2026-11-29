@@ -1,0 +1,1875 @@
+=== string-0
+value: ""
+list:
+  - ""
+nested:
+  deeper:
+    v: ""
+
+items:
+  - name: ""
+    value: ""
+
+=== string-1
+value: " "
+list:
+  - " "
+nested:
+  deeper:
+    v: " "
+
+items:
+  - name: " "
+    value: " "
+
+=== string-2
+value: plain
+list:
+  - plain
+nested:
+  deeper:
+    v: plain
+
+items:
+  - name: plain
+    value: plain
+
+=== string-3
+value: with space
+list:
+  - with space
+nested:
+  deeper:
+    v: with space
+
+items:
+  - name: with space
+    value: with space
+
+=== string-4
+value: "trailing space "
+list:
+  - "trailing space "
+nested:
+  deeper:
+    v: "trailing space "
+
+items:
+  - name: "trailing space "
+    value: "trailing space "
+
+=== string-5
+value: " leading space"
+list:
+  - " leading space"
+nested:
+  deeper:
+    v: " leading space"
+
+items:
+  - name: " leading space"
+    value: " leading space"
+
+=== string-6
+value: "a: b"
+list:
+  - "a: b"
+nested:
+  deeper:
+    v: "a: b"
+
+items:
+  - name: "a: b"
+    value: "a: b"
+
+=== string-7
+value: a:b
+list:
+  - a:b
+nested:
+  deeper:
+    v: a:b
+
+items:
+  - name: a:b
+    value: a:b
+
+=== string-8
+value: "a #b"
+list:
+  - "a #b"
+nested:
+  deeper:
+    v: "a #b"
+
+items:
+  - name: "a #b"
+    value: "a #b"
+
+=== string-9
+value: a#b
+list:
+  - a#b
+nested:
+  deeper:
+    v: a#b
+
+items:
+  - name: a#b
+    value: a#b
+
+=== string-10
+value: "#comment"
+list:
+  - "#comment"
+nested:
+  deeper:
+    v: "#comment"
+
+items:
+  - name: "#comment"
+    value: "#comment"
+
+=== string-11
+value: "{{baseUrl}}/users"
+list:
+  - "{{baseUrl}}/users"
+nested:
+  deeper:
+    v: "{{baseUrl}}/users"
+
+items:
+  - name: "{{baseUrl}}/users"
+    value: "{{baseUrl}}/users"
+
+=== string-12
+value: https://example.com/a?b=c&d={{e}}
+list:
+  - https://example.com/a?b=c&d={{e}}
+nested:
+  deeper:
+    v: https://example.com/a?b=c&d={{e}}
+
+items:
+  - name: https://example.com/a?b=c&d={{e}}
+    value: https://example.com/a?b=c&d={{e}}
+
+=== string-13
+value: Bearer {{token}}
+list:
+  - Bearer {{token}}
+nested:
+  deeper:
+    v: Bearer {{token}}
+
+items:
+  - name: Bearer {{token}}
+    value: Bearer {{token}}
+
+=== string-14
+value: "-"
+list:
+  - "-"
+nested:
+  deeper:
+    v: "-"
+
+items:
+  - name: "-"
+    value: "-"
+
+=== string-15
+value: "- item"
+list:
+  - "- item"
+nested:
+  deeper:
+    v: "- item"
+
+items:
+  - name: "- item"
+    value: "- item"
+
+=== string-16
+value: -x
+list:
+  - -x
+nested:
+  deeper:
+    v: -x
+
+items:
+  - name: -x
+    value: -x
+
+=== string-17
+value: "?"
+list:
+  - "?"
+nested:
+  deeper:
+    v: "?"
+
+items:
+  - name: "?"
+    value: "?"
+
+=== string-18
+value: "? x"
+list:
+  - "? x"
+nested:
+  deeper:
+    v: "? x"
+
+items:
+  - name: "? x"
+    value: "? x"
+
+=== string-19
+value: ":"
+list:
+  - ":"
+nested:
+  deeper:
+    v: ":"
+
+items:
+  - name: ":"
+    value: ":"
+
+=== string-20
+value: "a:"
+list:
+  - "a:"
+nested:
+  deeper:
+    v: "a:"
+
+items:
+  - name: "a:"
+    value: "a:"
+
+=== string-21
+value: "true"
+list:
+  - "true"
+nested:
+  deeper:
+    v: "true"
+
+items:
+  - name: "true"
+    value: "true"
+
+=== string-22
+value: "false"
+list:
+  - "false"
+nested:
+  deeper:
+    v: "false"
+
+items:
+  - name: "false"
+    value: "false"
+
+=== string-23
+value: "True"
+list:
+  - "True"
+nested:
+  deeper:
+    v: "True"
+
+items:
+  - name: "True"
+    value: "True"
+
+=== string-24
+value: "TRUE"
+list:
+  - "TRUE"
+nested:
+  deeper:
+    v: "TRUE"
+
+items:
+  - name: "TRUE"
+    value: "TRUE"
+
+=== string-25
+value: yes
+list:
+  - yes
+nested:
+  deeper:
+    v: yes
+
+items:
+  - name: yes
+    value: yes
+
+=== string-26
+value: no
+list:
+  - no
+nested:
+  deeper:
+    v: no
+
+items:
+  - name: no
+    value: no
+
+=== string-27
+value: on
+list:
+  - on
+nested:
+  deeper:
+    v: on
+
+items:
+  - name: on
+    value: on
+
+=== string-28
+value: "null"
+list:
+  - "null"
+nested:
+  deeper:
+    v: "null"
+
+items:
+  - name: "null"
+    value: "null"
+
+=== string-29
+value: "Null"
+list:
+  - "Null"
+nested:
+  deeper:
+    v: "Null"
+
+items:
+  - name: "Null"
+    value: "Null"
+
+=== string-30
+value: "~"
+list:
+  - "~"
+nested:
+  deeper:
+    v: "~"
+
+items:
+  - name: "~"
+    value: "~"
+
+=== string-31
+value: "0"
+list:
+  - "0"
+nested:
+  deeper:
+    v: "0"
+
+items:
+  - name: "0"
+    value: "0"
+
+=== string-32
+value: "42"
+list:
+  - "42"
+nested:
+  deeper:
+    v: "42"
+
+items:
+  - name: "42"
+    value: "42"
+
+=== string-33
+value: "-7"
+list:
+  - "-7"
+nested:
+  deeper:
+    v: "-7"
+
+items:
+  - name: "-7"
+    value: "-7"
+
+=== string-34
+value: "+3"
+list:
+  - "+3"
+nested:
+  deeper:
+    v: "+3"
+
+items:
+  - name: "+3"
+    value: "+3"
+
+=== string-35
+value: "007"
+list:
+  - "007"
+nested:
+  deeper:
+    v: "007"
+
+items:
+  - name: "007"
+    value: "007"
+
+=== string-36
+value: "0x1F"
+list:
+  - "0x1F"
+nested:
+  deeper:
+    v: "0x1F"
+
+items:
+  - name: "0x1F"
+    value: "0x1F"
+
+=== string-37
+value: "0o17"
+list:
+  - "0o17"
+nested:
+  deeper:
+    v: "0o17"
+
+items:
+  - name: "0o17"
+    value: "0o17"
+
+=== string-38
+value: "1.5"
+list:
+  - "1.5"
+nested:
+  deeper:
+    v: "1.5"
+
+items:
+  - name: "1.5"
+    value: "1.5"
+
+=== string-39
+value: ".5"
+list:
+  - ".5"
+nested:
+  deeper:
+    v: ".5"
+
+items:
+  - name: ".5"
+    value: ".5"
+
+=== string-40
+value: "1."
+list:
+  - "1."
+nested:
+  deeper:
+    v: "1."
+
+items:
+  - name: "1."
+    value: "1."
+
+=== string-41
+value: "1e3"
+list:
+  - "1e3"
+nested:
+  deeper:
+    v: "1e3"
+
+items:
+  - name: "1e3"
+    value: "1e3"
+
+=== string-42
+value: 1.0.0
+list:
+  - 1.0.0
+nested:
+  deeper:
+    v: 1.0.0
+
+items:
+  - name: 1.0.0
+    value: 1.0.0
+
+=== string-43
+value: ".inf"
+list:
+  - ".inf"
+nested:
+  deeper:
+    v: ".inf"
+
+items:
+  - name: ".inf"
+    value: ".inf"
+
+=== string-44
+value: ".nan"
+list:
+  - ".nan"
+nested:
+  deeper:
+    v: ".nan"
+
+items:
+  - name: ".nan"
+    value: ".nan"
+
+=== string-45
+value: NaN
+list:
+  - NaN
+nested:
+  deeper:
+    v: NaN
+
+items:
+  - name: NaN
+    value: NaN
+
+=== string-46
+value: inf
+list:
+  - inf
+nested:
+  deeper:
+    v: inf
+
+items:
+  - name: inf
+    value: inf
+
+=== string-47
+value: 2020-01-01
+list:
+  - 2020-01-01
+nested:
+  deeper:
+    v: 2020-01-01
+
+items:
+  - name: 2020-01-01
+    value: 2020-01-01
+
+=== string-48
+value: 12:30
+list:
+  - 12:30
+nested:
+  deeper:
+    v: 12:30
+
+items:
+  - name: 12:30
+    value: 12:30
+
+=== string-49
+value: it's
+list:
+  - it's
+nested:
+  deeper:
+    v: it's
+
+items:
+  - name: it's
+    value: it's
+
+=== string-50
+value: say "hi"
+list:
+  - say "hi"
+nested:
+  deeper:
+    v: say "hi"
+
+items:
+  - name: say "hi"
+    value: say "hi"
+
+=== string-51
+value: both ' and "
+list:
+  - both ' and "
+nested:
+  deeper:
+    v: both ' and "
+
+items:
+  - name: both ' and "
+    value: both ' and "
+
+=== string-52
+value: "[a]"
+list:
+  - "[a]"
+nested:
+  deeper:
+    v: "[a]"
+
+items:
+  - name: "[a]"
+    value: "[a]"
+
+=== string-53
+value: a [b]
+list:
+  - a [b]
+nested:
+  deeper:
+    v: a [b]
+
+items:
+  - name: a [b]
+    value: a [b]
+
+=== string-54
+value: "{a}"
+list:
+  - "{a}"
+nested:
+  deeper:
+    v: "{a}"
+
+items:
+  - name: "{a}"
+    value: "{a}"
+
+=== string-55
+value: a, b
+list:
+  - a, b
+nested:
+  deeper:
+    v: a, b
+
+items:
+  - name: a, b
+    value: a, b
+
+=== string-56
+value: "*ref"
+list:
+  - "*ref"
+nested:
+  deeper:
+    v: "*ref"
+
+items:
+  - name: "*ref"
+    value: "*ref"
+
+=== string-57
+value: "&anchor"
+list:
+  - "&anchor"
+nested:
+  deeper:
+    v: "&anchor"
+
+items:
+  - name: "&anchor"
+    value: "&anchor"
+
+=== string-58
+value: "!tag"
+list:
+  - "!tag"
+nested:
+  deeper:
+    v: "!tag"
+
+items:
+  - name: "!tag"
+    value: "!tag"
+
+=== string-59
+value: "|pipe"
+list:
+  - "|pipe"
+nested:
+  deeper:
+    v: "|pipe"
+
+items:
+  - name: "|pipe"
+    value: "|pipe"
+
+=== string-60
+value: ">gt"
+list:
+  - ">gt"
+nested:
+  deeper:
+    v: ">gt"
+
+items:
+  - name: ">gt"
+    value: ">gt"
+
+=== string-61
+value: "%pct"
+list:
+  - "%pct"
+nested:
+  deeper:
+    v: "%pct"
+
+items:
+  - name: "%pct"
+    value: "%pct"
+
+=== string-62
+value: "@at"
+list:
+  - "@at"
+nested:
+  deeper:
+    v: "@at"
+
+items:
+  - name: "@at"
+    value: "@at"
+
+=== string-63
+value: "`tick"
+list:
+  - "`tick"
+nested:
+  deeper:
+    v: "`tick"
+
+items:
+  - name: "`tick"
+    value: "`tick"
+
+=== string-64
+value: "'quoted'"
+list:
+  - "'quoted'"
+nested:
+  deeper:
+    v: "'quoted'"
+
+items:
+  - name: "'quoted'"
+    value: "'quoted'"
+
+=== string-65
+value: '"dq"'
+list:
+  - '"dq"'
+nested:
+  deeper:
+    v: '"dq"'
+
+items:
+  - name: '"dq"'
+    value: '"dq"'
+
+=== string-66
+value: ---
+list:
+  - ---
+nested:
+  deeper:
+    v: ---
+
+items:
+  - name: ---
+    value: ---
+
+=== string-67
+value: --- x
+list:
+  - --- x
+nested:
+  deeper:
+    v: --- x
+
+items:
+  - name: --- x
+    value: --- x
+
+=== string-68
+value: ...
+list:
+  - ...
+nested:
+  deeper:
+    v: ...
+
+items:
+  - name: ...
+    value: ...
+
+=== string-69
+value: a	b
+list:
+  - a	b
+nested:
+  deeper:
+    v: a	b
+
+items:
+  - name: a	b
+    value: a	b
+
+=== string-70
+value: "\ttab"
+list:
+  - "\ttab"
+nested:
+  deeper:
+    v: "\ttab"
+
+items:
+  - name: "\ttab"
+    value: "\ttab"
+
+=== string-71
+value: "tab\t"
+list:
+  - "tab\t"
+nested:
+  deeper:
+    v: "tab\t"
+
+items:
+  - name: "tab\t"
+    value: "tab\t"
+
+=== string-72
+value: ç é ü 漢字
+list:
+  - ç é ü 漢字
+nested:
+  deeper:
+    v: ç é ü 漢字
+
+items:
+  - name: ç é ü 漢字
+    value: ç é ü 漢字
+
+=== string-73
+value: emoji 🙂
+list:
+  - emoji 🙂
+nested:
+  deeper:
+    v: emoji 🙂
+
+items:
+  - name: emoji 🙂
+    value: emoji 🙂
+
+=== string-74
+value: "bell\a"
+list:
+  - "bell\a"
+nested:
+  deeper:
+    v: "bell\a"
+
+items:
+  - name: "bell\a"
+    value: "bell\a"
+
+=== string-75
+value: "nul\0"
+list:
+  - "nul\0"
+nested:
+  deeper:
+    v: "nul\0"
+
+items:
+  - name: "nul\0"
+    value: "nul\0"
+
+=== string-76
+value: "del"
+list:
+  - "del"
+nested:
+  deeper:
+    v: "del"
+
+items:
+  - name: "del"
+    value: "del"
+
+=== string-77
+value: |-
+  line1
+  line2
+list:
+  - |-
+    line1
+    line2
+nested:
+  deeper:
+    v: |-
+      line1
+      line2
+
+items:
+  - name: |-
+      line1
+      line2
+    value: |-
+      line1
+      line2
+
+=== string-78
+value: |
+  line1
+  line2
+list:
+  - |
+    line1
+    line2
+nested:
+  deeper:
+    v: |
+      line1
+      line2
+
+items:
+  - name: |
+      line1
+      line2
+    value: |
+      line1
+      line2
+
+=== string-79
+value: |+
+  line1
+  line2
+
+list:
+  - |+
+    line1
+    line2
+
+nested:
+  deeper:
+    v: |+
+      line1
+      line2
+
+items:
+  - name: |+
+      line1
+      line2
+
+    value: |+
+      line1
+      line2
+
+
+=== string-80
+value: |-
+  
+  leading nl
+list:
+  - |-
+    
+    leading nl
+nested:
+  deeper:
+    v: |-
+      
+      leading nl
+
+items:
+  - name: |-
+      
+      leading nl
+    value: |-
+      
+      leading nl
+
+=== string-81
+value: |
+  trailing nl
+list:
+  - |
+    trailing nl
+nested:
+  deeper:
+    v: |
+      trailing nl
+
+items:
+  - name: |
+      trailing nl
+    value: |
+      trailing nl
+
+=== string-82
+value: |-
+  a
+
+  b
+list:
+  - |-
+    a
+
+    b
+nested:
+  deeper:
+    v: |-
+      a
+
+      b
+
+items:
+  - name: |-
+      a
+
+      b
+    value: |-
+      a
+
+      b
+
+=== string-83
+value: |2-
+    indented
+  next
+list:
+  - |2-
+      indented
+    next
+nested:
+  deeper:
+    v: |2-
+        indented
+      next
+
+items:
+  - name: |2-
+        indented
+      next
+    value: |2-
+        indented
+      next
+
+=== string-84
+value: |-
+  x
+    indented
+list:
+  - |-
+    x
+      indented
+nested:
+  deeper:
+    v: |-
+      x
+        indented
+
+items:
+  - name: |-
+      x
+        indented
+    value: |-
+      x
+        indented
+
+=== string-85
+value: |-
+  x 
+  y
+list:
+  - |-
+    x 
+    y
+nested:
+  deeper:
+    v: |-
+      x 
+      y
+
+items:
+  - name: |-
+      x 
+      y
+    value: |-
+      x 
+      y
+
+=== string-86
+value: |-
+  x
+   y
+list:
+  - |-
+    x
+     y
+nested:
+  deeper:
+    v: |-
+      x
+       y
+
+items:
+  - name: |-
+      x
+       y
+    value: |-
+      x
+       y
+
+=== string-87
+value: |
+  only
+list:
+  - |
+    only
+nested:
+  deeper:
+    v: |
+      only
+
+items:
+  - name: |
+      only
+    value: |
+      only
+
+=== string-88
+value: |+
+  
+list:
+  - |+
+    
+nested:
+  deeper:
+    v: |+
+      
+items:
+  - name: |+
+      
+    value: |+
+      
+
+=== string-89
+value: |+
+  
+
+list:
+  - |+
+    
+
+nested:
+  deeper:
+    v: |+
+      
+
+items:
+  - name: |+
+      
+
+    value: |+
+      
+
+
+=== string-90
+value: |-
+  json {
+    "a": 1
+  }
+list:
+  - |-
+    json {
+      "a": 1
+    }
+nested:
+  deeper:
+    v: |-
+      json {
+        "a": 1
+      }
+
+items:
+  - name: |-
+      json {
+        "a": 1
+      }
+    value: |-
+      json {
+        "a": 1
+      }
+
+=== string-91
+value: |
+  const a = 1;
+  if (a) {
+    console.log("x: y");
+  }
+list:
+  - |
+    const a = 1;
+    if (a) {
+      console.log("x: y");
+    }
+nested:
+  deeper:
+    v: |
+      const a = 1;
+      if (a) {
+        console.log("x: y");
+      }
+
+items:
+  - name: |
+      const a = 1;
+      if (a) {
+        console.log("x: y");
+      }
+    value: |
+      const a = 1;
+      if (a) {
+        console.log("x: y");
+      }
+
+=== string-92
+value: |-
+  ---
+  front
+list:
+  - |-
+    ---
+    front
+nested:
+  deeper:
+    v: |-
+      ---
+      front
+
+items:
+  - name: |-
+      ---
+      front
+    value: |-
+      ---
+      front
+
+=== string-93
+value: |-
+  a
+  ---
+  b
+list:
+  - |-
+    a
+    ---
+    b
+nested:
+  deeper:
+    v: |-
+      a
+      ---
+      b
+
+items:
+  - name: |-
+      a
+      ---
+      b
+    value: |-
+      a
+      ---
+      b
+
+=== string-94
+value: |-
+  a
+  ...
+  b
+list:
+  - |-
+    a
+    ...
+    b
+nested:
+  deeper:
+    v: |-
+      a
+      ...
+      b
+
+items:
+  - name: |-
+      a
+      ...
+      b
+    value: |-
+      a
+      ...
+      b
+
+=== string-95
+value: |-
+  #!/bin/sh
+  echo
+list:
+  - |-
+    #!/bin/sh
+    echo
+nested:
+  deeper:
+    v: |-
+      #!/bin/sh
+      echo
+
+items:
+  - name: |-
+      #!/bin/sh
+      echo
+    value: |-
+      #!/bin/sh
+      echo
+
+=== string-96
+value: \back\slash
+list:
+  - \back\slash
+nested:
+  deeper:
+    v: \back\slash
+
+items:
+  - name: \back\slash
+    value: \back\slash
+
+=== string-97
+value: a\nb
+list:
+  - a\nb
+nested:
+  deeper:
+    v: a\nb
+
+items:
+  - name: a\nb
+    value: a\nb
+
+=== string-98
+value: C:\path
+list:
+  - C:\path
+nested:
+  deeper:
+    v: C:\path
+
+items:
+  - name: C:\path
+    value: C:\path
+
+=== string-99
+value: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+list:
+  - xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+nested:
+  deeper:
+    v: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+items:
+  - name: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    value: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+=== string-100
+value: long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words
+list:
+  - long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words
+nested:
+  deeper:
+    v: long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words
+
+items:
+  - name: long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words
+    value: long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words long words
+
+=== string-101
+value:  sep
+list:
+  -  sep
+nested:
+  deeper:
+    v:  sep
+
+items:
+  - name:  sep
+    value:  sep
+
+=== string-102
+value: nbsp x
+list:
+  - nbsp x
+nested:
+  deeper:
+    v: nbsp x
+
+items:
+  - name: nbsp x
+    value: nbsp x
+
+=== string-103
+value: zero​width
+list:
+  - zero​width
+nested:
+  deeper:
+    v: zero​width
+
+items:
+  - name: zero​width
+    value: zero​width
+
+=== key-1
+" ": v
+
+=== key-2
+plain: v
+
+=== key-3
+with space: v
+
+=== key-4
+"trailing space ": v
+
+=== key-5
+" leading space": v
+
+=== key-6
+"a: b": v
+
+=== key-7
+a:b: v
+
+=== key-8
+"a #b": v
+
+=== key-9
+a#b: v
+
+=== key-10
+"#comment": v
+
+=== key-11
+"{{baseUrl}}/users": v
+
+=== key-12
+https://example.com/a?b=c&d={{e}}: v
+
+=== key-13
+Bearer {{token}}: v
+
+=== key-14
+"-": v
+
+=== key-15
+"- item": v
+
+=== key-16
+-x: v
+
+=== key-17
+"?": v
+
+=== key-18
+"? x": v
+
+=== key-19
+":": v
+
+=== key-20
+"a:": v
+
+=== key-21
+"true": v
+
+=== key-22
+"false": v
+
+=== key-23
+"True": v
+
+=== key-24
+"TRUE": v
+
+=== key-25
+yes: v
+
+=== key-26
+no: v
+
+=== key-27
+on: v
+
+=== key-28
+"null": v
+
+=== key-29
+"Null": v
+
+=== key-30
+"~": v
+
+=== key-31
+"0": v
+
+=== key-32
+"42": v
+
+=== key-33
+"-7": v
+
+=== key-34
+"+3": v
+
+=== key-35
+"007": v
+
+=== key-36
+"0x1F": v
+
+=== key-37
+"0o17": v
+
+=== key-38
+"1.5": v
+
+=== key-39
+".5": v
+
+=== key-40
+"1.": v
+
+=== key-41
+"1e3": v
+
+=== key-42
+1.0.0: v
+
+=== key-43
+".inf": v
+
+=== key-44
+".nan": v
+
+=== key-45
+NaN: v
+
+=== key-46
+inf: v
+
+=== key-47
+2020-01-01: v
+
+=== key-48
+12:30: v
+
+=== key-49
+it's: v
+
+=== key-50
+say "hi": v
+
+=== key-51
+both ' and ": v
+
+=== key-52
+"[a]": v
+
+=== key-53
+a [b]: v
+
+=== key-54
+"{a}": v
+
+=== key-55
+a, b: v
+
+=== key-56
+"*ref": v
+
+=== key-57
+"&anchor": v
+
+=== key-58
+"!tag": v
+
+=== key-59
+"|pipe": v
+
+=== scalars
+int: 1
+neg: -3
+zero: 0
+float: 1.5
+big: 12345678901
+t: true
+f: false
+nul: null
+empty: ""
+emptyList: []
+emptyMap: {}
+
+=== nested-lists
+a:
+  - - 1
+    - 2
+  - []
+  - - x: 1
+  - y: []
+b:
+  - c:
+      - d: e
+
+=== list-of-maps-with-multiline
+runtime:
+  scripts:
+    - type: before-request
+      code: |-
+        const a = 1;
+        console.log(a);
+    - type: tests
+      code: |
+        test("x", () => {
+          expect(res.status).to.equal(200);
+        });
+
+=== map-in-list-first-collection
+items:
+  - info:
+      name: x
+    http:
+      method: GET
+  - list:
+      - 1
+      - 2
+    after: v
+
+=== request
+info:
+  name: Get Users
+  type: http
+  seq: 1
+  tags:
+    - smoke
+    - regression
+
+http:
+  method: POST
+  url: "{{baseUrl}}/users/:id?page=1"
+  headers:
+    - name: Content-Type
+      value: application/json
+    - name: Authorization
+      value: Bearer {{token}}
+      disabled: true
+    - name: X-Desc
+      value: v
+      description: "A header: with a colon"
+  params:
+    - name: page
+      value: "1"
+      type: query
+    - name: id
+      value: "42"
+      type: path
+  body:
+    type: json
+    data: |-
+      {
+        "name": "John",
+        "age": 30
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+runtime:
+  variables:
+    - name: userId
+      value: "1"
+    - name: off
+      value: x
+      disabled: true
+  scripts:
+    - type: before-request
+      code: req.setHeader('x', 'y');
+    - type: after-response
+      code: |
+        bru.setVar("token", res.body.token);
+    - type: tests
+      code: |-
+        test("ok", function () {
+          expect(res.status).to.equal(200);
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.name
+      operator: isString
+    - expression: res.body.items
+      operator: length
+      value: "3"
+      disabled: true
+  actions:
+    - type: set-variable
+      phase: after-response
+      selector:
+        expression: res.body.token
+        method: jsonq
+      variable:
+        name: token
+        scope: runtime
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |
+  # Users
+
+  Lists the users.
+
+=== request-forms
+info:
+  name: Forms
+  type: http
+  seq: 2
+
+http:
+  method: PUT
+  url: https://httpbin.org/anything
+  body:
+    type: multipart-form
+    data:
+      - name: file
+        type: file
+        value:
+          - a.png
+          - b.png
+        contentType: image/png
+      - name: text
+        type: text
+        value: hello
+      - name: empty
+        type: file
+        value: []
+  auth: inherit
+
+settings:
+  encodeUrl: false
+  timeout: 3000
+  followRedirects: false
+  maxRedirects: 0
+  forwardAuthorizationHeader: true
+
+=== request-oauth2
+info:
+  name: OAuth
+  type: http
+  seq: 3
+
+http:
+  method: GET
+  url: "{{host}}/me"
+  auth:
+    type: oauth2
+    flow: client_credentials
+    accessTokenUrl: "{{host}}/token"
+    credentials:
+      clientId: id
+      clientSecret: "{{secret}}"
+      placement: basic_auth_header
+    scope: read write
+    tokenConfig:
+      id: credentials
+      placement:
+        header: Bearer
+      source: access_token
+    settings:
+      autoFetchToken: true
+      autoRefreshToken: false
+
+=== collection
+opencollection: 1.0.0
+
+info:
+  name: My API
+
+request:
+  headers:
+    - name: X-App
+      value: phpide
+  auth:
+    type: basic
+    username: u
+    password: "{{pass}}"
+
+docs:
+  content: |
+    Docs
+  type: text/markdown
+bundled: false
+extensions: {}
+
+=== environment
+name: Local
+color: "#ff0000"
+variables:
+  - name: host
+    value: http://localhost:8080
+  - secret: true
+    name: token
+  - name: n
+    value:
+      type: number
+      data: "5"
+
+=== folder
+info:
+  name: Users
+  type: folder
+  seq: 1
+
+request:
+  scripts:
+    - type: before-request
+      code: x
+

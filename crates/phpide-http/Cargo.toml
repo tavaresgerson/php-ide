@@ -1,0 +1,11 @@
+[package]
+name = "phpide-http"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "HTTP Client: Bruno collections (.bru and OpenCollection YAML), requests and environments"
+
+[dependencies]
+phpide-core = { path = "../phpide-core" }
+serde_json = "1"
+yaml-rust2 = { version = "0.13", default-features = false }
