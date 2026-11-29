@@ -589,7 +589,9 @@ fn console_gate(url: &str, long_query: &str) {
     h.run_steps(3);
 
     // Open Console from the explorer's toolbar.
-    h.get_by_label("console gate").click();
+    // The explorer's row (a label with the same text can show up too).
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "console gate")
+        .click();
     h.run_steps(2);
     click(&mut h, "Open Console");
     step_until(&mut h, "the console tab", |h| {
@@ -741,7 +743,9 @@ fn console_gate(url: &str, long_query: &str) {
     assert_eq!(count(url, "SELECT count(*) FROM gate_orders"), "3");
 
     // Close All Tabs asks too; Commit, then every tab closes.
-    h.get_by_label("console gate").click();
+    // The explorer's row (a label with the same text can show up too).
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "console gate")
+        .click();
     h.run_steps(2);
     click(&mut h, "Open Console");
     step_until(&mut h, "the console again", |h| {

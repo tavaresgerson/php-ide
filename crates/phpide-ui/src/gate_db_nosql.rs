@@ -65,6 +65,13 @@ fn connect(h: &mut Harness<'static, PhpIdeApp>, root: &Path, url: &str, name: &s
     id
 }
 
+/// A row of the tree with this label is shown (other text may match too).
+fn shown(h: &Harness<'static, PhpIdeApp>, label: &str) -> bool {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+        .next()
+        .is_some()
+}
+
 fn act(h: &mut Harness<'static, PhpIdeApp>, action: ExplorerAction) {
     let ctx = h.ctx.clone();
     crate::database::apply_explorer(h.state_mut(), &ctx, action);
@@ -176,7 +183,7 @@ fn redis_gate(base: &str) {
     let db = REDIS_DB.to_string();
 
     // The explorer: the database, its keys grouped by ':'.
-    assert!(h.query_by_label(&format!("db{REDIS_DB}")).is_some());
+    assert!(shown(&h, &format!("db{REDIS_DB}")));
     act(
         &mut h,
         ExplorerAction::Toggle(Node::NosqlDb(id.clone(), db.clone())),
@@ -188,9 +195,9 @@ fn redis_gate(base: &str) {
         &mut h,
         ExplorerAction::Toggle(Node::KeyFolder(id.clone(), db.clone(), b"user:".to_vec())),
     );
-    assert!(h.query_by_label("user").is_some(), "the user: folder");
-    assert!(h.query_by_label("1").is_some(), "user:1 under it");
-    assert!(h.query_by_label("queue").is_some());
+    assert!(shown(&h, "user"), "the user: folder");
+    assert!(shown(&h, "1"), "user:1 under it");
+    assert!(shown(&h, "queue"));
 
     // A list: a new item added in its tab.
     nosql(
@@ -432,10 +439,8 @@ fn mongo_gate(base: &str) {
         &mut h,
         ExplorerAction::Toggle(Node::Collection(id.clone(), db.clone(), "orders".into())),
     );
-    step_until(&mut h, "the indexes", |h| {
-        h.query_by_label("status_1").is_some()
-    });
-    assert!(h.query_by_label("paid_orders").is_some());
+    step_until(&mut h, "the indexes", |h| shown(h, "status_1"));
+    assert!(shown(&h, "paid_orders"));
 
     // Find with a filter, the count and the plan.
     nosql(
