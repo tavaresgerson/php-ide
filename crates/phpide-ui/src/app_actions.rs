@@ -87,7 +87,11 @@ impl PhpIdeApp {
                     self.stop_execution();
                 }
             }
-            Command::ExecuteSql => self.execute_sql(),
+            Command::ExecuteSql => match crate::http_client::front(self) {
+                // Ctrl+Enter sends the request in front.
+                Some(index) => crate::http_client::send_tab(self, index),
+                None => self.execute_sql(),
+            },
             Command::ExplainPlan => self.explain_sql(false),
             Command::ExplainAnalyze => self.explain_sql(true),
             Command::ToggleBreakpoint => {
@@ -101,7 +105,10 @@ impl PhpIdeApp {
                     self.toggle_breakpoint();
                 }
             }
-            Command::Save => self.save_active(),
+            Command::Save => match crate::http_client::front(self) {
+                Some(index) => crate::http_client::save_tab(self, index),
+                None => self.save_active(),
+            },
             Command::NewFile => {
                 self.ws.new_file();
                 // New files use the separator chosen in the settings.
@@ -116,6 +123,8 @@ impl PhpIdeApp {
                     self.db.tabs.request_close(index);
                 } else if let Some(index) = self.diffs.active {
                     self.diffs.close(index);
+                } else if let Some(index) = self.http.tabs.active {
+                    crate::http_client::close_tab(self, index);
                 } else {
                     self.request_close_active();
                 }

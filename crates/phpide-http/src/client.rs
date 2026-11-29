@@ -219,6 +219,16 @@ impl Response {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The cookies the last exchange sets, read from its `Set-Cookie`s.
+    pub fn cookies(&self) -> Vec<crate::cookies::Cookie> {
+        let Ok(url) = Url::parse(&self.url) else {
+            return Vec::new();
+        };
+        self.set_cookies()
+            .filter_map(|h| crate::cookies::parse_set_cookie(&url, h))
+            .collect()
+    }
+
     pub fn content_type(&self) -> &str {
         self.header("content-type").unwrap_or("")
     }

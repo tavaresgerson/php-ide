@@ -131,3 +131,53 @@ pub fn pick_folder(title: &str, start: &Path) -> Picked {
     }
     Picked::Unavailable
 }
+
+/// Result of a native file chooser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickedFile {
+    File(std::path::PathBuf),
+    Cancelled,
+    /// No chooser program on this desktop: type the path.
+    Unavailable,
+}
+
+/// Asks the desktop for a file to open, or (`save`) a file to write
+/// (`zenity` or `kdialog`). Blocks until the dialog closes: run it in a
+/// thread.
+pub fn pick_file(title: &str, start: &Path, save: bool) -> PickedFile {
+    let mut zenity = vec![
+        "--file-selection".to_string(),
+        format!("--title={title}"),
+        format!("--filename={}", start.display()),
+    ];
+    if save {
+        zenity.push("--save".into());
+        zenity.push("--confirm-overwrite".into());
+    }
+    let kdialog = vec![
+        if save {
+            "--getsavefilename".to_string()
+        } else {
+            "--getopenfilename".to_string()
+        },
+        start.display().to_string(),
+        "--title".into(),
+        title.into(),
+    ];
+    for (program, args) in [("zenity", zenity), ("kdialog", kdialog)] {
+        let Ok(output) = Command::new(program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue; // not installed
+        };
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || text.is_empty() {
+            return PickedFile::Cancelled;
+        }
+        return PickedFile::File(std::path::PathBuf::from(text));
+    }
+    PickedFile::Unavailable
+}

@@ -514,6 +514,16 @@ impl PhpIdeApp {
                 .show(ui, |ui| crate::diff_view::show(self, ui));
             return;
         }
+        // So does a request tab (HTTP Client).
+        self.http
+            .tabs
+            .follow_editor(self.ws.active_buffer().map(|b| b.id));
+        if crate::http_client::front(self).is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(editor_bg))
+                .show(ui, |ui| crate::http_client::request_view::show(self, ui));
+            return;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(editor_bg))
             .show(ui, |ui| {

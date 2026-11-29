@@ -16,6 +16,7 @@ pub struct TextInput<'a> {
     clearable: bool,
     width: Option<f32>,
     id_salt: Option<egui::Id>,
+    id: Option<egui::Id>,
     enabled: bool,
     invalid: bool,
     password: bool,
@@ -32,6 +33,7 @@ impl<'a> TextInput<'a> {
             clearable: false,
             width: None,
             id_salt: None,
+            id: None,
             enabled: true,
             invalid: false,
             password: false,
@@ -66,6 +68,14 @@ impl<'a> TextInput<'a> {
 
     pub fn id_salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
         self.id_salt = Some(egui::Id::new(salt));
+        self
+    }
+
+    /// The field's own id, wherever it is drawn: a field drawn elsewhere
+    /// next frame with the same id keeps the keyboard (a table's "add"
+    /// row becoming a row).
+    pub fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
         self
     }
 
@@ -131,7 +141,9 @@ impl<'a> TextInput<'a> {
             .desired_width(inner.width())
             .password(self.password)
             .interactive(enabled);
-        if let Some(id) = self.id_salt {
+        if let Some(id) = self.id {
+            edit = edit.id(id);
+        } else if let Some(id) = self.id_salt {
             edit = edit.id_salt(id);
         }
         let mut response = ui.put(inner, edit);

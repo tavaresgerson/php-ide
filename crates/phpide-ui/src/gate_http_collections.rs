@@ -1,6 +1,5 @@
 //! Gate of Phase 19.2 — HTTP collections in the project — and its review
-//! images. The HTTP Client is behind `experimental` until the Phase 19
-//! gate (D16).
+//! images.
 
 use std::path::Path;
 
@@ -102,6 +101,14 @@ fn value_of(h: &Harness<'static, PhpIdeApp>, label: &str) -> String {
         .value()
         .unwrap_or_default()
         .to_string()
+}
+
+/// Closes the request tabs (their titles are the tree rows' names).
+fn close_requests(h: &mut Harness<'static, PhpIdeApp>) {
+    while !h.state().http.tabs.tabs.is_empty() {
+        crate::http_client::close_tab(h.state_mut(), 0);
+    }
+    h.run_steps(2);
 }
 
 fn names(entries: &[Entry]) -> Vec<String> {
@@ -218,11 +225,12 @@ fn gate_http_collections_through_the_ui() {
         (request.method.as_str(), request.url.as_str(), request.seq),
         ("GET", "{{baseUrl}}/users", Some(1))
     );
-    // A new request opens (in the editor until the request tab, 19.3).
+    // A new request opens in a request tab.
     assert_eq!(
-        h.state().ws.active_buffer().map(|b| b.name()),
-        Some("List users.yml".to_string())
+        h.state().http.tabs.active_tab().map(|t| t.title()),
+        Some("List users".to_string())
     );
+    close_requests(&mut h);
     // The next one goes to the same folder, after it, with POST.
     new_item(&mut h, "Request…");
     fill(&mut h, "Name", "Create user");
@@ -234,6 +242,7 @@ fn gate_http_collections_through_the_ui() {
     let create = users.join("Create user.yml");
     let request = File::<Request>::open(Format::Yaml, &create).unwrap().value;
     assert_eq!((request.method.as_str(), request.seq), ("POST", Some(2)));
+    close_requests(&mut h);
     assert_eq!(value_of(&h, "Create user"), "POST");
 
     // Move Up (Alt+Shift+Up) writes the new order in `seq`.
@@ -255,6 +264,8 @@ fn gate_http_collections_through_the_ui() {
     assert!(h.state().ws.buffers.iter().all(|b| !b.dirty));
 
     // Rename (Shift+F6): the folder and the open tab follow.
+    assert!(crate::http_client::open_request(h.state_mut(), &list));
+    h.run_steps(2);
     row_key(&mut h, "Users", egui::Modifiers::SHIFT, egui::Key::F6);
     assert!(h.query_by_label("Rename Folder").is_some());
     assert_eq!(value_of(&h, "Name"), "Users");
@@ -269,13 +280,14 @@ fn gate_http_collections_through_the_ui() {
     );
     let open: Vec<_> = h
         .state()
-        .ws
-        .buffers
+        .http
+        .tabs
+        .tabs
         .iter()
-        .filter_map(|b| b.path.clone())
+        .map(|t| t.path.clone())
         .collect();
-    assert!(open.contains(&people.join("List users.yml")), "{open:?}");
-    assert!(open.contains(&people.join("Create user.yml")), "{open:?}");
+    assert_eq!(open, [people.join("List users.yml")]);
+    close_requests(&mut h);
     assert!(
         h.query_by_label("List users").is_some(),
         "People stays open"
@@ -345,7 +357,7 @@ fn gate_http_collections_through_the_ui() {
 }
 
 /// Review images of the HTTP Client (`target/snapshots/http-client-*.png`):
-/// `cargo test -p phpide-ui --features experimental -- --ignored http_client_screenshots`.
+/// `cargo test -p phpide-ui -- --ignored http_client_screenshots`.
 #[test]
 #[ignore = "writes review images"]
 fn http_client_screenshots() {

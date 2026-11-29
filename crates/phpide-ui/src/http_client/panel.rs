@@ -1,5 +1,6 @@
 //! The HTTP Client tool window's view: toolbar, collection tree, context
 //! menus, keyboard, the New/Rename dialog and the delete confirmation.
+//! Requests open in request tabs (`request_view`).
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ use crate::PhpIdeApp;
 
 /// Methods offered for a new request.
 pub(crate) const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
-const FORMATS: [&str; 2] = ["OpenCollection YAML (Bruno 3.1+)", "Bru (bruno.json)"];
+pub(super) const FORMATS: [&str; 2] = ["OpenCollection YAML (Bruno 3.1+)", "Bru (bruno.json)"];
 const LABEL_WIDTH: f32 = 84.0;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +86,11 @@ pub(crate) enum Action {
     CopyPath(PathBuf),
     CollapseAll,
     Refresh,
+    /// The Environments dialog of a collection.
+    Environments(PathBuf),
+    ImportPostman,
+    /// New request from a curl command, in this folder.
+    CurlRequest(PathBuf),
 }
 
 fn push(ui: &mut egui::Ui, actions: &mut Vec<Action>, action: Action) {
@@ -145,6 +151,31 @@ fn toolbar(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     );
                 }
             }
+            menu_separator(ui);
+            if menu_item(
+                ui,
+                Some(IconId::Terminal),
+                "Request from cURL…",
+                "",
+                parent.is_some(),
+            )
+            .clicked()
+            {
+                if let Some(parent) = &parent {
+                    push(ui, actions, Action::CurlRequest(parent.clone()));
+                }
+            }
+            if menu_item(
+                ui,
+                Some(IconId::Import),
+                "Import Postman Collection…",
+                "",
+                true,
+            )
+            .clicked()
+            {
+                push(ui, actions, Action::ImportPostman);
+            }
         });
         if IconButton::new(IconId::Refresh, "Refresh")
             .shortcut("F5")
@@ -185,26 +216,52 @@ fn toolbar(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec<Action>) {
     ui.set_min_width(230.0);
     let path = &row.path;
-    if matches!(row.kind, Kind::Request | Kind::Broken)
-        && menu_item(ui, Some(IconId::File), "Open", "Enter", true).clicked()
-    {
-        push(ui, actions, Action::Open(path.clone()));
+    match row.kind {
+        Kind::Request => {
+            if menu_item(ui, Some(IconId::HttpRequest), "Open", "Enter", true).clicked() {
+                push(ui, actions, Action::Activate(path.clone()));
+            }
+            if menu_item(ui, Some(IconId::File), "Open as Text", "", true).clicked() {
+                push(ui, actions, Action::Open(path.clone()));
+            }
+        }
+        Kind::Broken => {
+            if menu_item(ui, Some(IconId::File), "Open as Text", "Enter", true).clicked() {
+                push(ui, actions, Action::Open(path.clone()));
+            }
+        }
+        Kind::Collection | Kind::Folder => {
+            if menu_item(ui, Some(IconId::HttpRequest), "New Request…", "", true).clicked() {
+                push(
+                    ui,
+                    actions,
+                    Action::Dialog(DialogKind::NewRequest(path.clone())),
+                );
+            }
+            if menu_item(
+                ui,
+                Some(IconId::Terminal),
+                "New Request from cURL…",
+                "",
+                true,
+            )
+            .clicked()
+            {
+                push(ui, actions, Action::CurlRequest(path.clone()));
+            }
+            if menu_item(ui, Some(IconId::Folder), "New Folder…", "", true).clicked() {
+                push(
+                    ui,
+                    actions,
+                    Action::Dialog(DialogKind::NewFolder(path.clone())),
+                );
+            }
+        }
     }
-    if matches!(row.kind, Kind::Collection | Kind::Folder) {
-        if menu_item(ui, Some(IconId::HttpRequest), "New Request…", "", true).clicked() {
-            push(
-                ui,
-                actions,
-                Action::Dialog(DialogKind::NewRequest(path.clone())),
-            );
-        }
-        if menu_item(ui, Some(IconId::Folder), "New Folder…", "", true).clicked() {
-            push(
-                ui,
-                actions,
-                Action::Dialog(DialogKind::NewFolder(path.clone())),
-            );
-        }
+    if row.kind == Kind::Collection
+        && menu_item(ui, Some(IconId::Settings), "Environments…", "", true).clicked()
+    {
+        push(ui, actions, Action::Environments(path.clone()));
     }
     menu_separator(ui);
     if row.kind != Kind::Broken
@@ -258,6 +315,9 @@ fn keyboard(app: &PhpIdeApp, ctx: &egui::Context, rows: &[Row], actions: &mut Ve
         || ctx.egui_wants_keyboard_input()
         || app.http.dialog.is_some()
         || app.http.confirm_delete.is_some()
+        || app.http.env_dialog.is_some()
+        || app.http.import_dialog.is_some()
+        || app.http.save_dialog.is_some()
     {
         return;
     }
@@ -590,7 +650,7 @@ fn edit_dialog(app: &mut PhpIdeApp, ctx: &egui::Context) {
 
 /// Where a new collection goes: a folder inside the project that is not a
 /// collection, not inside one, and empty.
-fn collection_dir(app: &PhpIdeApp, location: &str) -> Result<PathBuf, String> {
+pub(super) fn collection_dir(app: &PhpIdeApp, location: &str) -> Result<PathBuf, String> {
     let location = location.trim().trim_end_matches('/');
     if location.is_empty() {
         return Err("Enter the folder of the collection".into());
@@ -657,6 +717,13 @@ fn submit(app: &mut PhpIdeApp, ctx: &egui::Context, dialog: &EditDialog) -> Resu
                 Some(Kind::Request) => ops::rename_request(&c, path, name),
                 _ => Err("This file cannot be renamed here".into()),
             }?;
+            // An open request tab shows the new name.
+            app.http.tabs.on_moved(path, &renamed);
+            if let Some(tab) = app.http.tabs.tabs.iter_mut().find(|t| t.path == renamed) {
+                if tab.dirty() {
+                    tab.file.value.name = name.to_string();
+                }
+            }
             if &renamed != path {
                 app.on_path_moved(path, &renamed);
                 // Open folders keep their state under the new name.
@@ -681,9 +748,9 @@ fn submit(app: &mut PhpIdeApp, ctx: &egui::Context, dialog: &EditDialog) -> Resu
     if path.is_dir() {
         app.files.reload_dir(&app.jobs, ctx, &path);
     }
-    // A new request opens (in the editor until the request tab, 19.3).
+    // A new request opens in a request tab.
     if matches!(dialog.kind, DialogKind::NewRequest(_)) {
-        app.open_file_tab(&path, false);
+        super::open_request(app, &path);
     }
     Ok(())
 }
@@ -778,7 +845,10 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
         }
         Action::Activate(path) => match app.http.kind_of(&path) {
             Some(Kind::Collection | Kind::Folder) => apply(app, ctx, Action::Toggle(path)),
-            Some(Kind::Request | Kind::Broken) => apply(app, ctx, Action::Open(path)),
+            Some(Kind::Request) => {
+                super::open_request(app, &path);
+            }
+            Some(Kind::Broken) => apply(app, ctx, Action::Open(path)),
             None => {}
         },
         Action::Open(path) => {
@@ -830,6 +900,17 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
         Action::Refresh => {
             app.http.start_scan();
             app.http.status.clear();
+        }
+        Action::Environments(root) => super::open_environments(app, &root),
+        Action::ImportPostman => {
+            app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
+                super::dialogs::ImportKind::Postman,
+            ));
+        }
+        Action::CurlRequest(parent) => {
+            app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
+                super::dialogs::ImportKind::Curl(parent),
+            ));
         }
     }
 }

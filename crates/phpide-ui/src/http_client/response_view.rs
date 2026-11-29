@@ -1,0 +1,646 @@
+//! The response of a request tab (19.6): status, time and size; the body
+//! pretty-printed (JSON, XML, HTML) with search, raw, as a JSON tree that
+//! folds, or an image; the headers; the cookies; and the timeline (what
+//! was sent, the time of each stage, redirects).
+
+use std::time::Duration;
+
+use eframe::egui;
+use phpide_http::cookies::Cookie;
+use phpide_http::json::Json;
+use phpide_icons::IconId;
+
+use super::request_view::ViewAction;
+use super::tabs::{BodyKind, BodyView, Exchange, Outcome, RequestTab, ResponseSection};
+use crate::design::components::{
+    Button, ButtonKind, EmptyState, IconButton, Spinner, TextInput, TreeRow,
+};
+use crate::design::tokens::{space, typography};
+
+/// The most text put in the body view (the rest: Save to File).
+const MAX_TEXT: usize = 256 << 10;
+
+pub(crate) fn human_size(bytes: usize) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+pub(crate) fn human_time(d: Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 1.0 {
+        format!("{ms:.2} ms")
+    } else if ms < 1000.0 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.0)
+    }
+}
+
+fn status_color(p: &crate::design::tokens::Palette, status: u16) -> egui::Color32 {
+    match status {
+        200..=299 => p.success,
+        300..=399 => p.info,
+        400..=499 => p.warning,
+        _ => p.error,
+    }
+}
+
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    tab: &mut RequestTab,
+    jar: &[Cookie],
+    actions: &mut Vec<ViewAction>,
+) {
+    let p = crate::design::current(ui.ctx()).palette;
+    if let Some(running) = &tab.running {
+        ui.horizontal(|ui| {
+            let _ = Spinner::show(ui, 16.0);
+            ui.label(format!(
+                "Sending… {}",
+                human_time(running.started.elapsed())
+            ));
+            if Button::new("Cancel")
+                .kind(ButtonKind::Secondary)
+                .show(ui)
+                .clicked()
+            {
+                actions.push(ViewAction::Cancel);
+            }
+        });
+        return;
+    }
+    match &mut tab.outcome {
+        None => {
+            EmptyState::new(IconId::HttpRequest, "No response yet")
+                .description("Send the request (Ctrl+Enter) to see the response here.")
+                .show(ui);
+        }
+        Some(Outcome::Failed(error)) => {
+            ui.horizontal_wrapped(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                crate::design::components::paint_icon(ui.painter(), rect, IconId::Error, p.error);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(error.as_str()).color(p.error))
+                        .selectable(true),
+                );
+            });
+        }
+        Some(Outcome::Done(exchange)) => {
+            let exchange: &mut Exchange = exchange;
+            let r = &exchange.response;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} {}", r.status, r.reason))
+                        .strong()
+                        .color(status_color(&p, r.status)),
+                );
+                ui.label(egui::RichText::new(human_time(r.total)).color(p.text_secondary));
+                ui.label(egui::RichText::new(human_size(r.body.len())).color(p.text_secondary));
+                if !r.hops.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{} redirect(s)", r.hops.len()))
+                            .size(typography::SMALL)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+            ui.add_space(space::S2);
+            let cookies_set = r.set_cookies().count();
+            ui.horizontal(|ui| {
+                for (section, label) in [
+                    (ResponseSection::Body, "Body".to_string()),
+                    (
+                        ResponseSection::Headers,
+                        format!("Headers {}", r.headers.len()),
+                    ),
+                    (ResponseSection::Cookies, format!("Cookies {cookies_set}")),
+                    (ResponseSection::Timeline, "Timeline".to_string()),
+                ] {
+                    if ui
+                        .selectable_label(tab.response_section == section, label)
+                        .clicked()
+                    {
+                        tab.response_section = section;
+                    }
+                }
+            });
+            ui.add_space(space::S2);
+            match tab.response_section {
+                ResponseSection::Body => body(
+                    ui,
+                    tab.id,
+                    exchange,
+                    &mut tab.body_view,
+                    &mut tab.search,
+                    &mut tab.expanded,
+                    actions,
+                ),
+                ResponseSection::Headers => headers(ui, tab.id, &exchange.response.headers),
+                ResponseSection::Cookies => cookies(ui, exchange, jar, actions),
+                ResponseSection::Timeline => timeline(ui, tab.id, exchange),
+            }
+        }
+    }
+}
+
+fn body(
+    ui: &mut egui::Ui,
+    id: u64,
+    exchange: &mut Exchange,
+    view: &mut BodyView,
+    search: &mut String,
+    expanded: &mut std::collections::HashSet<String>,
+    actions: &mut Vec<ViewAction>,
+) {
+    let p = crate::design::current(ui.ctx()).palette;
+    if exchange.kind == BodyKind::Empty {
+        ui.label(egui::RichText::new("The response has no body.").color(p.text_muted));
+        return;
+    }
+    let mut views = vec![(BodyView::Pretty, "Pretty"), (BodyView::Raw, "Raw")];
+    if exchange.json.is_some() {
+        views.push((BodyView::Tree, "Tree"));
+    }
+    if exchange.kind == BodyKind::Image {
+        views.insert(0, (BodyView::Preview, "Preview"));
+    }
+    if !views.iter().any(|(v, _)| v == view) {
+        *view = BodyView::Pretty;
+    }
+    ui.horizontal(|ui| {
+        for (v, label) in &views {
+            if ui.selectable_label(view == v, *label).clicked() {
+                *view = *v;
+            }
+        }
+        // Copy and Save on the right; the search takes the room between.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if IconButton::new(IconId::Save, "Save Response to File…")
+                .show(ui)
+                .clicked()
+            {
+                actions.push(ViewAction::SaveResponse);
+            }
+            if IconButton::new(IconId::Copy, "Copy Response Body")
+                .show(ui)
+                .clicked()
+            {
+                let text = if *view == BodyView::Raw {
+                    &exchange.raw
+                } else {
+                    &exchange.pretty
+                };
+                ui.ctx().copy_text(text.clone());
+            }
+            if matches!(view, BodyView::Pretty | BodyView::Raw) {
+                ui.add_space(space::S3);
+                let width = (ui.available_width() - space::S4).clamp(60.0, 220.0);
+                TextInput::search(search)
+                    .label("Search in the response")
+                    .hint("Search")
+                    .id_salt(("http-response-search", id))
+                    .width(width)
+                    .show(ui);
+            }
+        });
+    });
+    let text_len = if *view == BodyView::Raw {
+        exchange.raw.len()
+    } else {
+        exchange.pretty.len()
+    };
+    if matches!(view, BodyView::Pretty | BodyView::Raw)
+        && (exchange.truncated || text_len > MAX_TEXT)
+    {
+        ui.label(
+            egui::RichText::new(format!(
+                "Showing the first {}; Save to File keeps all {}.",
+                human_size(text_len.min(MAX_TEXT)),
+                human_size(exchange.response.body.len())
+            ))
+            .size(typography::SMALL)
+            .color(p.warning),
+        );
+    }
+    ui.add_space(space::S2);
+    match view {
+        BodyView::Preview => preview(ui, exchange),
+        BodyView::Tree => {
+            if let Some(json) = &exchange.json {
+                egui::ScrollArea::both()
+                    .id_salt(("http-json-tree", id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut budget = 5000usize;
+                        tree(ui, "$", "(root)", json, 0, expanded, &mut budget);
+                    });
+            }
+        }
+        BodyView::Pretty | BodyView::Raw => {
+            let text = if *view == BodyView::Raw {
+                &exchange.raw
+            } else {
+                &exchange.pretty
+            };
+            let shown = if text.len() > MAX_TEXT {
+                let mut end = MAX_TEXT;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &text[..end]
+            } else {
+                text.as_str()
+            };
+            let needle = search.trim().to_ascii_lowercase();
+            let matches: Vec<usize> = if needle.is_empty() {
+                Vec::new()
+            } else {
+                shown
+                    .to_ascii_lowercase()
+                    .match_indices(&needle)
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            if !needle.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("{} match(es)", matches.len()))
+                        .size(typography::SMALL)
+                        .color(p.text_muted),
+                );
+            }
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let (fg, hit) = (p.text_primary, p.warning.gamma_multiply(0.45));
+            let n = needle.len();
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                let text = buf.as_str();
+                let mut job = egui::text::LayoutJob::default();
+                let plain = egui::TextFormat {
+                    font_id: font.clone(),
+                    color: fg,
+                    ..Default::default()
+                };
+                let marked = egui::TextFormat {
+                    background: hit,
+                    ..plain.clone()
+                };
+                let mut last = 0;
+                for &start in &matches {
+                    if start < last || start + n > text.len() {
+                        continue;
+                    }
+                    job.append(&text[last..start], 0.0, plain.clone());
+                    job.append(&text[start..start + n], 0.0, marked.clone());
+                    last = start + n;
+                }
+                job.append(&text[last..], 0.0, plain);
+                ui.ctx().fonts_mut(|f| f.layout_job(job))
+            };
+            egui::ScrollArea::both()
+                .id_salt(("http-response-body", id, *view == BodyView::Raw))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut read_only = shown;
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut read_only)
+                            .id_salt(("http-response-text", id))
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .layouter(&mut layouter),
+                    );
+                    super::request_view::name(ui, &response, "Response body");
+                });
+        }
+    }
+}
+
+fn preview(ui: &mut egui::Ui, exchange: &mut Exchange) {
+    let p = crate::design::current(ui.ctx()).palette;
+    if exchange.image.is_none() && !exchange.image_failed {
+        match image::load_from_memory(&exchange.response.body) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                exchange.image = Some(ui.ctx().load_texture(
+                    "http-response-image",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            Err(_) => exchange.image_failed = true,
+        }
+    }
+    match &exchange.image {
+        Some(texture) => {
+            let size = texture.size_vec2();
+            ui.label(
+                egui::RichText::new(format!("{} × {} px", size.x, size.y))
+                    .size(typography::SMALL)
+                    .color(p.text_muted),
+            );
+            let max = ui.available_size();
+            let scale = (max.x / size.x).min(max.y / size.y).clamp(0.01, 8.0);
+            let response = ui.add(
+                egui::Image::new((texture.id(), size * scale))
+                    .texture_options(egui::TextureOptions::NEAREST),
+            );
+            super::request_view::name(ui, &response, "Response image");
+        }
+        None => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "No preview for {} (PNG images only).",
+                    exchange.response.content_type()
+                ))
+                .color(p.text_muted),
+            );
+        }
+    }
+}
+
+fn tree(
+    ui: &mut egui::Ui,
+    path: &str,
+    key: &str,
+    value: &Json,
+    depth: usize,
+    expanded: &mut std::collections::HashSet<String>,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let theme = crate::design::current(ui.ctx());
+    let p = theme.palette;
+    let container = matches!(value, Json::Array(_) | Json::Object(_));
+    // The root starts open.
+    let open = container && (expanded.contains(path) != (depth == 0));
+    let (icon, color) = match value {
+        Json::Object(_) => (IconId::FileJson, theme.syntax.type_),
+        Json::Array(_) => (IconId::ListBullet, theme.syntax.type_),
+        Json::String(_) => (IconId::Quote, theme.syntax.string),
+        Json::Number(_) => (IconId::Hint, theme.syntax.number),
+        Json::Bool(_) | Json::Null => (IconId::Check, theme.syntax.keyword),
+    };
+    let shown = TreeRow::new(key)
+        .depth(depth)
+        .expanded(container.then_some(open))
+        .icon(icon, color)
+        .detail(value.summary())
+        .label_color(p.text_primary)
+        .show(ui);
+    if container && (shown.toggled || shown.response.clicked()) && !expanded.remove(path) {
+        expanded.insert(path.to_string());
+    }
+    if open {
+        match value {
+            Json::Object(fields) => {
+                for (k, v) in fields {
+                    tree(
+                        ui,
+                        &format!("{path}.{k}"),
+                        k,
+                        v,
+                        depth + 1,
+                        expanded,
+                        budget,
+                    );
+                }
+            }
+            Json::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    tree(
+                        ui,
+                        &format!("{path}[{i}]"),
+                        &format!("[{i}]"),
+                        v,
+                        depth + 1,
+                        expanded,
+                        budget,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn headers(ui: &mut egui::Ui, id: u64, headers: &[(String, String)]) {
+    let p = crate::design::current(ui.ctx()).palette;
+    egui::ScrollArea::vertical()
+        .id_salt(("http-response-headers", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new(("http-response-headers-grid", id))
+                .num_columns(2)
+                .spacing([space::S5, space::S2])
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, value) in headers {
+                        ui.label(egui::RichText::new(name).monospace().strong());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(value)
+                                    .monospace()
+                                    .color(p.text_secondary),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn cookie_rows(ui: &mut egui::Ui, id: (&str, u64), cookies: &[Cookie]) {
+    let p = crate::design::current(ui.ctx()).palette;
+    egui::Grid::new(id)
+        .num_columns(4)
+        .spacing([space::S5, space::S2])
+        .striped(true)
+        .show(ui, |ui| {
+            for c in cookies {
+                ui.label(egui::RichText::new(&c.name).monospace().strong());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&c.value).monospace())
+                        .selectable(true)
+                        .truncate(),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{}{}", c.domain, c.path)).color(p.text_secondary),
+                );
+                let mut flags = Vec::new();
+                if c.secure {
+                    flags.push("Secure");
+                }
+                if c.http_only {
+                    flags.push("HttpOnly");
+                }
+                if c.expires.is_none() {
+                    flags.push("Session");
+                }
+                ui.label(
+                    egui::RichText::new(flags.join(" · "))
+                        .size(typography::SMALL)
+                        .color(p.text_muted),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn cookies(ui: &mut egui::Ui, exchange: &Exchange, jar: &[Cookie], actions: &mut Vec<ViewAction>) {
+    let p = crate::design::current(ui.ctx()).palette;
+    let set = exchange.response.cookies();
+    ui.label(
+        egui::RichText::new("Set by this response")
+            .size(typography::SMALL)
+            .color(p.text_secondary),
+    );
+    if set.is_empty() {
+        ui.label(egui::RichText::new("None").color(p.text_muted));
+    } else {
+        cookie_rows(ui, ("http-cookies-set", 0), &set);
+    }
+    ui.add_space(space::S5);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Cookie jar (this session, sent back to matching requests)")
+                .size(typography::SMALL)
+                .color(p.text_secondary),
+        );
+        if !jar.is_empty()
+            && Button::new("Clear All")
+                .kind(ButtonKind::Ghost)
+                .show(ui)
+                .clicked()
+        {
+            actions.push(ViewAction::ClearCookies);
+        }
+    });
+    if jar.is_empty() {
+        ui.label(egui::RichText::new("Empty").color(p.text_muted));
+    } else {
+        cookie_rows(ui, ("http-cookies-jar", 1), jar);
+    }
+}
+
+fn timeline(ui: &mut egui::Ui, id: u64, exchange: &Exchange) {
+    let p = crate::design::current(ui.ctx()).palette;
+    let r = &exchange.response;
+    egui::ScrollArea::vertical()
+        .id_salt(("http-timeline", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let section = |ui: &mut egui::Ui, text: &str| {
+                ui.add_space(space::S3);
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(typography::SMALL)
+                        .strong()
+                        .color(p.text_secondary),
+                );
+            };
+            section(ui, "Timing");
+            let t = r.timings;
+            let total = t.total.as_secs_f32().max(0.000_001);
+            egui::Grid::new(("http-timing", id))
+                .num_columns(3)
+                .spacing([space::S5, space::S2])
+                .show(ui, |ui| {
+                    for (label, d) in [
+                        ("DNS lookup", t.dns),
+                        ("Connection", t.connect),
+                        ("TLS handshake", t.tls),
+                        ("Waiting (first byte)", t.wait),
+                        ("Download", t.download),
+                        ("Total", t.total),
+                    ] {
+                        ui.label(label);
+                        ui.label(egui::RichText::new(human_time(d)).monospace());
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(160.0, 8.0), egui::Sense::hover());
+                        let w = rect.width() * (d.as_secs_f32() / total).clamp(0.0, 1.0);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                rect.min,
+                                egui::vec2(w.max(1.0), rect.height()),
+                            ),
+                            2.0,
+                            p.accent,
+                        );
+                        ui.end_row();
+                    }
+                });
+            if r.total > t.total {
+                ui.label(
+                    egui::RichText::new(format!("With the redirects: {}", human_time(r.total)))
+                        .color(p.text_secondary),
+                );
+            }
+            let mut facts = Vec::new();
+            if let Some(remote) = r.remote {
+                facts.push(format!("Remote address {remote}"));
+            }
+            if let Some(tls) = &r.tls {
+                facts.push(tls.clone());
+            }
+            facts.push(r.version.clone());
+            facts.push(format!("{} on the wire", human_size(r.wire_size)));
+            ui.label(
+                egui::RichText::new(facts.join(" · "))
+                    .size(typography::SMALL)
+                    .color(p.text_muted),
+            );
+            for hop in &r.hops {
+                section(ui, "Redirect");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} → {} {}",
+                        hop.method, hop.url, hop.status, hop.location
+                    ))
+                    .monospace()
+                    .color(p.text_secondary),
+                );
+            }
+            section(ui, "Request");
+            let mut text = format!("{} {}\n", r.sent_method, r.url);
+            for (n, v) in &r.sent_headers {
+                text.push_str(&format!("{n}: {v}\n"));
+            }
+            if !exchange.sent.body.is_empty() {
+                text.push('\n');
+                let body = String::from_utf8_lossy(&exchange.sent.body);
+                let short: String = body.chars().take(4000).collect();
+                text.push_str(&short);
+                if short.len() < body.len() {
+                    text.push_str(&format!(
+                        "\n… ({} in all)",
+                        human_size(exchange.sent.body.len())
+                    ));
+                }
+            }
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).monospace())
+                    .selectable(true)
+                    .wrap(),
+            );
+            section(ui, "Response");
+            let mut text = format!("{} {} {}\n", r.version, r.status, r.reason);
+            for (n, v) in &r.headers {
+                text.push_str(&format!("{n}: {v}\n"));
+            }
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).monospace())
+                    .selectable(true)
+                    .wrap(),
+            );
+        });
+}

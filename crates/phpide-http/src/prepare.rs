@@ -233,7 +233,8 @@ pub fn guess_content_type(path: &str) -> &'static str {
     }
 }
 
-fn resolve_file(root: &Path, path: &str) -> PathBuf {
+/// A file of a body: absolute, or relative to the collection.
+pub fn resolve_file(root: &Path, path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
         p.to_path_buf()

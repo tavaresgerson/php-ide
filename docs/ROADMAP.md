@@ -15,10 +15,10 @@ not count.
   multi-cursor, incremental tree-sitter highlighting.
 - **Scope until v1.0:** PHP editing, intelligence, run/debug/test, Git.
   Frontend language servers, Services, Remote Host, Deployment,
-  frameworks, HTTP client, Docker and AI are frozen behind the
-  `experimental` Cargo feature. The code is kept, not deleted. (The
-  Database tool window was frozen too; it left with the Phase 15 gate,
-  see 2.x.)
+  frameworks, Docker and AI are frozen behind the `experimental` Cargo
+  feature. The code is kept, not deleted. (The Database tool window and
+  the HTTP Client were frozen too; they left with the Phase 15 and
+  Phase 19 gates, see 2.x.)
 - **Design system first:** tokens, bundled fonts (Inter and JetBrains Mono,
   both OFL 1.1), [Tabler Icons](https://tabler.io/icons) (MIT) and shared
   components before any new screen.
@@ -698,6 +698,12 @@ CI run.
   - **Done when:** a gate runs a collection from the repository against
     a local test server, with an environment, a script and assertions,
     and the same files open unchanged in Bruno.
+  - **Phase 19 done (2026-11-29):** collections in both formats,
+    requests in tabs, the transport, environments with secrets, OAuth 2,
+    the response viewer, Postman and cURL import, Copy as cURL/PHP; gate
+    `gate_http_client` against a local API, and CI runs the collections
+    the IDE writes with the Bruno CLI. Assertions, scripts and running a
+    folder are Phase 20.
 
 #### 3.x
 

@@ -4,7 +4,7 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased] — 2.x
 
-Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
+Phases 17, 18, 19 and 22, and the Flatpak terminal (2026-11-29).
 
 ### Added
 
@@ -40,15 +40,42 @@ Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
   and import JSON (Redis keys with their type, TTL and bytes; MongoDB as
   relaxed or canonical extended JSON, an array or one document per line).
   A read-only data source runs only commands that read.
-- HTTP Client, first steps (Phase 19.1–19.2; behind
-  `--features experimental` until the phase's gate): Bruno collections in
-  both of Bruno's formats (OpenCollection YAML and `.bru`) are read and
-  written changing only what was edited. The HTTP Client tool window lists
-  the project's collections — folders, then requests with their method —
-  and creates collections (YAML by default), folders and requests,
-  renames, deletes (after asking) and reorders them (Move Up/Down,
-  Alt+Shift+Up/Down, writes `seq` as Bruno does). Collection folders and
-  request files have their own icons in the Project tree.
+- HTTP Client (Phase 19), in the style of Bruno and out of
+  `experimental`: Bruno collections in both of Bruno's formats
+  (OpenCollection YAML and `.bru`) are read and written changing only what
+  was edited, so they keep opening in Bruno. The HTTP Client tool window
+  lists the project's collections — folders, then requests with their
+  method — and creates collections (YAML by default), folders and
+  requests, renames, deletes (after asking) and reorders them (Move
+  Up/Down, Alt+Shift+Up/Down, writes `seq` as Bruno does). Collection
+  folders and request files have their own icons in the Project tree.
+- Requests open in tabs in place of the editor: method; URL with its
+  `{{variables}}` colored and their values on hover (secrets masked);
+  query and path parameters kept in step with the URL; headers; body
+  (JSON with Format, text, XML, form, multipart with files, GraphQL,
+  file); auth (inherited from the folder or collection, Basic, Bearer,
+  API Key, OAuth 2 with client credentials, password, or authorization
+  code with PKCE through the browser, and Get Token); request variables;
+  timeout and redirects. Send (Ctrl+Enter) runs in the background with
+  Cancel, over HTTP/1.1 with rustls and the system's certificates,
+  gzip/deflate, redirects, the system proxy (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `NO_PROXY`) and a cookie jar for the session. Ctrl+S saves the request,
+  and closing its tab saves it too.
+- The response: status, time and size; the body pretty-printed (JSON,
+  XML, HTML) with search, raw, as a JSON tree that folds, or a PNG
+  preview; headers; cookies set and the session's jar; a timeline with
+  DNS, connection, TLS, waiting and download times, redirects and the
+  request as sent; Save to File.
+- Environments are edited in a dialog and chosen above the request; a
+  secret variable's value stays in `.phpide/http.local.json` (this machine
+  only, 0600, added to `.gitignore`) and never goes in the collection.
+  Variables come from the collection, folders, environment, request,
+  `{{process.env.NAME}}` (the collection's `.env`) and dynamic ones
+  (`{{$guid}}`, `{{$timestamp}}`…).
+- Import a Postman collection (v2.0/v2.1) or a request from a curl
+  command (also by pasting it into the URL field); Copy as cURL, PHP
+  (Guzzle) and PHP (ext-curl). CI runs the collections the IDE writes
+  with the Bruno CLI.
 
 ### Changed
 

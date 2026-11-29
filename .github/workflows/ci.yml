@@ -58,6 +58,15 @@ jobs:
         run: |
           cargo test -p phpide-ui --locked --features experimental 2>&1 | tee test-experimental.log \
             || { bash scripts/ci-test-failures.sh test-experimental.log; exit 1; }
+      # Bruno runs the collections the IDE writes (Phase 19 gate). The CLI
+      # is pinned: a new Bruno is a deliberate update.
+      - name: Bruno CLI against collections written by the IDE
+        shell: bash
+        run: |
+          npm install --global @usebruno/cli@4.4.0
+          bru --version
+          PHPIDE_BRUNO_CLI=bru cargo test -p phpide-http --locked --test bruno_cli -- --nocapture 2>&1 | tee bruno.log \
+            || { bash scripts/ci-test-failures.sh bruno.log; exit 1; }
       - name: PHPantom measurements (Laravel with vendor/)
         continue-on-error: true
         run: |

@@ -467,6 +467,9 @@ impl eframe::App for PhpIdeApp {
             lsp.stop();
         }
         self.db.shutdown();
+        for error in self.http.shutdown() {
+            eprintln!("{error}");
+        }
         self.logger.info(
             Component::Ui,
             &Correlation::session(self.session),
@@ -756,6 +759,7 @@ impl PhpIdeApp {
         self.dirty_close_modal(ctx);
         crate::database::show_transfer(self, ctx);
         crate::database::show_nosql_prompt(self, ctx);
+        http_client::dialogs::show(self, ctx);
         self.data_close_guard(ctx);
         self.sql_close_guard(ctx);
 
@@ -807,8 +811,9 @@ mod gate_ui_ed;
 #[cfg(all(test, feature = "experimental"))]
 mod gate_fe;
 
-// The HTTP Client is frozen until the Phase 19 gate (D16).
-#[cfg(all(test, feature = "experimental"))]
+#[cfg(test)]
+mod gate_http_client;
+#[cfg(test)]
 mod gate_http_collections;
 
 #[cfg(test)]

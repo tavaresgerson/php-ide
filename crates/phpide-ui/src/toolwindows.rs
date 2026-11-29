@@ -191,12 +191,10 @@ impl ToolWindow {
 
     /// Whether the tool window belongs to the build. Frozen windows are
     /// only reachable with the `experimental` feature (Database left it with
-    /// the Phase 15 gate; the HTTP Client leaves it with Phase 19's, D16).
+    /// the Phase 15 gate, the HTTP Client with Phase 19's, D16).
     pub fn is_available(self) -> bool {
         match self {
-            ToolWindow::Services | ToolWindow::RemoteHost | ToolWindow::HttpClient => {
-                crate::scope::EXPERIMENTAL
-            }
+            ToolWindow::Services | ToolWindow::RemoteHost => crate::scope::EXPERIMENTAL,
             _ => true,
         }
     }
@@ -435,15 +433,15 @@ mod tests {
     #[test]
     fn frozen_tool_windows_only_open_with_experimental_feature() {
         let mut tw = ToolWindows::default();
-        for frozen in [
-            ToolWindow::Services,
-            ToolWindow::RemoteHost,
-            ToolWindow::HttpClient,
-        ] {
+        for frozen in [ToolWindow::Services, ToolWindow::RemoteHost] {
             tw.set_visible(frozen, true);
             assert_eq!(tw.is_visible(frozen), crate::scope::EXPERIMENTAL);
         }
-        for available in [ToolWindow::Terminal, ToolWindow::Database] {
+        for available in [
+            ToolWindow::Terminal,
+            ToolWindow::Database,
+            ToolWindow::HttpClient,
+        ] {
             tw.set_visible(available, true);
             assert!(tw.is_visible(available));
         }

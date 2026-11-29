@@ -14,7 +14,8 @@
 //!   precedence, secret values kept out of Git, and a request turned into
 //!   the bytes to send; [`oauth2`] gets the tokens.
 //! - [`client`] and [`cookies`]: the HTTP transport.
-//! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in.
+//! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in;
+//!   [`json`] formats responses.
 //! - [`testing`]: an HTTP server for tests.
 
 pub mod bru;
@@ -23,6 +24,7 @@ pub mod client;
 pub mod collection;
 pub mod convert;
 pub mod cookies;
+pub mod json;
 pub mod model;
 pub mod oauth2;
 pub mod ops;

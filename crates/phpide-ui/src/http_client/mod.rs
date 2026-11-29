@@ -1,23 +1,37 @@
-//! The HTTP Client tool window (Phase 19, behind `experimental` until the
-//! phase's gate, D16): the project's Bruno collections — collection ›
-//! folders › requests — found by a background scan (D9), with New
-//! Collection, Folder and Request, Rename, Delete and Move Up/Down (the
-//! `seq` field). Collection roots and request files also get their own
-//! icons in the Project tree.
+//! The HTTP Client (Phase 19): the project's Bruno collections in a tool
+//! window — collection › folders › requests, found by a background scan
+//! (D9) — and requests opened in tabs in place of the editor, sent in a
+//! thread each, with environments, secrets kept on this machine (D18),
+//! OAuth 2 tokens, cookies, cURL/Postman import and Copy as cURL/PHP.
 
+pub(crate) mod dialogs;
 mod panel;
+pub(crate) mod request_view;
+mod response_view;
+pub(crate) mod tabs;
 
 pub(crate) use panel::show;
-#[cfg(all(test, feature = "experimental"))]
+pub(crate) use panel::METHODS;
+#[cfg(test)]
 pub(crate) use panel::{apply, Action, DialogKind};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32};
 use phpide_http::collection::{Collection, Entry, Format};
+use phpide_http::convert::{self, FormPart};
+use phpide_http::cookies::CookieJar;
+use phpide_http::model::{AuthMode, BodyMode, OAuth2};
+use phpide_http::oauth2::{self, Token};
+use phpide_http::secrets::Secrets;
+use phpide_icons::IconId;
+
+use crate::design::components::Tab;
+use crate::PhpIdeApp;
+use request_view::CopyAs;
 
 /// What a row of the tree is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +86,23 @@ pub(crate) struct HttpState {
     pub status: String,
     /// Request files of every collection and their method (Project tree).
     requests: HashMap<PathBuf, String>,
+    /// Open requests (in place of the editor).
+    pub tabs: tabs::RequestTabs,
+    /// The environment in use, by collection root.
+    pub environments: HashMap<PathBuf, String>,
+    /// Values of secret variables (`.phpide/http.local.json`).
+    pub secrets: Secrets,
+    /// Cookies of this session, sent back to matching requests.
+    pub cookies: Arc<Mutex<CookieJar>>,
+    /// OAuth 2 tokens of this session, by `oauth2::cache_key`.
+    pub tokens: HashMap<String, Token>,
+    /// "Get Token" running: its cache key and result.
+    pub token_job: Option<(String, mpsc::Receiver<Result<Token, String>>)>,
+    /// Verify TLS certificates (this session).
+    pub verify_tls: bool,
+    pub env_dialog: Option<dialogs::EnvDialog>,
+    pub import_dialog: Option<dialogs::ImportDialog>,
+    pub save_dialog: Option<dialogs::SaveDialog>,
 }
 
 impl HttpState {
@@ -89,6 +120,16 @@ impl HttpState {
             confirm_delete: None,
             status: String::new(),
             requests: HashMap::new(),
+            tabs: tabs::RequestTabs::default(),
+            environments: HashMap::new(),
+            secrets: Secrets::load(root),
+            cookies: Arc::new(Mutex::new(CookieJar::default())),
+            tokens: HashMap::new(),
+            token_job: None,
+            verify_tls: true,
+            env_dialog: None,
+            import_dialog: None,
+            save_dialog: None,
         };
         if scan {
             state.start_scan();
@@ -127,8 +168,40 @@ impl HttpState {
         self.scan.is_some()
     }
 
-    /// Takes a finished scan.
+    /// Takes a finished scan, finished requests and tokens.
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_scan(ctx);
+        let (running, tokens) = self.tabs.poll();
+        self.tokens.extend(tokens);
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some((key, rx)) = &self.token_job {
+            let message = match rx.try_recv() {
+                Ok(Ok(token)) => {
+                    self.tokens.insert(key.clone(), token);
+                    Some("Got a token".to_string())
+                }
+                Ok(Err(e)) => Some(format!("OAuth 2: {e}")),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some("OAuth 2: the request stopped".into())
+                }
+            };
+            if let Some(message) = message {
+                self.token_job = None;
+                if let Some(tab) = self.tabs.active_tab_mut() {
+                    tab.status = message.clone();
+                }
+                self.status = message;
+            }
+        }
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.scan else {
             return;
         };
@@ -342,6 +415,271 @@ impl HttpState {
             }
         }
     }
+}
+
+impl HttpState {
+    /// Before the project closes (or the IDE exits): requests stop and
+    /// edits are saved. Returns the save errors.
+    pub(crate) fn shutdown(&mut self) -> Vec<String> {
+        for tab in &mut self.tabs.tabs {
+            tab.cancel();
+        }
+        self.tabs.save_all()
+    }
+}
+
+impl PhpIdeApp {
+    /// Saves the open requests before the project changes.
+    pub(crate) fn save_http_requests(&mut self) {
+        for error in self.http.shutdown() {
+            self.ws.message = error;
+        }
+    }
+}
+
+/// The request tab in front of the editor (a data or diff tab in front
+/// hides it).
+pub(crate) fn front(app: &PhpIdeApp) -> Option<usize> {
+    if app.db.tabs.active.is_some() || app.diffs.active.is_some() {
+        return None;
+    }
+    app.http.tabs.active
+}
+
+/// Opens a request file of a collection in a request tab.
+pub(crate) fn open_request(app: &mut PhpIdeApp, path: &Path) -> bool {
+    let Some(format) = app.http.collection_of(path).map(|c| c.format) else {
+        return false;
+    };
+    match app.http.tabs.open(path, format) {
+        Ok(index) => {
+            focus_tab(app, index);
+            true
+        }
+        Err(e) => {
+            app.http.status = e;
+            false
+        }
+    }
+}
+
+pub(crate) fn focus_tab(app: &mut PhpIdeApp, index: usize) {
+    let active = app.ws.active_buffer().map(|b| b.id);
+    app.db.tabs.active = None;
+    app.diffs.active = None;
+    app.http.tabs.focus(index, active);
+}
+
+/// Closes a request tab, saving its edits.
+pub(crate) fn close_tab(app: &mut PhpIdeApp, index: usize) {
+    if let Err(e) = app.http.tabs.close(index) {
+        app.http.status = e.clone();
+        if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+            tab.status = e;
+        }
+    }
+}
+
+fn setup(app: &PhpIdeApp, index: usize) -> Option<tabs::SendSetup> {
+    let tab = app.http.tabs.tabs.get(index)?;
+    let collection = app.http.collection_of(&tab.path)?.clone();
+    Some(tabs::SendSetup {
+        environment: app.http.environments.get(&collection.root).cloned(),
+        secrets: app.http.secrets.clone(),
+        cookies: app.http.cookies.clone(),
+        tokens: app.http.tokens.clone(),
+        verify_tls: app.http.verify_tls,
+        collection,
+    })
+}
+
+/// Sends the request of a tab (Send, Ctrl+Enter).
+pub(crate) fn send_tab(app: &mut PhpIdeApp, index: usize) {
+    let setup = setup(app, index);
+    let Some(tab) = app.http.tabs.tabs.get_mut(index) else {
+        return;
+    };
+    match setup {
+        Some(setup) => {
+            tab.status.clear();
+            tabs::send(tab, setup);
+        }
+        None => {
+            tab.outcome = Some(tabs::Outcome::Failed(
+                "The request is no longer in a collection".into(),
+            ));
+        }
+    }
+}
+
+/// Saves the request of a tab (Ctrl+S).
+pub(crate) fn save_tab(app: &mut PhpIdeApp, index: usize) {
+    let Some(tab) = app.http.tabs.tabs.get_mut(index) else {
+        return;
+    };
+    let path = tab.path.clone();
+    match tab.save() {
+        Ok(saved) => {
+            tab.status = if saved { "Saved".into() } else { String::new() };
+            if saved {
+                // The tree shows the method.
+                if let Some(root) = app.http.collection_of(&path).map(|c| c.root.clone()) {
+                    app.http.reload(&root);
+                }
+            }
+        }
+        Err(e) => tab.status = e,
+    }
+}
+
+/// The request of a tab as cURL or PHP code, as it would be sent.
+pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result<String, String> {
+    let setup = setup(app, index).ok_or("The request is no longer in a collection")?;
+    let tab = app
+        .http
+        .tabs
+        .tabs
+        .get_mut(index)
+        .ok_or("The request was closed")?;
+    let (prepared, vars) = tabs::prepare_tab(tab, &setup)?;
+    let mut wire = prepared.wire;
+    if let Some(cfg) = &prepared.oauth2 {
+        let key = oauth2::cache_key(&setup.collection.root, cfg);
+        if let Some(token) = setup.tokens.get(&key) {
+            oauth2::apply(token, cfg, &mut wire);
+        }
+    }
+    let body = &tab.file.value.body;
+    let form: Option<Vec<FormPart>> = (body.mode == BodyMode::MultipartForm).then(|| {
+        let root = &setup.collection.root;
+        body.multipart
+            .iter()
+            .filter(|f| f.enabled)
+            .flat_map(|f| {
+                let name = vars.interpolate(&f.name);
+                if f.is_file {
+                    f.files
+                        .iter()
+                        .map(|file| FormPart {
+                            name: name.clone(),
+                            value: phpide_http::prepare::resolve_file(
+                                root,
+                                &vars.interpolate(file),
+                            )
+                            .display()
+                            .to_string(),
+                            is_file: true,
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![FormPart {
+                        name,
+                        value: vars.interpolate(&f.value),
+                        is_file: false,
+                    }]
+                }
+            })
+            .collect()
+    });
+    Ok(match kind {
+        CopyAs::Curl => convert::to_curl(&wire, form.as_deref()),
+        CopyAs::Guzzle => convert::to_guzzle(&wire, form.as_deref()),
+        CopyAs::PhpCurl => convert::to_php_curl(&wire, form.as_deref()),
+    })
+}
+
+/// Opens the Environments dialog of the collection at `root`.
+pub(crate) fn open_environments(app: &mut PhpIdeApp, root: &Path) {
+    let Some(c) = app.http.collections.iter().find(|c| c.root == root) else {
+        return;
+    };
+    let current = app.http.environments.get(root).map(String::as_str);
+    app.http.env_dialog = Some(dialogs::EnvDialog::new(c, current, &app.http.secrets));
+}
+
+/// The OAuth 2 settings a tab's request uses (its own auth), with the
+/// variables in.
+fn oauth_config(app: &mut PhpIdeApp, index: usize) -> Result<(String, OAuth2), String> {
+    let setup = setup(app, index).ok_or("The request is no longer in a collection")?;
+    let tab = app
+        .http
+        .tabs
+        .tabs
+        .get_mut(index)
+        .ok_or("The request was closed")?;
+    let request = tab.file.value.clone();
+    let ctx = tab.context(
+        &setup.collection,
+        setup.environment.as_deref(),
+        &setup.secrets,
+    );
+    let vars = ctx.vars(&request);
+    let (auth, _) = ctx.effective_auth(&request);
+    match (&auth.mode, &auth.oauth2) {
+        (AuthMode::OAuth2, Some(o)) => {
+            let cfg = phpide_http::prepare::interpolate_oauth2(o, &vars);
+            Ok((oauth2::cache_key(&setup.collection.root, &cfg), cfg))
+        }
+        _ => Err("This request does not use OAuth 2".into()),
+    }
+}
+
+/// "Get Token": fetches an OAuth 2 token now.
+pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
+    if app.http.token_job.is_some() {
+        return;
+    }
+    match oauth_config(app, index) {
+        Ok((key, cfg)) => {
+            let rx = tabs::fetch_token(cfg, app.http.verify_tls);
+            app.http.token_job = Some((key, rx));
+        }
+        Err(e) => {
+            if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                tab.status = e;
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_token(app: &mut PhpIdeApp, index: usize) {
+    if let Ok((key, _)) = oauth_config(app, index) {
+        app.http.tokens.remove(&key);
+    }
+}
+
+/// What a click on a request tab of the editor's tab strip asks for.
+pub(crate) enum StripAction {
+    Focus(usize),
+    Close(usize),
+}
+
+/// The request tabs, after the data tabs in the editor's tab strip.
+pub(crate) fn strip_tabs(app: &PhpIdeApp, ui: &mut egui::Ui) -> Vec<StripAction> {
+    let theme = crate::design::current(ui.ctx());
+    let front = front(app);
+    let mut actions = Vec::new();
+    for (k, tab) in app.http.tabs.tabs.iter().enumerate() {
+        let active = front == Some(k);
+        let method = tab.file.value.method.to_uppercase();
+        let shown = Tab::new(tab.title())
+            .icon(IconId::HttpRequest, method_color(&theme, &method))
+            .active(active)
+            .modified(tab.dirty())
+            .show(ui);
+        if active {
+            shown.response.scroll_to_me(None);
+        }
+        let response = shown
+            .response
+            .on_hover_text(format!("{method} · {}", tab.path.display()));
+        if shown.close_clicked || response.middle_clicked() {
+            actions.push(StripAction::Close(k));
+        } else if response.clicked() {
+            actions.push(StripAction::Focus(k));
+        }
+    }
+    actions
 }
 
 fn index(entries: &[Entry], out: &mut HashMap<PathBuf, String>) {

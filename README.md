@@ -49,8 +49,8 @@ cargo run --release -p phpide-ui -- /path/to/php-project [files...]
 Without a project argument the Welcome screen opens. Extra arguments open
 files in tabs.
 
-Features frozen until v1.0 (Database Tools, frontend language servers,
-Services, Remote Host, Deployment) are hidden by default. To try them:
+Features frozen until v1.0 (frontend language servers, Services, Remote
+Host, Deployment) are hidden by default. To try them:
 
 ```bash
 cargo run --release -p phpide-ui --features experimental -- /path/to/project

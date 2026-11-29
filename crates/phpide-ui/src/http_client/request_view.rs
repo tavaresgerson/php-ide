@@ -1,0 +1,1285 @@
+//! The request tab (19.3): method, URL with its variables highlighted (and
+//! their values on hover), Send/Cancel, the environment, and the sections
+//! — query and path parameters, body, headers, auth (inherited, Basic,
+//! Bearer, API Key, OAuth 2), variables, settings and docs. The response
+//! is on the right (`response_view`).
+
+use eframe::egui::{self, Modifiers};
+use phpide_http::convert;
+use phpide_http::model::*;
+use phpide_http::vars::{references, Vars};
+use phpide_icons::IconId;
+
+use super::tabs::{RequestTab, Section};
+use super::METHODS;
+use crate::design::components::{
+    menu_item, menu_separator, Button, ButtonKind, Checkbox, IconButton, Select, Spinner, TextInput,
+};
+use crate::design::tokens::{space, typography};
+use crate::PhpIdeApp;
+
+/// What the view asks for, done after drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ViewAction {
+    Send,
+    Cancel,
+    Save,
+    Copy(CopyAs),
+    Environment(Option<String>),
+    Environments,
+    GetToken,
+    ClearToken,
+    Reveal,
+    SaveResponse,
+    ClearCookies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyAs {
+    Curl,
+    Guzzle,
+    PhpCurl,
+}
+
+impl CopyAs {
+    pub fn label(self) -> &'static str {
+        match self {
+            CopyAs::Curl => "Copy as cURL",
+            CopyAs::Guzzle => "Copy as PHP (Guzzle)",
+            CopyAs::PhpCurl => "Copy as PHP (ext-curl)",
+        }
+    }
+}
+
+const BODY_MODES: [(&str, BodyMode); 8] = [
+    ("No Body", BodyMode::None),
+    ("JSON", BodyMode::Json),
+    ("Text", BodyMode::Text),
+    ("XML", BodyMode::Xml),
+    ("Form URL Encoded", BodyMode::FormUrlEncoded),
+    ("Multipart Form", BodyMode::MultipartForm),
+    ("GraphQL", BodyMode::GraphQl),
+    ("File", BodyMode::File),
+];
+
+const AUTH_MODES: [(&str, AuthMode); 6] = [
+    ("Inherit", AuthMode::Inherit),
+    ("No Auth", AuthMode::None),
+    ("Basic Auth", AuthMode::Basic),
+    ("Bearer Token", AuthMode::Bearer),
+    ("API Key", AuthMode::ApiKey),
+    ("OAuth 2.0", AuthMode::OAuth2),
+];
+
+const GRANTS: [(&str, &str); 3] = [
+    ("Client Credentials", "client_credentials"),
+    ("Password Credentials", "password"),
+    ("Authorization Code", "authorization_code"),
+];
+
+/// Sets the accessible name of a control drawn without a visible label.
+pub(crate) fn name(ui: &egui::Ui, response: &egui::Response, label: impl Into<String>) {
+    let label = label.into();
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(label));
+}
+
+/// A checkbox without text (its name for screen readers only).
+pub(crate) fn tick(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
+    let response = Checkbox::new(value, "").show(ui);
+    name(ui, &response, label);
+    response.changed()
+}
+
+pub(crate) fn code_area(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    rows: usize,
+) -> bool {
+    let response = ui.add(
+        egui::TextEdit::multiline(text)
+            .id_salt(id)
+            .code_editor()
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY)
+            .lock_focus(true),
+    );
+    name(ui, &response, label);
+    response.changed()
+}
+
+fn label(ui: &mut egui::Ui, text: &str) {
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.label(
+        egui::RichText::new(text)
+            .size(typography::SMALL)
+            .color(p.text_secondary),
+    );
+}
+
+fn field(ui: &mut egui::Ui, text: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let theme = crate::design::current(ui.ctx());
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(150.0, theme.metrics.control),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(typography::LABEL),
+            theme.palette.text_secondary,
+        );
+        body(ui);
+    });
+    ui.add_space(space::S2);
+}
+
+fn text_field(
+    ui: &mut egui::Ui,
+    text: &str,
+    value: &mut String,
+    hint: &str,
+    salt: (u64, &str),
+) -> bool {
+    let mut changed = false;
+    field(ui, text, |ui| {
+        changed = TextInput::new(value)
+            .label(text)
+            .hint(hint)
+            .id_salt(("http-field", salt.0, salt.1))
+            .show(ui)
+            .changed();
+    });
+    changed
+}
+
+/// Ids of the name and value fields of row `row` of a table. The "add"
+/// row uses the ids of the row it becomes, so typing goes on there.
+pub(crate) fn row_ids(
+    table: impl std::hash::Hash + std::fmt::Debug,
+    row: usize,
+) -> (egui::Id, egui::Id) {
+    let table = egui::Id::new(table);
+    (table.with(("name", row)), table.with(("value", row)))
+}
+
+/// Enabled / name / value rows, a delete button each, and an empty row
+/// that adds one. Returns whether anything changed.
+pub(crate) fn kv_table(
+    ui: &mut egui::Ui,
+    id: (u64, &str),
+    rows: &mut Vec<KeyValue>,
+    what: &str,
+    fixed_names: bool,
+) -> bool {
+    let mut changed = false;
+    let mut remove = None;
+    let width = ui.available_width();
+    let name_w = (width * 0.35).clamp(120.0, 320.0);
+    let value_w = (width - name_w - 90.0).max(120.0);
+    for (i, row) in rows.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            changed |= tick(ui, &mut row.enabled, &format!("Enable {what} {}", i + 1));
+            if fixed_names {
+                ui.add_sized([name_w, 20.0], egui::Label::new(&row.name).truncate());
+            } else {
+                let response = TextInput::new(&mut row.name)
+                    .label(format!("{what} {} name", i + 1))
+                    .hint("Name")
+                    .id(row_ids(("http-kv", id.0, id.1), i).0)
+                    .width(name_w)
+                    .show(ui);
+                changed |= response.changed();
+            }
+            let response = TextInput::new(&mut row.value)
+                .label(format!("{what} {} value", i + 1))
+                .hint("Value")
+                .id(row_ids(("http-kv", id.0, id.1), i).1)
+                .width(value_w)
+                .show(ui);
+            changed |= response.changed();
+            if !fixed_names
+                && IconButton::new(IconId::Trash, format!("Remove {what} {}", i + 1))
+                    .show(ui)
+                    .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        rows.remove(i);
+        changed = true;
+    }
+    if !fixed_names {
+        // The empty row: typing in it adds one.
+        let mut name = String::new();
+        let mut value = String::new();
+        ui.horizontal(|ui| {
+            ui.add_space(16.0 + space::S3);
+            let n = TextInput::new(&mut name)
+                .label(format!("New {what} name"))
+                .hint(format!("Add {what}"))
+                .id(row_ids(("http-kv", id.0, id.1), rows.len()).0)
+                .width(name_w)
+                .show(ui);
+            let v = TextInput::new(&mut value)
+                .label(format!("New {what} value"))
+                .hint("Value")
+                .id(row_ids(("http-kv", id.0, id.1), rows.len()).1)
+                .width(value_w)
+                .show(ui);
+            if n.changed() || v.changed() {
+                rows.push(KeyValue::new(name.clone(), value.clone()));
+                changed = true;
+                // The row keeps the keyboard: its fields have these ids.
+            }
+        });
+    }
+    changed
+}
+
+fn select_by<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    current: &mut T,
+    options: &[(&str, T)],
+    width: f32,
+    unknown: &str,
+) -> bool {
+    let mut labels: Vec<&str> = options.iter().map(|(l, _)| *l).collect();
+    let mut index = options.iter().position(|(_, v)| v == current);
+    if index.is_none() {
+        labels.push(unknown);
+        index = Some(labels.len() - 1);
+    }
+    let mut index = index.unwrap_or(0);
+    let changed = Select::new(id, &mut index, &labels)
+        .width(width)
+        .show(ui)
+        .changed();
+    if changed {
+        if let Some((_, v)) = options.get(index) {
+            *current = v.clone();
+            return true;
+        }
+    }
+    false
+}
+
+/// The URL field: variables colored (green known, red unknown) and their
+/// values on hover.
+fn url_field(
+    ui: &mut egui::Ui,
+    tab_id: u64,
+    url: &mut String,
+    vars: &Vars,
+    width: f32,
+) -> egui::Response {
+    let theme = crate::design::current(ui.ctx());
+    let p = theme.palette;
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let (known, missing, plain) = (p.success, p.error, p.text_primary);
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+        let text = buf.as_str();
+        let mut job = egui::text::LayoutJob::default();
+        let format = |color| egui::TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        };
+        let mut last = 0;
+        for (range, name) in references(text) {
+            job.append(&text[last..range.start], 0.0, format(plain));
+            let color = if vars.lookup(&name).is_some() {
+                known
+            } else {
+                missing
+            };
+            job.append(&text[range.clone()], 0.0, format(color));
+            last = range.end;
+        }
+        job.append(&text[last..], 0.0, format(plain));
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
+    };
+    let frame = egui::Frame::new()
+        .fill(p.bg_inset)
+        .stroke(egui::Stroke::new(1.0, p.border_strong))
+        .corner_radius(egui::CornerRadius::same(
+            crate::design::tokens::radius::CONTROL,
+        ))
+        .inner_margin(egui::Margin::symmetric(space::S4 as i8, 5));
+    let response = frame
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(url)
+                    .id_salt(("http-url", tab_id))
+                    .frame(egui::Frame::NONE)
+                    .hint_text("Enter a URL or paste a curl command")
+                    .desired_width(width - 2.0 * space::S4)
+                    .layouter(&mut layouter),
+            )
+        })
+        .inner;
+    name(ui, &response, "URL");
+    let refs = references(url);
+    if refs.is_empty() {
+        return response;
+    }
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(480.0);
+        for (_, var) in refs {
+            let text = match vars.lookup(&var) {
+                Some(_) if vars.is_secret(&var) => format!("{var} = •••••• (secret)"),
+                Some((value, scope)) => format!("{var} = {value}   ({})", scope.label()),
+                None => format!("{var}: no value in this environment"),
+            };
+            ui.label(egui::RichText::new(text).monospace());
+        }
+    })
+}
+
+/// Draws the active request tab.
+pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
+    let Some(index) = app.http.tabs.active else {
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let theme = crate::design::current(&ctx);
+    let p = theme.palette;
+    let mut actions = Vec::new();
+    // Ctrl+Enter sends (also when a field has the keyboard).
+    if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, egui::Key::Enter)) {
+        actions.push(ViewAction::Send);
+    }
+    let path = app.http.tabs.tabs[index].path.clone();
+    let collection = app.http.collection_of(&path).cloned();
+    let environment = collection
+        .as_ref()
+        .and_then(|c| app.http.environments.get(&c.root).cloned());
+    let env_names: Vec<String> = collection
+        .as_ref()
+        .map(|c| c.environments.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
+    let crumbs = collection
+        .as_ref()
+        .map(|c| {
+            let mut parts = vec![c.name.clone()];
+            if let Ok(rel) = path.parent().unwrap_or(&path).strip_prefix(&c.root) {
+                parts.extend(
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+                );
+            }
+            parts.join(" › ")
+        })
+        .unwrap_or_default();
+    let secrets = app.http.secrets.clone();
+    let verify_tls = &mut app.http.verify_tls;
+    let tokens = app.http.tokens.clone();
+    let root = collection.as_ref().map(|c| c.root.clone());
+    let jar: Vec<phpide_http::cookies::Cookie> = app
+        .http
+        .cookies
+        .lock()
+        .map(|j| j.cookies().into_iter().cloned().collect())
+        .unwrap_or_default();
+    let fetching_token = app.http.token_job.is_some();
+    let tab = &mut app.http.tabs.tabs[index];
+    let vars = match &collection {
+        Some(c) => {
+            let request = tab.file.value.clone();
+            tab.context(c, environment.as_deref(), &secrets)
+                .vars(&request)
+        }
+        None => Vars::new(),
+    };
+
+    ui.add_space(space::S3);
+    // Where the request is, and the environment.
+    ui.horizontal(|ui| {
+        ui.add_space(space::S5);
+        ui.label(
+            egui::RichText::new(&crumbs)
+                .size(typography::SMALL)
+                .color(p.text_muted),
+        );
+        if tab.dirty() {
+            ui.label(
+                egui::RichText::new("● unsaved")
+                    .size(typography::SMALL)
+                    .color(p.warning),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(space::S4);
+            if IconButton::new(IconId::Settings, "Environments…")
+                .show(ui)
+                .clicked()
+            {
+                actions.push(ViewAction::Environments);
+            }
+            let mut labels: Vec<&str> = vec!["No Environment"];
+            labels.extend(env_names.iter().map(String::as_str));
+            let mut selected = environment
+                .as_ref()
+                .and_then(|e| env_names.iter().position(|n| n == e))
+                .map_or(0, |i| i + 1);
+            let response = Select::new(("http-env", tab.id), &mut selected, &labels)
+                .width(180.0)
+                .show(ui);
+            name(ui, &response, "Environment");
+            if response.changed() {
+                actions.push(ViewAction::Environment(
+                    env_names.get(selected.wrapping_sub(1)).cloned(),
+                ));
+            }
+        });
+    });
+    ui.add_space(space::S2);
+
+    // Method, URL, Send.
+    let before_url = tab.file.value.url.clone();
+    ui.horizontal(|ui| {
+        ui.add_space(space::S5);
+        let request = &mut tab.file.value;
+        let mut methods: Vec<&str> = METHODS.to_vec();
+        if !methods.contains(&request.method.as_str()) {
+            methods.push(request.method.as_str());
+        }
+        let mut m = methods
+            .iter()
+            .position(|x| *x == request.method)
+            .unwrap_or(0);
+        let response = Select::new(("http-method", tab.id), &mut m, &methods)
+            .width(104.0)
+            .show(ui);
+        name(ui, &response, "Method");
+        if response.changed() {
+            request.method = methods[m].to_string();
+        }
+        let width = (ui.available_width() - 150.0).max(200.0);
+        url_field(ui, tab.id, &mut request.url, &vars, width);
+        if tab.running.is_some() {
+            if Button::new("Cancel")
+                .kind(ButtonKind::Secondary)
+                .show(ui)
+                .clicked()
+            {
+                actions.push(ViewAction::Cancel);
+            }
+        } else if Button::primary("Send")
+            .icon(IconId::HttpRequest)
+            .show(ui)
+            .clicked()
+        {
+            actions.push(ViewAction::Send);
+        }
+        let more = IconButton::new(IconId::More, "Request actions").show(ui);
+        egui::Popup::menu(&more).show(|ui| {
+            ui.set_min_width(240.0);
+            if menu_item(ui, Some(IconId::Save), "Save Request", "Ctrl+S", true).clicked() {
+                actions.push(ViewAction::Save);
+                ui.close();
+            }
+            menu_separator(ui);
+            for copy in [CopyAs::Curl, CopyAs::Guzzle, CopyAs::PhpCurl] {
+                if menu_item(ui, Some(IconId::Copy), copy.label(), "", true).clicked() {
+                    actions.push(ViewAction::Copy(copy));
+                    ui.close();
+                }
+            }
+            menu_separator(ui);
+            if menu_item(ui, Some(IconId::Locate), "Reveal in HTTP Client", "", true).clicked() {
+                actions.push(ViewAction::Reveal);
+                ui.close();
+            }
+        });
+    });
+    // A pasted curl command becomes the request.
+    let request = &mut tab.file.value;
+    if request.url != before_url {
+        let typed = request.url.trim_start();
+        if typed.starts_with("curl ") || typed.starts_with("curl\t") {
+            match convert::parse_curl(typed) {
+                Ok(parsed) => {
+                    request.method = parsed.method;
+                    request.url = parsed.url;
+                    request.query = parsed.query;
+                    request.path = parsed.path;
+                    request.headers = parsed.headers;
+                    request.body = parsed.body;
+                    request.auth = parsed.auth;
+                    tab.status = "The curl command was turned into this request".into();
+                }
+                Err(e) => tab.status = e,
+            }
+        } else {
+            request.query = convert::merge_query(&request.url, &request.query);
+            request.path = convert::path_params(&request.url, &request.path);
+        }
+    }
+    if !tab.status.is_empty() || !tab.warnings.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(space::S5);
+            for w in &tab.warnings {
+                ui.label(
+                    egui::RichText::new(w)
+                        .size(typography::SMALL)
+                        .color(p.warning),
+                );
+            }
+            if !tab.status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&tab.status)
+                        .size(typography::SMALL)
+                        .color(p.text_muted),
+                );
+            }
+        });
+    }
+    ui.add_space(space::S3);
+    let separator = ui.available_rect_before_wrap();
+    ui.painter().hline(
+        separator.x_range(),
+        separator.top(),
+        egui::Stroke::new(1.0, p.border_subtle),
+    );
+
+    // The response on the right.
+    let half = (ui.available_width() / 2.0).max(300.0);
+    egui::Panel::right(egui::Id::new(("http-response-panel", tab.id)))
+        .resizable(true)
+        .default_size(half)
+        .min_size(260.0)
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg_editor)
+                .inner_margin(egui::Margin::same(space::S4 as i8)),
+        )
+        .show(ui, |ui| {
+            // The panel keeps its width when the response is short.
+            ui.set_min_width(ui.available_width());
+            super::response_view::show(ui, tab, &jar, &mut actions)
+        });
+
+    // The sections of the request.
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg_editor)
+                .inner_margin(egui::Margin::symmetric(space::S5 as i8, space::S3 as i8)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for section in Section::ALL {
+                    let count = match section {
+                        Section::Params => {
+                            tab.file.value.query.iter().filter(|q| q.enabled).count()
+                                + tab.file.value.path.len()
+                        }
+                        Section::Headers => {
+                            tab.file.value.headers.iter().filter(|h| h.enabled).count()
+                        }
+                        Section::Vars => {
+                            tab.file.value.vars_req.iter().filter(|v| v.enabled).count()
+                        }
+                        _ => 0,
+                    };
+                    let text = if count > 0 {
+                        format!("{} {count}", section.label())
+                    } else {
+                        section.label().to_string()
+                    };
+                    if ui.selectable_label(tab.section == section, text).clicked() {
+                        tab.section = section;
+                    }
+                }
+            });
+            ui.add_space(space::S3);
+            egui::ScrollArea::vertical()
+                .id_salt(("http-request-sections", tab.id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| match tab.section {
+                    Section::Params => params(ui, tab),
+                    Section::Body => body(ui, tab),
+                    Section::Headers => {
+                        kv_table(
+                            ui,
+                            (tab.id, "headers"),
+                            &mut tab.file.value.headers,
+                            "header",
+                            false,
+                        );
+                    }
+                    Section::Auth => auth(
+                        ui,
+                        tab,
+                        &vars,
+                        root.as_deref(),
+                        &tokens,
+                        fetching_token,
+                        &mut actions,
+                    ),
+                    Section::Vars => variables(ui, tab, &vars),
+                    Section::Settings => settings(ui, tab, verify_tls),
+                    Section::Docs => {
+                        label(ui, "Documentation (Markdown) kept in the request file");
+                        code_area(
+                            ui,
+                            &mut tab.file.value.docs,
+                            ("http-docs", tab.id),
+                            "Docs",
+                            16,
+                        );
+                    }
+                });
+        });
+    if fetching_token || tab.running.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    for action in actions {
+        apply(app, &ctx, index, action);
+    }
+}
+
+fn params(ui: &mut egui::Ui, tab: &mut RequestTab) {
+    label(ui, "Query parameters");
+    let id = tab.id;
+    let request = &mut tab.file.value;
+    if kv_table(
+        ui,
+        (id, "query"),
+        &mut request.query,
+        "query parameter",
+        false,
+    ) {
+        request.url = convert::with_query(&request.url, &request.query);
+    }
+    ui.add_space(space::S5);
+    label(ui, "Path parameters (:name in the URL)");
+    if request.path.is_empty() {
+        let p = crate::design::current(ui.ctx()).palette;
+        ui.label(
+            egui::RichText::new("None. Write /users/:id in the URL to add one.")
+                .color(p.text_muted),
+        );
+    } else {
+        kv_table(ui, (id, "path"), &mut request.path, "path parameter", true);
+    }
+}
+
+fn body(ui: &mut egui::Ui, tab: &mut RequestTab) {
+    let id = tab.id;
+    let p = crate::design::current(ui.ctx()).palette;
+    let body = &mut tab.file.value.body;
+    ui.horizontal(|ui| {
+        let unknown = format!("Other ({})", body.mode.bru_name());
+        select_by(
+            ui,
+            ("http-body-mode", id),
+            &mut body.mode,
+            &BODY_MODES,
+            200.0,
+            &unknown,
+        );
+        if body.mode == BodyMode::Json
+            && Button::new("Format")
+                .kind(ButtonKind::Ghost)
+                .show(ui)
+                .clicked()
+        {
+            match phpide_http::json::pretty_text(&body.json) {
+                Some(pretty) => body.json = pretty,
+                None => {
+                    tab.status =
+                        "The JSON body is not valid JSON (variables outside strings?)".into()
+                }
+            }
+        }
+    });
+    ui.add_space(space::S3);
+    let body = &mut tab.file.value.body;
+    match body.mode.clone() {
+        BodyMode::None => {
+            ui.label(egui::RichText::new("This request has no body.").color(p.text_muted));
+        }
+        BodyMode::Json => {
+            code_area(ui, &mut body.json, ("http-json", id), "JSON body", 18);
+        }
+        BodyMode::Text => {
+            code_area(ui, &mut body.text, ("http-text", id), "Text body", 18);
+        }
+        BodyMode::Xml => {
+            code_area(ui, &mut body.xml, ("http-xml", id), "XML body", 18);
+        }
+        BodyMode::Sparql => {
+            code_area(ui, &mut body.sparql, ("http-sparql", id), "SPARQL body", 18);
+        }
+        BodyMode::FormUrlEncoded => {
+            kv_table(ui, (id, "form"), &mut body.form_urlencoded, "field", false);
+        }
+        BodyMode::MultipartForm => multipart(ui, id, &mut body.multipart),
+        BodyMode::GraphQl => {
+            label(ui, "Query");
+            code_area(
+                ui,
+                &mut body.graphql_query,
+                ("http-gql", id),
+                "GraphQL query",
+                12,
+            );
+            ui.add_space(space::S3);
+            label(ui, "Variables (JSON)");
+            code_area(
+                ui,
+                &mut body.graphql_variables,
+                ("http-gql-vars", id),
+                "GraphQL variables",
+                6,
+            );
+        }
+        BodyMode::File => {
+            if body.files.is_empty() {
+                body.files.push(FileBody {
+                    selected: true,
+                    ..FileBody::default()
+                });
+            }
+            let index = body.files.iter().position(|f| f.selected).unwrap_or(0);
+            let file = &mut body.files[index];
+            text_field(
+                ui,
+                "File",
+                &mut file.path,
+                "Path, absolute or from the collection",
+                (id, "file-path"),
+            );
+            text_field(
+                ui,
+                "Content type",
+                &mut file.content_type,
+                "From the extension",
+                (id, "file-ct"),
+            );
+        }
+        BodyMode::Other(mode) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "The \"{mode}\" body is kept as it is; the IDE does not edit it."
+                ))
+                .color(p.text_muted),
+            );
+        }
+    }
+}
+
+fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
+    let width = ui.available_width();
+    let name_w = (width * 0.28).clamp(110.0, 260.0);
+    let value_w = (width - name_w - 210.0).max(120.0);
+    let mut remove = None;
+    for (i, field) in fields.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            tick(ui, &mut field.enabled, &format!("Enable field {}", i + 1));
+            TextInput::new(&mut field.name)
+                .label(format!("Field {} name", i + 1))
+                .hint("Name")
+                .id_salt(("http-mp-name", id, i))
+                .width(name_w)
+                .show(ui);
+            let mut kind = usize::from(field.is_file);
+            let response = Select::new(("http-mp-kind", id, i), &mut kind, &["Text", "File"])
+                .width(80.0)
+                .show(ui);
+            name(ui, &response, format!("Field {} type", i + 1));
+            if response.changed() {
+                field.is_file = kind == 1;
+            }
+            if field.is_file {
+                let mut path = field.files.first().cloned().unwrap_or_default();
+                if TextInput::new(&mut path)
+                    .label(format!("Field {} file", i + 1))
+                    .hint("Path, absolute or from the collection")
+                    .id_salt(("http-mp-file", id, i))
+                    .width(value_w)
+                    .show(ui)
+                    .changed()
+                {
+                    field.files = vec![path];
+                }
+            } else {
+                TextInput::new(&mut field.value)
+                    .label(format!("Field {} value", i + 1))
+                    .hint("Value")
+                    .id_salt(("http-mp-value", id, i))
+                    .width(value_w)
+                    .show(ui);
+            }
+            if IconButton::new(IconId::Trash, format!("Remove field {}", i + 1))
+                .show(ui)
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        fields.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if Button::new("Add Text Field")
+            .icon(IconId::Plus)
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            fields.push(MultipartField {
+                enabled: true,
+                ..MultipartField::default()
+            });
+        }
+        if Button::new("Add File Field")
+            .icon(IconId::Plus)
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            fields.push(MultipartField {
+                enabled: true,
+                is_file: true,
+                ..MultipartField::default()
+            });
+        }
+    });
+}
+
+fn auth(
+    ui: &mut egui::Ui,
+    tab: &mut RequestTab,
+    vars: &Vars,
+    root: Option<&std::path::Path>,
+    tokens: &std::collections::HashMap<String, phpide_http::oauth2::Token>,
+    fetching: bool,
+    actions: &mut Vec<ViewAction>,
+) {
+    let id = tab.id;
+    let p = crate::design::current(ui.ctx()).palette;
+    let auth = &mut tab.file.value.auth;
+    field(ui, "Type", |ui| {
+        let unknown = format!("{} (not editable)", auth.mode.bru_name());
+        if select_by(
+            ui,
+            ("http-auth-mode", id),
+            &mut auth.mode,
+            &AUTH_MODES,
+            200.0,
+            &unknown,
+        ) {
+            match auth.mode {
+                AuthMode::Basic if auth.basic.is_none() => {
+                    auth.basic = Some(Credentials::default())
+                }
+                AuthMode::Bearer if auth.bearer.is_none() => auth.bearer = Some(String::new()),
+                AuthMode::ApiKey if auth.apikey.is_none() => {
+                    auth.apikey = Some(ApiKey {
+                        placement: "header".into(),
+                        ..ApiKey::default()
+                    })
+                }
+                AuthMode::OAuth2 if auth.oauth2.is_none() => {
+                    auth.oauth2 = Some(OAuth2 {
+                        grant_type: "client_credentials".into(),
+                        credentials_placement: "body".into(),
+                        token_placement: "header".into(),
+                        token_header_prefix: "Bearer".into(),
+                        auto_fetch_token: true,
+                        auto_refresh_token: true,
+                        ..OAuth2::default()
+                    })
+                }
+                _ => {}
+            }
+        }
+    });
+    match auth.mode.clone() {
+        AuthMode::Inherit => {
+            ui.label(
+                egui::RichText::new("Uses the auth of the folder or the collection.")
+                    .color(p.text_muted),
+            );
+        }
+        AuthMode::None => {}
+        AuthMode::Basic => {
+            let c = auth.basic.get_or_insert_with(Credentials::default);
+            text_field(ui, "Username", &mut c.username, "", (id, "basic-user"));
+            text_field(ui, "Password", &mut c.password, "", (id, "basic-password"));
+        }
+        AuthMode::Bearer => {
+            let t = auth.bearer.get_or_insert_with(String::new);
+            text_field(ui, "Token", t, "{{token}}", (id, "bearer"));
+        }
+        AuthMode::ApiKey => {
+            let k = auth.apikey.get_or_insert_with(ApiKey::default);
+            text_field(ui, "Key", &mut k.key, "X-API-Key", (id, "apikey-key"));
+            text_field(
+                ui,
+                "Value",
+                &mut k.value,
+                "{{apiKey}}",
+                (id, "apikey-value"),
+            );
+            field(ui, "Add to", |ui| {
+                let mut placement = k.placement.clone();
+                if select_by(
+                    ui,
+                    ("http-apikey-in", id),
+                    &mut placement,
+                    &[
+                        ("Header", "header".to_string()),
+                        ("Query Params", "queryparams".to_string()),
+                    ],
+                    160.0,
+                    "Header",
+                ) {
+                    k.placement = placement;
+                }
+            });
+        }
+        AuthMode::OAuth2 => {
+            let o = auth.oauth2.get_or_insert_with(OAuth2::default);
+            field(ui, "Grant type", |ui| {
+                let options: Vec<(&str, String)> =
+                    GRANTS.iter().map(|(l, v)| (*l, v.to_string())).collect();
+                let mut grant = o.grant_type.clone();
+                if select_by(ui, ("http-grant", id), &mut grant, &options, 220.0, "Other") {
+                    o.grant_type = grant;
+                }
+            });
+            if o.grant_type == "authorization_code" {
+                text_field(
+                    ui,
+                    "Authorization URL",
+                    &mut o.authorization_url,
+                    "https://…/authorize",
+                    (id, "o-auth-url"),
+                );
+                text_field(
+                    ui,
+                    "Callback URL",
+                    &mut o.callback_url,
+                    "http://127.0.0.1:8765/callback",
+                    (id, "o-callback"),
+                );
+            }
+            text_field(
+                ui,
+                "Access token URL",
+                &mut o.access_token_url,
+                "https://…/token",
+                (id, "o-token-url"),
+            );
+            text_field(ui, "Client ID", &mut o.client_id, "", (id, "o-client-id"));
+            text_field(
+                ui,
+                "Client secret",
+                &mut o.client_secret,
+                "",
+                (id, "o-client-secret"),
+            );
+            if o.grant_type == "password" {
+                text_field(ui, "Username", &mut o.username, "", (id, "o-user"));
+                text_field(ui, "Password", &mut o.password, "", (id, "o-password"));
+            }
+            text_field(ui, "Scope", &mut o.scope, "read write", (id, "o-scope"));
+            if o.grant_type == "authorization_code" {
+                field(ui, "PKCE", |ui| {
+                    tick(ui, &mut o.pkce, "Use PKCE");
+                });
+            }
+            field(ui, "Client credentials in", |ui| {
+                let mut placement = if o.credentials_placement.is_empty() {
+                    "body".to_string()
+                } else {
+                    o.credentials_placement.clone()
+                };
+                if select_by(
+                    ui,
+                    ("http-o-cred", id),
+                    &mut placement,
+                    &[
+                        ("Request Body", "body".to_string()),
+                        ("Basic Auth Header", "basic_auth_header".to_string()),
+                    ],
+                    200.0,
+                    "Request Body",
+                ) {
+                    o.credentials_placement = placement;
+                }
+            });
+            field(ui, "Token in", |ui| {
+                let mut placement = if o.token_placement.is_empty() {
+                    "header".to_string()
+                } else {
+                    o.token_placement.clone()
+                };
+                if select_by(
+                    ui,
+                    ("http-o-place", id),
+                    &mut placement,
+                    &[("Header", "header".to_string()), ("URL", "url".to_string())],
+                    160.0,
+                    "Header",
+                ) {
+                    o.token_placement = placement;
+                }
+            });
+            if o.token_placement != "url" {
+                text_field(
+                    ui,
+                    "Header prefix",
+                    &mut o.token_header_prefix,
+                    "Bearer",
+                    (id, "o-prefix"),
+                );
+            }
+            ui.add_space(space::S3);
+            let cfg = phpide_http::prepare::interpolate_oauth2(o, vars);
+            let current = root
+                .and_then(|root| tokens.get(&phpide_http::oauth2::cache_key(root, &cfg)))
+                .cloned();
+            ui.horizontal(|ui| {
+                ui.add_space(150.0);
+                if fetching {
+                    let _ = Spinner::show(ui, 14.0);
+                    ui.label("Getting a token…");
+                } else if Button::new("Get Token")
+                    .kind(ButtonKind::Secondary)
+                    .show(ui)
+                    .clicked()
+                {
+                    actions.push(ViewAction::GetToken);
+                }
+                if current.is_some()
+                    && Button::new("Clear Token")
+                        .kind(ButtonKind::Ghost)
+                        .show(ui)
+                        .clicked()
+                {
+                    actions.push(ViewAction::ClearToken);
+                }
+            });
+            match current {
+                Some(t) => {
+                    let left = t
+                        .expires_at
+                        .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
+                        .map(|d| format!(", expires in {} min", d.as_secs() / 60))
+                        .unwrap_or_default();
+                    let shown: String = t.access_token.chars().take(24).collect();
+                    ui.label(
+                        egui::RichText::new(format!("Token: {shown}…{left}"))
+                            .monospace()
+                            .color(p.success),
+                    );
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("No token yet: Send gets one first.")
+                            .color(p.text_muted),
+                    );
+                }
+            }
+        }
+        AuthMode::Digest | AuthMode::Other(_) => {
+            ui.label(
+                egui::RichText::new("This auth is kept in the file but not sent by the IDE yet.")
+                    .color(p.warning),
+            );
+        }
+    }
+}
+
+fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars) {
+    let id = tab.id;
+    let p = crate::design::current(ui.ctx()).palette;
+    label(ui, "Request variables (before the request)");
+    let mut rows: Vec<KeyValue> = tab
+        .file
+        .value
+        .vars_req
+        .iter()
+        .map(|v| KeyValue {
+            name: v.name.clone(),
+            value: v.value.clone(),
+            enabled: v.enabled,
+            ..KeyValue::default()
+        })
+        .collect();
+    if kv_table(ui, (id, "vars"), &mut rows, "variable", false) {
+        let old = std::mem::take(&mut tab.file.value.vars_req);
+        tab.file.value.vars_req = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, kv)| {
+                let mut v = old.get(i).cloned().unwrap_or_default();
+                v.name = kv.name;
+                v.value = kv.value;
+                v.enabled = kv.enabled;
+                v
+            })
+            .collect();
+    }
+    ui.add_space(space::S5);
+    label(ui, "Variables in force (by precedence)");
+    egui::Grid::new(("http-vars-grid", id))
+        .num_columns(3)
+        .spacing([space::S5, space::S2])
+        .show(ui, |ui| {
+            for (name, value, scope) in vars.all() {
+                ui.label(egui::RichText::new(&name).monospace());
+                let shown = if vars.is_secret(&name) {
+                    "••••••".to_string()
+                } else {
+                    value
+                };
+                ui.label(
+                    egui::RichText::new(shown)
+                        .monospace()
+                        .color(p.text_secondary),
+                );
+                ui.label(
+                    egui::RichText::new(scope.label())
+                        .size(typography::SMALL)
+                        .color(p.text_muted),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn settings(ui: &mut egui::Ui, tab: &mut RequestTab, verify_tls: &mut bool) {
+    let id = tab.id;
+    let s = &mut tab.file.value.settings;
+    let mut timeout = s
+        .timeout
+        .filter(|t| *t > 0)
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    if text_field(
+        ui,
+        "Timeout (ms)",
+        &mut timeout,
+        "No limit",
+        (id, "timeout"),
+    ) {
+        s.timeout = timeout.trim().parse::<i64>().ok().or(Some(0));
+    }
+    field(ui, "Follow redirects", |ui| {
+        let mut follow = s.follow_redirects.unwrap_or(true);
+        if tick(ui, &mut follow, "Follow redirects") {
+            s.follow_redirects = Some(follow);
+        }
+    });
+    let mut max = s.max_redirects.unwrap_or(5).to_string();
+    if text_field(ui, "Max redirects", &mut max, "5", (id, "max-redirects")) {
+        if let Ok(n) = max.trim().parse::<i64>() {
+            s.max_redirects = Some(n.clamp(0, 50));
+        }
+    }
+    ui.add_space(space::S5);
+    label(ui, "IDE settings (every request, this session)");
+    field(ui, "Verify TLS certificates", |ui| {
+        tick(ui, verify_tls, "Verify TLS certificates");
+    });
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.label(
+        egui::RichText::new("The system proxy (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) is used.")
+            .size(typography::SMALL)
+            .color(p.text_muted),
+    );
+}
+
+fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAction) {
+    match action {
+        ViewAction::Send => super::send_tab(app, index),
+        ViewAction::Cancel => {
+            if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                tab.cancel();
+            }
+        }
+        ViewAction::Save => super::save_tab(app, index),
+        ViewAction::Copy(kind) => {
+            let text = super::copy_as(app, index, kind);
+            match text {
+                Ok(text) => {
+                    ctx.copy_text(text);
+                    app.http.status =
+                        format!("{} copied", kind.label().trim_start_matches("Copy as "));
+                    if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                        tab.status = app.http.status.clone();
+                    }
+                }
+                Err(e) => {
+                    if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                        tab.status = e;
+                    }
+                }
+            }
+        }
+        ViewAction::Environment(name) => {
+            let Some(root) = app
+                .http
+                .tabs
+                .tabs
+                .get(index)
+                .and_then(|t| app.http.collection_of(&t.path))
+                .map(|c| c.root.clone())
+            else {
+                return;
+            };
+            match name {
+                Some(n) => {
+                    app.http.environments.insert(root, n);
+                }
+                None => {
+                    app.http.environments.remove(&root);
+                }
+            }
+            for tab in &mut app.http.tabs.tabs {
+                tab.forget_context();
+            }
+        }
+        ViewAction::Environments => {
+            if let Some(root) = app
+                .http
+                .tabs
+                .tabs
+                .get(index)
+                .and_then(|t| app.http.collection_of(&t.path))
+                .map(|c| c.root.clone())
+            {
+                super::open_environments(app, &root);
+            }
+        }
+        ViewAction::GetToken => super::get_token(app, index),
+        ViewAction::ClearToken => super::clear_token(app, index),
+        ViewAction::Reveal => {
+            if let Some(path) = app.http.tabs.tabs.get(index).map(|t| t.path.clone()) {
+                app.tw
+                    .set_visible(crate::toolwindows::ToolWindow::HttpClient, true);
+                app.http.select_revealed(&path);
+            }
+        }
+        ViewAction::SaveResponse => super::dialogs::open_save_response(app, index),
+        ViewAction::ClearCookies => {
+            if let Ok(mut jar) = app.http.cookies.lock() {
+                jar.clear();
+            }
+        }
+    }
+}

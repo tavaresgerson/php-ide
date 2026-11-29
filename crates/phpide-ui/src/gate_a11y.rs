@@ -106,6 +106,7 @@ fn every_control_has_a_name_on_the_main_screens() {
         ToolWindow::Bookmarks,
         ToolWindow::Notifications,
         ToolWindow::Database,
+        ToolWindow::HttpClient,
     ] {
         h.state_mut().tw.set_visible(tw, true);
         audit(&mut h, tw.title(), &mut findings);

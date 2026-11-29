@@ -350,15 +350,24 @@ pub fn parse_curl(command: &str) -> Result<Request, String> {
         } else if content_type.contains("xml") {
             request.body.mode = BodyMode::Xml;
             request.body.xml = body;
-        } else if content_type.is_empty() || content_type.contains("x-www-form-urlencoded") {
+        } else if (content_type.is_empty() || content_type.contains("x-www-form-urlencoded"))
+            && body.split('&').all(|pair| pair.contains('='))
+        {
             request.body.mode = BodyMode::FormUrlEncoded;
             request.body.form_urlencoded = url::form_urlencoded::parse(body.as_bytes())
                 .map(|(n, v)| KeyValue::new(n, v))
                 .collect();
             headers.retain(|h| !h.name.eq_ignore_ascii_case("content-type"));
         } else {
+            // Not name=value pairs: sent as written, as curl does.
             request.body.mode = BodyMode::Text;
             request.body.text = body;
+            if content_type.is_empty() {
+                headers.push(KeyValue::new(
+                    "Content-Type",
+                    "application/x-www-form-urlencoded",
+                ));
+            }
         }
     }
     let method = method.unwrap_or_else(|| {
@@ -654,6 +663,13 @@ mod tests {
         assert_eq!(form.method, "PUT");
         assert_eq!(form.body.mode, BodyMode::FormUrlEncoded);
         assert_eq!(form.body.form_urlencoded[1].value, "two words");
+        // Data that is not name=value pairs goes as written.
+        let raw = parse_curl("curl -X PUT https://x.test/a --data-raw 'plain text'").unwrap();
+        assert_eq!(
+            (raw.body.mode.clone(), raw.body.text.as_str()),
+            (BodyMode::Text, "plain text")
+        );
+        assert_eq!(raw.headers[0].value, "application/x-www-form-urlencoded");
         assert_eq!(form.auth.basic.as_ref().unwrap().password, "pw");
         let multipart =
             parse_curl("curl http://h/up -F title=Hi -F 'doc=@/tmp/a.pdf;type=application/pdf'")

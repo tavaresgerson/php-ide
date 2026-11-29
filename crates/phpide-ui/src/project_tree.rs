@@ -1946,11 +1946,13 @@ impl PhpIdeApp {
             }
         }
         self.ws.recent_files.retain(|p| !p.starts_with(from));
+        self.http.tabs.on_moved(from, to);
     }
 
     /// Clean tabs of deleted files close; modified ones stay open so their
     /// text can still be saved elsewhere.
     pub(crate) fn on_path_deleted(&mut self, deleted: &Path) {
+        self.http.tabs.on_deleted(deleted);
         let mut i = 0;
         while i < self.ws.buffers.len() {
             let buffer = &self.ws.buffers[i];
