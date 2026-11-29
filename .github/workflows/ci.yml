@@ -71,9 +71,9 @@ jobs:
           if-no-files-found: ignore
 
   database:
-    # Real PostgreSQL (plain and with TLS), MySQL and MariaDB, started by
-    # scripts/db-test-servers.sh, and SSH tunnels through an sshd run by the
-    # test itself.
+    # Real PostgreSQL (plain and with TLS), MySQL, MariaDB, Redis and MongoDB
+    # (plain and with TLS), started by scripts/db-test-servers.sh, and SSH
+    # tunnels through an sshd run by the test itself.
     # Tests that need them print "BLOCKED" and return when they are
     # missing: this job fails if any did. `package` waits for it.
     runs-on: ubuntu-24.04
@@ -85,7 +85,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-client openssh-server
-      - name: Database servers (PostgreSQL 17, PostgreSQL 17 with TLS, MySQL 8.4, MariaDB 11.4)
+      - name: Database servers (PostgreSQL 17 plain and TLS, MySQL 8.4, MariaDB 11.4, Redis 7 and MongoDB 7 plain and TLS)
         run: scripts/db-test-servers.sh up | sed 's/^export //' >> "$GITHUB_ENV"
       - name: phpide-db against the servers
         shell: bash
@@ -104,6 +104,9 @@ jobs:
       - name: Export, import, dump and restore (Phase 18 gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked gate_db_transfer -- --nocapture 2>&1 | tee -a db.log
+      - name: Redis and MongoDB (Phase 22 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_db_nosql -- --nocapture 2>&1 | tee -a db.log
       - name: Data editor with a million rows (measured)
         shell: bash
         run: |

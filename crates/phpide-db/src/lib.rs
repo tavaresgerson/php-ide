@@ -14,6 +14,7 @@ pub mod env_detect;
 pub mod formats;
 pub mod grid;
 pub mod introspect;
+pub mod nosql;
 pub mod plan;
 pub mod secrets;
 pub mod statements;

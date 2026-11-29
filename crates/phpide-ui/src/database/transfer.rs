@@ -115,7 +115,7 @@ fn error_text(error: &phpide_core::IdeError) -> String {
 
 /// A path typed in a field: `~` is the home folder, a relative path is in
 /// the project.
-fn resolve(root: &Path, text: &str) -> PathBuf {
+pub(super) fn resolve(root: &Path, text: &str) -> PathBuf {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -130,7 +130,7 @@ fn resolve(root: &Path, text: &str) -> PathBuf {
     }
 }
 
-fn field(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn field(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(
@@ -152,7 +152,7 @@ fn field(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(space::S2);
 }
 
-fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
+pub(super) fn note(ui: &mut egui::Ui, text: &str, warning: bool) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.label(
         egui::RichText::new(text)
@@ -170,7 +170,7 @@ fn one_char(text: &str, fallback: char) -> char {
 
 /// The buttons of a dialog: Cancel while it runs; the action and Close
 /// otherwise.
-fn footer(
+pub(super) fn footer(
     ui: &mut egui::Ui,
     running: bool,
     can_start: bool,
@@ -208,6 +208,9 @@ pub(crate) enum TransferDialog {
     Export(Box<ExportDialog>),
     Import(Box<ImportDialog>),
     Dump(Box<DumpDialog>),
+    /// Redis keys and MongoDB documents as JSON (Phase 22).
+    NosqlExport(Box<super::nosql_transfer::NosqlExport>),
+    NosqlImport(Box<super::nosql_transfer::NosqlImport>),
 }
 
 /// Shows the open transfer dialog (every frame).
@@ -233,6 +236,17 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 app.db.refresh_source(&dialog.source.id);
             }
             app.db.tools_folder = dialog.folder.clone();
+            keep
+        }
+        TransferDialog::NosqlExport(dialog) => {
+            super::nosql_transfer::export_dialog(dialog, ctx, &root, &secrets)
+        }
+        TransferDialog::NosqlImport(dialog) => {
+            let keep = super::nosql_transfer::import_dialog(dialog, ctx, &root, &secrets);
+            if let Some(refresh) = dialog.imported.take() {
+                let id = dialog.source_id();
+                app.db.after_nosql_import(&id, refresh);
+            }
             keep
         }
     };

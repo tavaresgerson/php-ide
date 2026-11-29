@@ -115,6 +115,16 @@ pub(crate) enum Node {
     Item(String, String, String, Folder, String),
     /// "Loading…", errors and hints.
     Message(String, usize),
+    /// Redis (by number) and MongoDB databases.
+    NosqlDb(String, String),
+    /// Redis: the keys under a prefix (`user:`), and a key.
+    KeyFolder(String, String, Vec<u8>),
+    Key(String, String, Vec<u8>),
+    /// Redis: the next keys SCAN reads.
+    MoreKeys(String, String),
+    /// MongoDB: a collection (or a view) and an index.
+    Collection(String, String, String),
+    MongoIndex(String, String, String, String),
 }
 
 impl Node {
@@ -126,8 +136,27 @@ impl Node {
             | Node::Object(id, _, _, _)
             | Node::Folder(id, _, _, _)
             | Node::Item(id, _, _, _, _)
-            | Node::Message(id, _) => id,
+            | Node::Message(id, _)
+            | Node::NosqlDb(id, _)
+            | Node::KeyFolder(id, _, _)
+            | Node::Key(id, _, _)
+            | Node::MoreKeys(id, _)
+            | Node::Collection(id, _, _)
+            | Node::MongoIndex(id, _, _, _) => id,
         }
+    }
+
+    /// A Redis or MongoDB node (under its data source).
+    pub fn is_nosql(&self) -> bool {
+        matches!(
+            self,
+            Node::NosqlDb(..)
+                | Node::KeyFolder(..)
+                | Node::Key(..)
+                | Node::MoreKeys(..)
+                | Node::Collection(..)
+                | Node::MongoIndex(..)
+        )
     }
 
     fn schema(&self) -> Option<&str> {
@@ -150,7 +179,11 @@ impl Node {
             Node::Object(_, _, _, key) => key.split('(').next().unwrap_or(key).to_string(),
             Node::Folder(_, _, _, folder) => folder.label().to_string(),
             Node::Item(_, _, _, _, name) => name.clone(),
-            Node::Message(_, _) => String::new(),
+            Node::Message(_, _) | Node::MoreKeys(..) => String::new(),
+            Node::NosqlDb(_, name)
+            | Node::Collection(_, _, name)
+            | Node::MongoIndex(_, _, _, name) => name.clone(),
+            Node::KeyFolder(_, _, key) | Node::Key(_, _, key) => phpide_db::nosql::bytes_text(key),
         }
     }
 }
@@ -198,7 +231,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    fn message(id: &str, depth: usize, index: usize, text: String, tint: Tint) -> Row {
+    pub(super) fn message(id: &str, depth: usize, index: usize, text: String, tint: Tint) -> Row {
         Row {
             node: Node::Message(id.to_string(), index),
             depth,
@@ -312,6 +345,10 @@ pub(crate) fn rows(db: &DatabaseState) -> Vec<Row> {
         }
         if let Some(Link::Failed(error)) = link {
             out.push(Row::message(id, 1, 0, error.clone(), Tint::Error));
+        }
+        if !source.driver.is_sql() {
+            super::nosql::rows(&mut out, db, source, &filter);
+            continue;
         }
         let catalog = db.catalogs.get(id);
         let schemas = db.visible_schemas(id);
@@ -707,6 +744,8 @@ pub(crate) enum Action {
     FilterPush(String),
     FilterPop,
     FilterClear,
+    /// Redis and MongoDB (Phase 22).
+    Nosql(super::nosql::NosqlAction),
 }
 
 /// The routine or table behind an object node.
@@ -807,10 +846,11 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let selected = db.tree.selected.clone();
     let source_id = selected.as_ref().map(|node| node.source().to_string());
     let connected = source_id.as_deref().is_some_and(|id| db.is_connected(id));
-    let busy = db
-        .catalogs
-        .values()
-        .any(|catalog| !catalog.loading.is_empty())
+    let busy = db.nosql_busy()
+        || db
+            .catalogs
+            .values()
+            .any(|catalog| !catalog.loading.is_empty())
         || db
             .store
             .list
@@ -828,6 +868,8 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 DriverKind::PostgreSql,
                 DriverKind::MySql,
                 DriverKind::Sqlite,
+                DriverKind::Redis,
+                DriverKind::MongoDb,
             ] {
                 if menu_item(ui, Some(IconId::Database), driver.label(), "", true).clicked() {
                     actions.push(Action::New(driver));
@@ -885,14 +927,19 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         }
         let data = object
             .is_some_and(|node| matches!(node, Node::Object(_, _, kind, _) if kind.has_data()));
+        let nosql_data = selected
+            .as_ref()
+            .filter(|node| matches!(node, Node::Key(..) | Node::Collection(..)));
         if IconButton::new(IconId::Table, "Open Data")
             .shortcut("F4")
-            .enabled(data)
+            .enabled(data || nosql_data.is_some())
             .show(ui)
             .clicked()
         {
             if let Some(node) = object {
                 actions.push(Action::OpenData(node.clone()));
+            } else if let Some(node) = nosql_data {
+                actions.push(Action::Nosql(super::nosql::NosqlAction::Open(node.clone())));
             }
         }
         if IconButton::new(IconId::Code, "Generate DDL")
@@ -990,6 +1037,12 @@ fn console_action(node: &Node) -> Action {
         Node::Group(_, schema, ..) | Node::Folder(_, schema, ..) | Node::Item(_, schema, ..) => {
             Some(schema.clone())
         }
+        Node::NosqlDb(_, db)
+        | Node::KeyFolder(_, db, _)
+        | Node::Key(_, db, _)
+        | Node::MoreKeys(_, db)
+        | Node::Collection(_, db, _)
+        | Node::MongoIndex(_, db, _, _) => Some(db.clone()),
         _ => None,
     };
     Action::OpenConsole(node.source().to_string(), schema)
@@ -1025,7 +1078,10 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             if menu_item(ui, Some(IconId::Copy), "Duplicate", "Ctrl+D", true).clicked() {
                 push(ui, actions, Action::Duplicate(id.clone()));
             }
-            if db.source(id).is_some_and(|s| s.driver.is_network()) {
+            if db
+                .source(id)
+                .is_some_and(|s| s.driver.is_network() && s.driver.is_sql())
+            {
                 menu_separator(ui);
                 if menu_item(ui, Some(IconId::Export), "Dump…", "", true).clicked() {
                     push(ui, actions, Action::Dump(node.clone(), false));
@@ -1158,6 +1214,7 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             }
         }
         Node::Message(..) => {}
+        _ => super::nosql::context_menu(db, ui, node, actions),
     }
 }
 
@@ -1247,6 +1304,9 @@ fn keyboard(db: &DatabaseState, ctx: &egui::Context, rows: &[Row], actions: &mut
                                 Node::Object(_, _, kind, _) if kind.has_data() => {
                                     Action::OpenData(node)
                                 }
+                                Node::Key(..) | Node::Collection(..) => {
+                                    Action::Nosql(super::nosql::NosqlAction::Open(node))
+                                }
                                 Node::Object(..) => Action::Ddl(node),
                                 _ => Action::Activate(node),
                             });
@@ -1270,6 +1330,9 @@ fn keyboard(db: &DatabaseState, ctx: &egui::Context, rows: &[Row], actions: &mut
                     egui::Key::Delete => match node {
                         Some(Node::Source(id)) => actions.push(Action::AskRemove(id)),
                         Some(node @ Node::Object(..)) => actions.push(Action::AskDrop(node)),
+                        Some(node @ (Node::Key(..) | Node::Collection(..))) => {
+                            actions.push(Action::Nosql(super::nosql::NosqlAction::AskDelete(node)))
+                        }
                         _ => {}
                     },
                     egui::Key::Backspace => actions.push(Action::FilterPop),
@@ -1326,7 +1389,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     }
     if app.db.store.list.is_empty() {
         if EmptyState::new(IconId::Database, "No data sources")
-            .description("Add a PostgreSQL, MySQL or SQLite data source to browse its schemas.")
+            .description(
+                "Add a PostgreSQL, MySQL, SQLite, Redis or MongoDB data source to browse it.",
+            )
             .action("New Data Source…")
             .show(ui)
         {
@@ -1488,6 +1553,7 @@ fn toggle(db: &mut DatabaseState, node: Node) {
                 db.load_schema(id, schema);
             }
         }
+        node if node.is_nosql() => super::nosql::expanded(db, node),
         _ => {}
     }
 }
@@ -1530,10 +1596,15 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
                 apply(app, ctx, Action::OpenData(node));
             }
             Node::Object(..) => apply(app, ctx, Action::Ddl(node)),
+            Node::NosqlDb(..) | Node::KeyFolder(..) => toggle(db, node),
+            Node::Collection(..) | Node::Key(..) | Node::MoreKeys(..) => {
+                super::nosql::activate(app, &node);
+            }
             _ => {}
         },
         Action::Refresh(node) => match &node {
             Node::Source(id) => db.refresh_source(id),
+            other if other.is_nosql() => db.refresh_nosql(other),
             other => {
                 if let Some(schema) = other.schema() {
                     let (id, schema) = (other.source().to_string(), schema.to_string());
@@ -1549,7 +1620,15 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
                 }
             }
         }
-        Action::OpenConsole(id, schema) => db.open_console(&id, schema.as_deref()),
+        Action::OpenConsole(id, schema) => {
+            if super::nosql::is_nosql(db, &id) {
+                app.diffs.active = None;
+                app.db
+                    .open_nosql_console(&id, schema.as_deref(), active_buffer);
+            } else {
+                db.open_console(&id, schema.as_deref());
+            }
+        }
         Action::Ddl(node) => {
             if let Some((id, schema, object)) = object_ref(db, &node) {
                 db.generate_ddl(&id, &schema, object);
@@ -1585,6 +1664,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             Node::Object(id, schema, _, table) => db.open_import(id, schema, Some(table)),
             _ => {}
         },
+        Action::Nosql(action) => super::nosql::apply(app, action),
         Action::Dump(node, restore) => match &node {
             Node::Source(id) => db.open_dump(id, None, None, restore),
             Node::Schema(id, schema) => db.open_dump(id, Some(schema), None, restore),

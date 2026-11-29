@@ -20,6 +20,15 @@ pub fn driver_for(url: &str) -> Result<Box<dyn Driver>, IdeError> {
         DriverKind::Fake => crate::drivers::fake::FakeDriver::boxed(),
         DriverKind::PostgreSql => crate::drivers::postgres::PostgresDriver::boxed(),
         DriverKind::MySql => crate::drivers::mysql::MysqlDriver::boxed(),
+        DriverKind::Redis | DriverKind::MongoDb => {
+            return Err(IdeError::new(
+                phpide_core::Component::Db,
+                "db.driver",
+                phpide_core::ErrorKind::InvalidInput,
+                format!("{} does not speak SQL", kind.label()),
+                "open it from the Database tool window",
+            ))
+        }
     })
 }
 

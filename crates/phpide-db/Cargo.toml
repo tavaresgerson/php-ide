@@ -21,6 +21,10 @@ uuid = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 tokio-postgres-rustls = "0.13"
+# Phase 22: Redis (synchronous, rustls) and MongoDB (its synchronous API,
+# rustls with ring).
+redis = { version = "1.8", default-features = false, features = ["tls-rustls", "tls-rustls-insecure", "streams"] }
+mongodb = { version = "3.10", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"

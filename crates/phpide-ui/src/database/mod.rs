@@ -15,6 +15,9 @@ mod console;
 mod data_tabs;
 mod dialog;
 mod explorer;
+mod nosql;
+mod nosql_tabs;
+mod nosql_transfer;
 mod plan_view;
 mod sql_assist;
 mod sql_pane;
@@ -33,6 +36,11 @@ pub(crate) use explorer::show;
 pub(crate) use explorer::{apply as apply_explorer, Action as ExplorerAction};
 #[cfg(test)]
 pub(crate) use explorer::{Folder, Group, Node, ObjectKind};
+pub(crate) use nosql::show_prompt as show_nosql_prompt;
+#[cfg(test)]
+pub(crate) use nosql::NosqlAction;
+#[cfg(test)]
+pub(crate) use nosql_tabs::{DocEditor as NosqlDocEditor, NosqlTab, View as NosqlView};
 pub(crate) use sql_pane::{is_sql, open_paths};
 pub(crate) use transfer::show as show_transfer;
 #[cfg(test)]
@@ -135,6 +143,10 @@ pub struct DatabaseState {
     pub(crate) transfer: Option<transfer::TransferDialog>,
     /// The folder of the dump and restore tools (empty: the `PATH`).
     pub(crate) tools_folder: String,
+    /// Redis and MongoDB connections of the explorer (Phase 22).
+    nosql: HashMap<String, nosql::NosqlConnection>,
+    /// The explorer's small NoSQL dialog (key pattern, new key…).
+    pub(crate) nosql_prompt: Option<nosql::Prompt>,
 }
 
 impl DatabaseState {
@@ -206,6 +218,8 @@ impl DatabaseState {
             confirm_drop: None,
             transfer: None,
             tools_folder: String::new(),
+            nosql: HashMap::new(),
+            nosql_prompt: None,
             confirm_remove: None,
             detected: Vec::new(),
             tabs: DataTabs::default(),
@@ -226,6 +240,7 @@ impl DatabaseState {
         for (_, mut connection) in self.connections.drain() {
             connection.worker.shutdown();
         }
+        self.nosql.clear();
         self.pending.clear();
         self.sql.shutdown();
         self.tabs.shutdown();
@@ -240,7 +255,10 @@ impl DatabaseState {
     }
 
     pub(crate) fn link(&self, id: &str) -> Option<&Link> {
-        self.connections.get(id).map(|connection| &connection.link)
+        self.connections
+            .get(id)
+            .map(|connection| &connection.link)
+            .or_else(|| self.nosql.get(id).map(|connection| &connection.link))
     }
 
     pub(crate) fn is_connected(&self, id: &str) -> bool {
@@ -274,6 +292,10 @@ impl DatabaseState {
         let Some(source) = self.source(id).cloned() else {
             return;
         };
+        if !source.driver.is_sql() {
+            self.connect_nosql(id);
+            return;
+        }
         let worker = worker::Worker::start(source, self.root.clone(), self.secrets.clone());
         self.connections.insert(
             id.to_string(),
@@ -289,6 +311,7 @@ impl DatabaseState {
         if let Some(mut connection) = self.connections.remove(id) {
             connection.worker.shutdown();
         }
+        self.nosql.remove(id);
         self.pending.remove(id);
         if let Some(catalog) = self.catalogs.get_mut(id) {
             catalog.loading.clear();
@@ -336,6 +359,10 @@ impl DatabaseState {
 
     /// Reads the schema list and every schema already shown again.
     pub(crate) fn refresh_source(&mut self, id: &str) {
+        if nosql::is_nosql(self, id) {
+            self.refresh_nosql(&explorer::Node::Source(id.to_string()));
+            return;
+        }
         if !self.is_connected(id) {
             self.connect(id);
             return;
@@ -414,10 +441,14 @@ impl DatabaseState {
         let reconnect = previous.is_some_and(|old| {
             old.connection_url(&self.root, None) != source.connection_url(&self.root, None)
         }) || matches!(self.link(&source.id), Some(Link::Failed(_)));
-        if reconnect && self.connections.contains_key(&source.id) {
+        if reconnect
+            && (self.connections.contains_key(&source.id) || self.nosql.contains_key(&source.id))
+        {
             self.disconnect(&source.id);
             self.connect(&source.id);
         }
+        // Redis and MongoDB tabs connect again with the new settings.
+        self.tabs.reset_nosql(&source);
         self.detected
             .retain(|detected| !detected.source.same_target(&source));
         self.status = format!("Saved {}", source.name);
@@ -612,6 +643,7 @@ impl DatabaseState {
             self.handle(&id, event);
         }
         self.poll_data_tabs();
+        self.poll_nosql();
         self.poll_sql();
     }
 

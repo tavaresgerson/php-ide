@@ -105,6 +105,9 @@ pub(crate) struct DataTab {
     worker: Option<worker::Worker>,
     /// Where the grid was drawn last (tests click cells and headers).
     pub geometry: Option<crate::design::components::GridGeometry>,
+    /// A Redis key or console, or a MongoDB collection or console, shown
+    /// instead of a table (Phase 22).
+    pub nosql: Option<Box<super::nosql_tabs::NosqlTab>>,
 }
 
 impl DataTab {
@@ -214,9 +217,74 @@ impl DataTabs {
             completion: [None, None],
             worker: None,
             geometry: None,
+            nosql: None,
         });
         self.active = Some(self.tabs.len() - 1);
         (self.tabs.len() - 1, true)
+    }
+
+    /// Opens (or focuses) a Redis or MongoDB tab; `(index, newly opened)`.
+    pub fn open_nosql(
+        &mut self,
+        source: &DataSource,
+        tab: super::nosql_tabs::NosqlTab,
+        active_buffer: Option<u64>,
+    ) -> (usize, bool) {
+        if let Some(index) = self.tabs.iter().position(|open| {
+            open.source_id == source.id
+                && open
+                    .nosql
+                    .as_ref()
+                    .is_some_and(|nosql| nosql.target == tab.target)
+        }) {
+            self.focus(index, active_buffer);
+            return (index, false);
+        }
+        let label = tab.target.label(source.driver);
+        let schema = tab.target.database();
+        let (index, _) = self.open(source, &schema, &format!("\u{0}{label}"), active_buffer);
+        let opened = &mut self.tabs[index];
+        opened.table = label.clone();
+        opened.title = format!("{label} [{}]", source.name);
+        opened.nosql = Some(Box::new(tab));
+        (index, true)
+    }
+
+    /// The open tab of a Redis key, collection or console.
+    pub fn nosql_tab_mut(
+        &mut self,
+        source_id: &str,
+        target: &super::nosql_tabs::Target,
+    ) -> Option<&mut super::nosql_tabs::NosqlTab> {
+        self.tabs
+            .iter_mut()
+            .filter(|tab| tab.source_id == source_id)
+            .filter_map(|tab| tab.nosql.as_deref_mut())
+            .find(|nosql| &nosql.target == target)
+    }
+
+    /// Closes the tab of a key, collection or console (dropped or renamed).
+    pub fn close_nosql(&mut self, source_id: &str, target: &super::nosql_tabs::Target) {
+        while let Some(index) = self.tabs.iter().position(|tab| {
+            tab.source_id == source_id
+                && tab
+                    .nosql
+                    .as_ref()
+                    .is_some_and(|nosql| &nosql.target == target)
+        }) {
+            self.close(index);
+        }
+    }
+
+    /// The data source changed: its Redis and MongoDB tabs connect again.
+    pub fn reset_nosql(&mut self, source: &DataSource) {
+        for tab in &mut self.tabs {
+            if tab.source_id == source.id {
+                if let Some(nosql) = tab.nosql.as_deref_mut() {
+                    nosql.reset(source.clone());
+                }
+            }
+        }
     }
 
     pub fn focus(&mut self, index: usize, active_buffer: Option<u64>) {
@@ -247,6 +315,9 @@ impl DataTabs {
         if let Some(mut worker) = tab.worker.take() {
             worker.shutdown();
         }
+        if let Some(nosql) = tab.nosql.as_deref_mut() {
+            nosql.shutdown();
+        }
         self.active = match self.active {
             Some(active) if active == index => None,
             Some(active) if active > index => Some(active - 1),
@@ -264,6 +335,9 @@ impl DataTabs {
         for tab in &mut self.tabs {
             if let Some(mut worker) = tab.worker.take() {
                 worker.shutdown();
+            }
+            if let Some(nosql) = tab.nosql.as_deref_mut() {
+                nosql.shutdown();
             }
         }
     }
@@ -499,8 +573,12 @@ pub(crate) fn strip_tabs(app: &PhpIdeApp, ui: &mut egui::Ui) -> Vec<StripAction>
         } else {
             Cow::Owned(format!("*{}", tab.title))
         };
+        let icon = tab
+            .nosql
+            .as_ref()
+            .map_or(IconId::Table, |nosql| nosql.target.icon());
         let shown = Tab::new(title.as_ref())
-            .icon(IconId::Table, tint)
+            .icon(icon, tint)
             .active(active)
             .show(ui);
         if active {
@@ -1396,6 +1474,10 @@ pub(crate) fn show_data_tab(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     };
     if index >= app.db.tabs.tabs.len() {
         app.db.tabs.active = None;
+        return;
+    }
+    if app.db.tabs.tabs[index].nosql.is_some() {
+        super::nosql_tabs::show(app, ui, index);
         return;
     }
     let info = table_info(app, index);

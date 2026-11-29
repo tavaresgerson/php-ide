@@ -426,7 +426,11 @@ Done (2026-11-24):
 Not verified here: the AppImage and the Flatpak were not built in this
 environment (no appimagetool, no flatpak-builder); CI builds them. Inside
 the Flatpak sandbox the IDE runs the sandbox's tools, which have no PHP;
-running host tools through `flatpak-spawn` is left for later. The version
+running host tools through `flatpak-spawn` was left for later (done on
+2026-11-29: PHP, Composer, Git, ssh and the language servers of the host
+run through `flatpak-spawn --host`, and the Terminal opens the user's shell
+on the host through `host-spawn`, with job control, Ctrl+C/Ctrl+Z, resize
+and the working folder followed). The version
 stays 0.1.0 until the maintainer tags 1.0. The workflow itself did not run
 either: it was not in `.github/workflows/` (fixed in Phase 9).
 
@@ -632,6 +636,26 @@ CI run.
       `database` job. Passwords moved from the system keyring to the
       project's local file (D18 of `PLANO-2X.md`), so nothing depends on a
       keyring that Windows or the Flatpak sandbox would not have.
+      Phase 17 (data editor: a table's data in the grid, WHERE / ORDER BY
+      with completion, pages and Count, cells, new, cloned and deleted
+      rows pending until Submit with their SQL shown, the value panel for
+      text, JSON, binary and images, Copy As and pasting rows) and Phase 18
+      (export streamed to a file or the clipboard in eight formats, import
+      of CSV/TSV/JSON with the types inferred into a new or existing table,
+      dump and restore with the server's tools, their version checked and
+      the password kept out of the command line) are done, their gates
+      green on SQLite, PostgreSQL, MySQL and MariaDB; a million rows were
+      measured in the CI. Phase 22 (2026-11-29) is done too: Redis and
+      MongoDB data sources (TLS and SSH tunnel as the others), the
+      explorer with Redis databases and their keys (SCAN, never KEYS,
+      grouped by `:`) and MongoDB databases, collections, views and
+      indexes; a Redis key's tab by type (string, hash, list, set, sorted
+      set, stream) with editing and TTL, a redis-cli console with
+      completion; a MongoDB collection's find (filter, projection, sort)
+      and pipelines as a grid or a tree, explain, documents edited as JSON
+      (the number types kept), inserted and deleted, a command console;
+      JSON export and import for both. Its gate runs against Redis 7 and
+      MongoDB 7 (plain and TLS) in the CI.
   - Data sources: connection dialog per driver (host, port, user,
     password saved next to the user in the project's
     `.phpide/datasources.local.json` (plain text, out of Git, the same on
@@ -704,8 +728,8 @@ On top of the 1.x/2.x/3.x list above:
   shape them; off by decision today).
 - Terminal: Windows (ConPTY); mouse reporting to programs; its own window (dropped from 1.x by the maintainer)
   (1.x).
-- Packaging: run PHP, Composer and Git of the host from the Flatpak
-  (`flatpak-spawn --host`); Flathub submission (offline cargo sources).
+- Packaging: Flathub submission (offline cargo sources); the Flatpak
+  runtime moved to a supported version.
 - Recent Locations with syntax colors in the snippets; IntelliJ `.icls`
   color scheme import.
 - Git: line-by-line staging inside a hunk; editing the right side of a

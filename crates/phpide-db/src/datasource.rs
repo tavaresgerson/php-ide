@@ -221,6 +221,8 @@ impl DataSource {
         match driver {
             DriverKind::PostgreSql => Some(5432),
             DriverKind::MySql => Some(3306),
+            DriverKind::Redis => Some(6379),
+            DriverKind::MongoDb => Some(27017),
             DriverKind::Sqlite | DriverKind::Fake => None,
         }
     }
@@ -237,6 +239,9 @@ impl DataSource {
         let port = self.port.map(|port| format!(":{port}")).unwrap_or_default();
         if self.database.is_empty() {
             format!("{}{port}", self.host)
+        } else if self.driver == DriverKind::Redis {
+            // Redis databases are numbers: "db3@host".
+            format!("db{}@{}{port}", self.database.trim(), self.host)
         } else {
             format!("{}@{}{port}", self.database, self.host)
         }
@@ -297,12 +302,11 @@ impl DataSource {
                 format!("sqlite://{}", path.display())
             }
             DriverKind::Fake => format!("fake://{}", self.database),
-            DriverKind::PostgreSql | DriverKind::MySql => {
-                let scheme = if self.driver == DriverKind::PostgreSql {
-                    "postgresql"
-                } else {
-                    "mysql"
-                };
+            DriverKind::PostgreSql
+            | DriverKind::MySql
+            | DriverKind::Redis
+            | DriverKind::MongoDb => {
+                let scheme = self.driver.name();
                 let userinfo = match (self.user.is_empty(), password) {
                     (true, _) => String::new(),
                     (false, Some(password)) if credentials && !password.is_empty() => format!(
@@ -379,13 +383,13 @@ impl DataSource {
         let (scheme, rest) = url.split_once("://").ok_or_else(|| {
             invalid_url(
                 "the URL has no scheme",
-                "start it with postgresql://, mysql:// or sqlite://",
+                "start it with postgresql://, mysql://, sqlite://, redis:// or mongodb://",
             )
         })?;
         let driver = DriverKind::from_name(&scheme.to_ascii_lowercase()).ok_or_else(|| {
             invalid_url(
                 &format!("unknown driver: {scheme}"),
-                "use postgresql, mysql or sqlite",
+                "use postgresql, mysql, sqlite, redis or mongodb",
             )
         })?;
         if !driver.is_network() {
@@ -488,7 +492,10 @@ impl DataSource {
 impl DriverKind {
     /// Connects to a server (host, port, user) rather than a file.
     pub fn is_network(self) -> bool {
-        matches!(self, DriverKind::PostgreSql | DriverKind::MySql)
+        matches!(
+            self,
+            DriverKind::PostgreSql | DriverKind::MySql | DriverKind::Redis | DriverKind::MongoDb
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -496,6 +503,8 @@ impl DriverKind {
             DriverKind::Sqlite => "SQLite",
             DriverKind::PostgreSql => "PostgreSQL",
             DriverKind::MySql => "MySQL / MariaDB",
+            DriverKind::Redis => "Redis",
+            DriverKind::MongoDb => "MongoDB",
             DriverKind::Fake => "Fake",
         }
     }

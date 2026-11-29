@@ -2,6 +2,51 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased] — 2.x
+
+Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
+
+### Added
+
+- Data editor (Phase 17): "Open Data" (F4) shows a table in the data grid
+  in place of the editor, with WHERE and ORDER BY fields (column names
+  complete), pages of 100 to 5000 rows and an explicit Count. Cells, new,
+  cloned and deleted rows wait as pending changes, highlighted and with the
+  SQL they become, until Submit (Ctrl+Enter), which runs in one
+  transaction and points at the row that failed. The value panel shows
+  long text, JSON, binary (hexadecimal, with an image preview) and dates;
+  Copy As writes CSV, TSV, JSON, INSERT, UPDATE, Markdown and HTML; TSV/CSV
+  pasted becomes new rows. Foreign keys are followed both ways.
+- Export, import, dump and restore (Phase 18): a table, a query's result,
+  the page or the selection exported to a file (streamed, with a count and
+  Cancel) or the clipboard; CSV/TSV/JSON files imported into an existing
+  table or a new one with the types inferred and editable; dump and
+  restore of a database, schema or table with `pg_dump`, `pg_restore`,
+  `psql`, `mysqldump` and `mysql`, the command line shown and editable,
+  their output in the dialog, a warning when the tool is older than the
+  server, and the password in a 0600 file that is removed afterwards.
+- Redis and MongoDB (Phase 22): data sources with TLS (`sslmode`,
+  `sslrootcert`) and SSH tunnels like the other databases. The explorer
+  shows Redis databases and their keys, read with SCAN a page at a time,
+  grouped by `:`, with a key pattern; and MongoDB databases, collections,
+  views and indexes. A Redis key opens in a tab by type (string, hash,
+  list, set, sorted set, stream) with editing, TTL, rename and delete; the
+  Redis console answers like redis-cli, completes the commands and keeps a
+  history. A MongoDB collection opens with `find` (filter, projection,
+  sort; the shell's `ObjectId(…)`/`ISODate(…)` syntax works too) or a
+  pipeline, as a grid or a tree, with Count and Explain (the index used,
+  or a warning for a collection scan); documents are edited as JSON
+  keeping their number types, inserted, cloned and deleted. Both export
+  and import JSON (Redis keys with their type, TTL and bytes; MongoDB as
+  relaxed or canonical extended JSON, an array or one document per line).
+  A read-only data source runs only commands that read.
+
+### Changed
+
+- Flatpak: the Terminal opens the user's shell on the host through
+  `host-spawn` (bundled), with job control, Ctrl+C/Ctrl+Z, resize, the
+  working folder followed and no process left behind.
+
 ## [Unreleased] — 1.2
 
 Phase 12, minimap (2026-11-25).

@@ -419,6 +419,8 @@ impl PhpIdeApp {
             .store
             .list
             .iter()
+            // Redis and MongoDB run no SQL (they have consoles of their own).
+            .filter(|source| source.driver.is_sql())
             .map(|source| (source.id.clone(), source.name.clone()))
             .collect();
         let schemas: Vec<String> = binding

@@ -707,6 +707,9 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
             }
             Ok(plan)
         }
+        DriverKind::Redis | DriverKind::MongoDb => {
+            Err(plan_error("this database has no SQL plans".to_string()))
+        }
         DriverKind::Sqlite | DriverKind::Fake => {
             let (_, rows) = rows_of(session, &format!("EXPLAIN QUERY PLAN {body}"))?;
             let mut plan = sqlite_plan(&rows);

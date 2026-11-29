@@ -427,6 +427,9 @@ pub(super) fn open(url: &str) -> Result<(Box<dyn DbSession>, String), String> {
         DriverKind::MySql => ("SELECT VERSION()", "MySQL "),
         DriverKind::Sqlite => ("SELECT sqlite_version()", "SQLite "),
         DriverKind::Fake => return Ok((session, "Fake".into())),
+        DriverKind::Redis | DriverKind::MongoDb => {
+            return Err("Redis and MongoDB have connections of their own".into())
+        }
     };
     let version = match session.execute(sql, &QueryOptions::default()) {
         Ok(ExecResult::Rows { rows, .. }) => rows
@@ -461,7 +464,11 @@ pub(super) fn test(
 ) -> Result<String, String> {
     let password = password(&secrets, &source, typed)?;
     let started = Instant::now();
-    let (session, version) = open(&source.connection_url(&root, password.as_deref()))?;
-    drop(session);
+    let url = source.connection_url(&root, password.as_deref());
+    let version = if source.driver.is_sql() {
+        open(&url)?.1
+    } else {
+        super::nosql::test(&url, source.driver)?
+    };
     Ok(format!("{version} · {} ms", started.elapsed().as_millis()))
 }

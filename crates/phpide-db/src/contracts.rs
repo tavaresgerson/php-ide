@@ -18,6 +18,10 @@ pub enum DriverKind {
     Sqlite,
     PostgreSql,
     MySql,
+    /// Phase 22: key-value, no SQL (see [`crate::nosql`]).
+    Redis,
+    /// Phase 22: documents, no SQL (see [`crate::nosql`]).
+    MongoDb,
 }
 
 impl DriverKind {
@@ -26,7 +30,7 @@ impl DriverKind {
         match self {
             DriverKind::PostgreSql => phpide_sql::Dialect::PostgreSql,
             DriverKind::MySql => phpide_sql::Dialect::MySql,
-            DriverKind::Fake | DriverKind::Sqlite => phpide_sql::Dialect::Standard,
+            _ => phpide_sql::Dialect::Standard,
         }
     }
 
@@ -36,6 +40,8 @@ impl DriverKind {
             DriverKind::Sqlite => "sqlite",
             DriverKind::PostgreSql => "postgresql",
             DriverKind::MySql => "mysql",
+            DriverKind::Redis => "redis",
+            DriverKind::MongoDb => "mongodb",
         }
     }
 
@@ -45,8 +51,15 @@ impl DriverKind {
             "sqlite" => Some(DriverKind::Sqlite),
             "postgresql" | "postgres" => Some(DriverKind::PostgreSql),
             "mysql" | "mariadb" => Some(DriverKind::MySql),
+            "redis" => Some(DriverKind::Redis),
+            "mongodb" => Some(DriverKind::MongoDb),
             _ => None,
         }
+    }
+
+    /// Speaks SQL ([`DbSession`]); Redis and MongoDB do not.
+    pub const fn is_sql(self) -> bool {
+        !matches!(self, DriverKind::Redis | DriverKind::MongoDb)
     }
 }
 
@@ -261,7 +274,7 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, BTreeMap<String, String>), Id
         DriverKind::Sqlite | DriverKind::Fake => {
             params.insert("path".into(), rest.to_string());
         }
-        DriverKind::PostgreSql | DriverKind::MySql => {
+        DriverKind::PostgreSql | DriverKind::MySql | DriverKind::Redis | DriverKind::MongoDb => {
             // user:pass@host:port/db?sslmode=disable
             let (auth, hostdb) = rest.split_once('@').unwrap_or(("", rest));
             if let Some((u, p)) = auth.split_once(':') {

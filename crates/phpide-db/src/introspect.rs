@@ -291,6 +291,7 @@ pub fn list_schemas(session: &mut dyn DbSession) -> Result<SchemaList, IdeError>
             }],
             current: Some("main".into()),
         }),
+        kind @ (DriverKind::Redis | DriverKind::MongoDb) => Err(unsupported("schemas", kind)),
     }
 }
 
@@ -316,6 +317,7 @@ fn read(session: &mut dyn DbSession, schema: &str, only: Option<&str>) -> Result
         DriverKind::PostgreSql => postgres::read(session, schema, only),
         DriverKind::MySql => mysql::read(session, schema, only),
         DriverKind::Fake => fake(session, schema, only),
+        kind @ (DriverKind::Redis | DriverKind::MongoDb) => Err(unsupported("schemas", kind)),
     }
 }
 
@@ -329,7 +331,9 @@ pub fn ddl(
         DriverKind::Sqlite => sqlite::ddl(session, schema, object),
         DriverKind::PostgreSql => postgres::ddl(session, schema, object),
         DriverKind::MySql => mysql::ddl(session, schema, object),
-        DriverKind::Fake => Err(unsupported("DDL", DriverKind::Fake)),
+        kind @ (DriverKind::Fake | DriverKind::Redis | DriverKind::MongoDb) => {
+            Err(unsupported("DDL", kind))
+        }
     }
 }
 

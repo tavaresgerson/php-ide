@@ -13,10 +13,12 @@ use crate::design::components::{Button, ButtonKind, Checkbox, Dialog, Select, Sp
 use crate::design::tokens::{space, typography};
 use crate::PhpIdeApp;
 
-const DRIVERS: [DriverKind; 3] = [
+const DRIVERS: [DriverKind; 5] = [
     DriverKind::PostgreSql,
     DriverKind::MySql,
     DriverKind::Sqlite,
+    DriverKind::Redis,
+    DriverKind::MongoDb,
 ];
 const LABEL_WIDTH: f32 = 112.0;
 
@@ -279,12 +281,17 @@ fn body(
                 .show(ui);
             changed |= response.changed();
         });
+        let database_hint = match dialog.source.driver {
+            DriverKind::Redis => "0",
+            DriverKind::MongoDb => "admin",
+            _ => "",
+        };
         field(ui, "Database", |ui| {
             text(
                 ui,
                 "File",
                 &mut dialog.source.database,
-                "",
+                database_hint,
                 "database",
                 &mut changed,
             )
@@ -388,11 +395,16 @@ fn body(
                 changed = true;
             }
         });
+        // Redis and MongoDB take the CA file only (no client certificate).
+        let sql = dialog.source.driver.is_sql();
         for (label, value, salt) in [
             ("CA file", &mut dialog.source.tls.ca, "ca"),
             ("Client certificate", &mut dialog.source.tls.cert, "cert"),
             ("Client key", &mut dialog.source.tls.key, "key"),
         ] {
+            if !sql && salt != "ca" {
+                continue;
+            }
             field(ui, label, |ui| {
                 let mut path = value.clone().unwrap_or_default();
                 let response = TextInput::new(&mut path)

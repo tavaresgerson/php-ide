@@ -400,6 +400,8 @@ fn endpoint(url: &str, kind: DriverKind) -> Result<(String, u16), IdeError> {
     let default_port = match kind {
         DriverKind::PostgreSql => 5432,
         DriverKind::MySql => 3306,
+        DriverKind::Redis => 6379,
+        DriverKind::MongoDb => 27017,
         DriverKind::Sqlite | DriverKind::Fake => {
             return Err(tunnel_error(
                 "driver",
@@ -784,6 +786,24 @@ mod tests {
             worker.join().unwrap()
         });
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+
+        // Redis and MongoDB through the tunnel (MongoDB talks to the tunnel's
+        // end, not to the members its server names).
+        let (Ok(redis_url), Ok(mongo_url)) = (
+            std::env::var("PHPIDE_TEST_REDIS_URL"),
+            std::env::var("PHPIDE_TEST_MONGO_URL"),
+        ) else {
+            panic!("PHPIDE_TEST_SSH needs the servers of scripts/db-test-servers.sh");
+        };
+        let mut redis = crate::nosql::redis::connect(&with(&redis_url, &ssh)).unwrap();
+        assert_eq!(redis.command(0, "PING", false).unwrap().0, "PONG");
+        let mongo = crate::nosql::mongo::connect(&with(&mongo_url, &ssh)).unwrap();
+        assert!(mongo
+            .databases()
+            .unwrap()
+            .iter()
+            .any(|db| db.name == "admin"));
+        drop((redis, mongo));
 
         // The tunnel closes with its session.
         let (url, tunnel) = open_for_url(&with(&pg, &ssh)).unwrap();

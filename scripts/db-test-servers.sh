@@ -12,13 +12,17 @@
 #   phpide-pg-tls  PostgreSQL 17, TLS (test CA)    127.0.0.1:55433
 #   phpide-mysql   MySQL 8.4, its own TLS certs    127.0.0.1:53306
 #   phpide-mariadb MariaDB 11.4 (LTS)              127.0.0.1:53307
+#   phpide-redis   Redis 7, password "gate"        127.0.0.1:56379
+#   phpide-redis-tls Redis 7, TLS only (test CA)   127.0.0.1:56380
+#   phpide-mongo   MongoDB 7, user root/gate       127.0.0.1:57017
+#   phpide-mongo-tls MongoDB 7, TLS only, no auth  127.0.0.1:57018
 #
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
 #
-# The PostgreSQL TLS certificate is issued by a throwaway CA for the name
-# "localhost" only, so verify-full passes for localhost and fails for
-# 127.0.0.1 (verify-ca passes for both).
+# The TLS certificate (PostgreSQL, Redis and MongoDB) is issued by a
+# throwaway CA for the name "localhost" only, so verify-full passes for
+# localhost and fails for 127.0.0.1 (verify-ca passes for both).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,6 +30,8 @@ DIR="${PHPIDE_DB_TEST_DIR:-$ROOT/target/db-test}"
 PG_IMAGE=postgres:17
 MYSQL_IMAGE=mysql:8.4
 MARIADB_IMAGE=mariadb:11.4
+REDIS_IMAGE=redis:7-alpine
+MONGO_IMAGE=mongo:7
 
 env_lines() {
   cat <<EOF
@@ -35,6 +41,10 @@ export PHPIDE_TEST_MARIADB_URL=mysql://root@127.0.0.1:53307/phpide
 export PHPIDE_TEST_POSTGRES_TLS_URL=postgresql://postgres:gate@localhost:55433/phpide
 export PHPIDE_TEST_TLS_CA=$DIR/ca.crt
 export PHPIDE_TEST_MYSQL_CA=$DIR/mysql-ca.pem
+export PHPIDE_TEST_REDIS_URL=redis://default:gate@127.0.0.1:56379/0
+export PHPIDE_TEST_MONGO_URL=mongodb://root:gate@127.0.0.1:57017/phpide?authSource=admin
+export PHPIDE_TEST_REDIS_TLS_URL=redis://default:gate@localhost:56380/0
+export PHPIDE_TEST_MONGO_TLS_URL=mongodb://localhost:57018/phpide
 export PHPIDE_TEST_PG_TOOLS=$DIR/tools/postgresql
 export PHPIDE_TEST_MYSQL_TOOLS=$DIR/tools/mysql
 export PHPIDE_TEST_MARIADB_TOOLS=$DIR/tools/mariadb
@@ -79,6 +89,12 @@ certificates() {
   chmod 644 "$DIR"/*.crt "$DIR"/*.key
 }
 
+# MongoDB takes the certificate and its key in one file.
+mongo_pem() {
+  [ -f "$DIR/server.pem" ] || cat "$DIR/server.crt" "$DIR/server.key" > "$DIR/server.pem"
+  chmod 644 "$DIR/server.pem"
+}
+
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
 start() {
@@ -107,10 +123,28 @@ up() {
   start phpide-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=phpide -p 127.0.0.1:53306:3306 "$MYSQL_IMAGE"
   start phpide-mariadb -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_DATABASE=phpide \
     -p 127.0.0.1:53307:3306 "$MARIADB_IMAGE"
+  start phpide-redis -p 127.0.0.1:56379:6379 "$REDIS_IMAGE" redis-server --requirepass gate
+  start phpide-redis-tls -p 127.0.0.1:56380:6379 -v "$DIR:/certs:ro" "$REDIS_IMAGE" \
+    redis-server --requirepass gate --port 0 --tls-port 6379 --tls-auth-clients no \
+      --tls-cert-file /certs/server.crt --tls-key-file /certs/server.key \
+      --tls-ca-cert-file /certs/ca.crt
+  start phpide-mongo -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=gate \
+    -p 127.0.0.1:57017:27017 "$MONGO_IMAGE"
+  mongo_pem
+  start phpide-mongo-tls -p 127.0.0.1:57018:27017 -v "$DIR:/certs:ro" "$MONGO_IMAGE" \
+    mongod --bind_ip_all --tlsMode requireTLS --tlsCertificateKeyFile /certs/server.pem \
+      --tlsCAFile /certs/ca.crt --tlsAllowConnectionsWithoutCertificates
   wait_for phpide-pg docker exec phpide-pg pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-pg-tls docker exec phpide-pg-tls pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-mysql docker exec phpide-mysql mysql -uroot -h 127.0.0.1 -e 'SELECT 1'
   wait_for phpide-mariadb docker exec phpide-mariadb mariadb -uroot -h 127.0.0.1 -e 'SELECT 1'
+  wait_for phpide-redis docker exec phpide-redis redis-cli -a gate --no-auth-warning ping
+  wait_for phpide-mongo docker exec phpide-mongo mongosh --quiet -u root -p gate \
+    --authenticationDatabase admin --eval 'db.runCommand({ ping: 1 }).ok'
+  wait_for phpide-redis-tls docker exec phpide-redis-tls redis-cli --tls --cacert /certs/ca.crt \
+    -h localhost -a gate --no-auth-warning ping
+  wait_for phpide-mongo-tls docker exec phpide-mongo-tls mongosh --quiet --tls \
+    --tlsCAFile /certs/ca.crt --host localhost --eval 'db.runCommand({ ping: 1 }).ok'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
   tools
@@ -118,7 +152,8 @@ up() {
 }
 
 down() {
-  docker rm -f phpide-pg phpide-pg-tls phpide-mysql phpide-mariadb >/dev/null 2>&1 || true
+  docker rm -f phpide-pg phpide-pg-tls phpide-mysql phpide-mariadb phpide-redis phpide-mongo \
+    phpide-redis-tls phpide-mongo-tls >/dev/null 2>&1 || true
 }
 
 case "${1:-up}" in
