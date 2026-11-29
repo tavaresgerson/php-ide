@@ -147,6 +147,9 @@ pub struct Terminal {
     tabs: Vec<bool>,
     pub modes: Modes,
     pub title: String,
+    /// The working directory the shell reported (OSC 7). The only way to
+    /// know it for a shell on the host of a Flatpak sandbox.
+    pub cwd: Option<std::path::PathBuf>,
     state: State,
     params: Vec<u16>,
     /// Sub-parameters separated by `:` count as parameters here.
@@ -185,6 +188,7 @@ impl Terminal {
             tabs: (0..cols).map(|c| c % 8 == 0).collect(),
             modes: Modes::default(),
             title: String::new(),
+            cwd: None,
             state: State::Ground,
             params: Vec::new(),
             param_started: false,
@@ -724,6 +728,10 @@ impl Terminal {
         if let Some((code, value)) = text.split_once(';') {
             if code == "0" || code == "2" {
                 self.title = value.chars().take(200).collect();
+            } else if code == "7" {
+                if let Some(path) = osc7_path(value) {
+                    self.cwd = Some(path);
+                }
             }
         }
         self.osc.clear();
@@ -985,6 +993,37 @@ pub fn xterm_rgb(index: u8) -> (u8, u8, u8) {
     }
 }
 
+/// The path of an OSC 7 report, `file://host/path` with `%XX` escapes.
+fn osc7_path(value: &str) -> Option<std::path::PathBuf> {
+    let rest = value.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let raw = path.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (raw[i], raw.get(i + 1).copied(), raw.get(i + 2).copied()) {
+            (b'%', Some(a), Some(b)) if hex(a).is_some() && hex(b).is_some() => {
+                bytes.push((hex(a)? * 16 + hex(b)?) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                bytes.push(byte);
+                i += 1;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(bytes).into())
+    }
+    #[cfg(not(unix))]
+    {
+        Some(String::from_utf8_lossy(&bytes).into_owned().into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,9 +1086,31 @@ mod tests {
         assert_eq!(t.title, "my title");
         assert!(t.modes.bracketed_paste);
         assert!(!t.modes.cursor_visible);
+        assert!(t.cwd.is_none());
         // Unknown sequences are swallowed.
         let t = term("a\x1bP1$r0m\x1b\\b\x1b[>4;1mc");
         assert_eq!(t.screen_text(), "abc");
+    }
+
+    #[test]
+    fn the_shell_reports_its_directory() {
+        let mut t = term("\x1b]7;file://box/home/u/my%20project\x1b\\$ ");
+        assert_eq!(
+            t.cwd.as_deref(),
+            Some(std::path::Path::new("/home/u/my project"))
+        );
+        assert_eq!(t.screen_text(), "$");
+        // Not a file URL: the last one stays.
+        t.feed(b"\x1b]7;not a url\x07");
+        assert_eq!(
+            t.cwd.as_deref(),
+            Some(std::path::Path::new("/home/u/my project"))
+        );
+        t.feed(b"\x1b]7;file:///srv/%E2%9C%93\x07");
+        assert_eq!(
+            t.cwd.as_deref(),
+            Some(std::path::Path::new("/srv/\u{2713}"))
+        );
     }
 
     #[test]

@@ -19,12 +19,82 @@ pub struct Command {
     pub cwd: std::path::PathBuf,
     /// Added to (or replacing in) the inherited environment.
     pub env: Vec<(String, String)>,
+    /// Runs on the host through this `host-spawn`, from inside a Flatpak
+    /// sandbox: the program gets a terminal of its own there (job control,
+    /// window size), relayed to this one. An empty `program` is the user's
+    /// shell on the host.
+    pub host_spawn: Option<std::path::PathBuf>,
+}
+
+/// Starts the user's shell on the host (`sh -c SCRIPT sh DIR`): in DIR when
+/// the host has it (a folder of the sandbox alone, such as its `/tmp`, is
+/// not there), else in the home folder, saying so. The shell replaces the
+/// `sh`, so it leads the session there: closing the terminal hangs it up and
+/// it hangs up its jobs, as in any terminal (host-spawn's own default,
+/// `sh -c "$SHELL"`, leaves them running).
+const HOST_SHELL: &str = r#"cd -- "$1" 2>/dev/null || { printf 'phpide: %s is not on the host; starting in %s\n' "$1" "$HOME" >&2; cd; }; exec "${SHELL:-/bin/sh}""#;
+
+/// Runs a program on the host (`sh -c SCRIPT sh DIR PROGRAM ARGS…`) in DIR.
+const HOST_PROGRAM: &str = r#"cd -- "$1" || exit 126; shift; exec "$@""#;
+
+/// Where the Flatpak build installs `host-spawn`.
+const HOST_SPAWN: &str = "/app/bin/host-spawn";
+
+/// The `host-spawn` to reach the host with, inside a Flatpak sandbox
+/// (`/app/bin`, else the `PATH`); `None` outside one.
+pub fn sandbox_host_spawn() -> Option<std::path::PathBuf> {
+    if !Path::new("/.flatpak-info").exists() {
+        return None;
+    }
+    let installed = Path::new(HOST_SPAWN);
+    if is_executable(installed) {
+        return Some(installed.to_path_buf());
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("host-spawn"))
+            .find(|candidate| is_executable(candidate))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 impl Command {
-    /// The user's login shell (`$SHELL`, else `/bin/bash`, else `/bin/sh`),
-    /// interactive, in `cwd`.
+    /// The user's shell in `cwd`: on the host when the IDE runs in a Flatpak
+    /// sandbox with `host-spawn` (see [`Command::host_shell`]), else the
+    /// local login shell.
     pub fn shell(cwd: &Path) -> Command {
+        match sandbox_host_spawn() {
+            Some(spawner) => Self::host_shell(&spawner, cwd),
+            None => Self::local_shell(cwd),
+        }
+    }
+
+    /// The user's shell on the host, through `spawner` (`host-spawn`).
+    pub fn host_shell(spawner: &Path, cwd: &Path) -> Command {
+        Command {
+            program: String::new(),
+            args: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            env: Vec::new(),
+            host_spawn: Some(spawner.to_path_buf()),
+        }
+    }
+
+    /// The login shell here (`$SHELL`, else `/bin/bash`, else `/bin/sh`),
+    /// interactive, in `cwd`.
+    pub fn local_shell(cwd: &Path) -> Command {
         let program = std::env::var("SHELL")
             .ok()
             .filter(|s| Path::new(s).exists())
@@ -39,6 +109,50 @@ impl Command {
             program,
             cwd: cwd.to_path_buf(),
             env: Vec::new(),
+            host_spawn: None,
+        }
+    }
+
+    /// What is executed: the program and its arguments, or `host-spawn`
+    /// with the variables of [`Command::env`] to pass on and a script that
+    /// goes to the working directory on the host and starts the program
+    /// (none: the user's shell).
+    pub fn exec_line(&self) -> (String, Vec<String>) {
+        let Some(spawner) = &self.host_spawn else {
+            return (self.program.clone(), self.args.clone());
+        };
+        // The script changes the folder: with host-spawn's own `-cwd`,
+        // nothing starts when the host lacks the folder.
+        let mut args = vec!["-cwd".to_string(), "/".to_string()];
+        if !self.env.is_empty() {
+            let mut names: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            args.push("-env".into());
+            args.push(names.join(","));
+        }
+        let dir = self.cwd.to_string_lossy().into_owned();
+        let script = if self.program.is_empty() {
+            HOST_SHELL
+        } else {
+            HOST_PROGRAM
+        };
+        args.extend(["sh".into(), "-c".into(), script.into(), "sh".into(), dir]);
+        if !self.program.is_empty() {
+            args.push(self.program.clone());
+            args.extend(self.args.iter().cloned());
+        }
+        (spawner.to_string_lossy().into_owned(), args)
+    }
+
+    /// What the user knows the program by (error messages).
+    pub fn describe(&self) -> String {
+        match (&self.host_spawn, self.program.is_empty()) {
+            (Some(spawner), true) => format!("the host shell ({})", spawner.display()),
+            (Some(spawner), false) => {
+                format!("{} on the host ({})", self.program, spawner.display())
+            }
+            (None, _) => self.program.clone(),
         }
     }
 
@@ -86,14 +200,15 @@ impl Pty {
     ) -> io::Result<Pty> {
         // Everything the child needs is prepared before `fork`: after it,
         // only async-signal-safe calls are allowed.
-        let program = CString::new(command.program.as_str())?;
+        let (exec, exec_args) = command.exec_line();
+        let program = CString::new(exec.as_str())?;
         let mut argv: Vec<CString> = vec![CString::new(
-            Path::new(&command.program)
+            Path::new(&exec)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| command.program.clone()),
+                .unwrap_or_else(|| exec.clone()),
         )?];
-        for arg in &command.args {
+        for arg in &exec_args {
             argv.push(CString::new(arg.as_str())?);
         }
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();

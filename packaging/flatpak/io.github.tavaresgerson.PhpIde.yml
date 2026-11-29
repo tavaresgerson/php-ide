@@ -14,8 +14,10 @@
 # `flatpak-spawn --host` (crates/phpide-core/src/host.rs), which needs
 # --talk-name=org.freedesktop.Flatpak below. Projects must live under the
 # home folder: the sandbox's /tmp is not the host's. The Terminal tool
-# window still opens the sandbox's shell: flatpak-spawn gives the host
-# program no terminal (no job control, no window size).
+# window opens the user's shell on the host through host-spawn (module
+# below), which gives it a terminal of its own there (job control, window
+# size): flatpak-spawn alone gives none. scripts/flatpak-term-check.sh
+# checks it from a sandbox.
 app-id: io.github.tavaresgerson.PhpIde
 runtime: org.freedesktop.Platform
 runtime-version: "24.08"
@@ -31,13 +33,36 @@ finish-args:
   - --device=dri
   # Projects live anywhere under the home folder.
   - --filesystem=home
-  # The user's PHP, Composer, Git and ssh run on the host (flatpak-spawn).
+  # The user's PHP, Composer, Git and ssh run on the host (flatpak-spawn),
+  # and the Terminal's shell (host-spawn).
   - --talk-name=org.freedesktop.Flatpak
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
     CARGO_HOME: /run/build/phpide/cargo
 modules:
+  # host-spawn 1.6.2 (MIT-0, github.com/1player/host-spawn): a static
+  # binary. Checksums as published in the release; the url and sha256 lines
+  # marked "# host-spawn <arch>" are read by scripts/flatpak-term-check.sh.
+  - name: host-spawn
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 host-spawn /app/bin/host-spawn
+      - install -Dm644 LICENSE /app/share/licenses/io.github.tavaresgerson.PhpIde/host-spawn/LICENSE
+    sources:
+      - type: file
+        only-arches: [x86_64]
+        url: https://github.com/1player/host-spawn/releases/download/v1.6.2/host-spawn-x86_64 # host-spawn x86_64
+        sha256: 077bc09a087292447ba17cfe2156a93f71bf56c4c6be8e38d3abe65c1240f34c # host-spawn x86_64
+        dest-filename: host-spawn
+      - type: file
+        only-arches: [aarch64]
+        url: https://github.com/1player/host-spawn/releases/download/v1.6.2/host-spawn-aarch64 # host-spawn aarch64
+        sha256: 8b30215b0b6b66c8c34a3e22d372dd39020295cd0904608bc2c5f5ecff829e5f # host-spawn aarch64
+        dest-filename: host-spawn
+      - type: file
+        url: https://raw.githubusercontent.com/1player/host-spawn/v1.6.2/LICENSE
+        sha256: dbef2ff1c462128500e7c44ae794de6f98f3efb6f6d213dffb0621a0a68c0de1
   - name: phpide
     buildsystem: simple
     build-commands:

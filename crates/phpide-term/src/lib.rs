@@ -257,6 +257,85 @@ mod tests {
     }
 
     #[test]
+    fn the_host_shell_goes_through_host_spawn() {
+        let cwd = std::path::Path::new("/home/u/my project");
+        let spawner = std::path::Path::new("/app/bin/host-spawn");
+        let shell = Command::host_shell(spawner, cwd)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("TERM", "xterm");
+        let (program, args) = shell.exec_line();
+        assert_eq!(program, "/app/bin/host-spawn");
+        assert_eq!(args[..4], ["-cwd", "/", "-env", "COLORTERM,TERM"]);
+        assert_eq!(args[4..6], ["sh", "-c"]);
+        assert!(
+            args[6].ends_with(r#"exec "${SHELL:-/bin/sh}""#),
+            "{}",
+            args[6]
+        );
+        assert_eq!(args[7..], ["sh", "/home/u/my project"]);
+        assert!(shell.describe().contains("host shell"));
+        let mut php = Command::host_shell(spawner, cwd);
+        php.program = "php".into();
+        php.args = vec!["-a".into()];
+        let (_, args) = php.exec_line();
+        assert_eq!(args[..4], ["-cwd", "/", "sh", "-c"]);
+        assert_eq!(args[5..], ["sh", "/home/u/my project", "php", "-a"]);
+        // Outside a sandbox nothing changes.
+        let local = Command::local_shell(cwd);
+        assert_eq!(local.exec_line(), (local.program.clone(), Vec::new()));
+        if !std::path::Path::new("/.flatpak-info").exists() {
+            assert!(crate::pty::sandbox_host_spawn().is_none());
+            assert!(Command::shell(cwd).host_spawn.is_none());
+        }
+    }
+
+    /// The scripts that run on the host, with a local `sh` standing in for
+    /// host-spawn: the folder (with a space), the home folder when the
+    /// folder is missing, and the program's arguments untouched.
+    #[cfg(unix)]
+    #[test]
+    fn the_host_scripts_work_in_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("phpide-term-{}", std::process::id()));
+        let spaced = dir.join("my project");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let run = |command: &Command, env: &[(&str, &str)]| {
+            let (_, args) = command.exec_line();
+            // What follows host-spawn's own options runs on the host.
+            let at = args.iter().position(|arg| arg == "sh").unwrap();
+            let out = std::process::Command::new("sh")
+                .args(&args[at + 1..])
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let spawner = std::path::Path::new("/app/bin/host-spawn");
+        let fake_shell = dir.join("fake-shell");
+        std::fs::write(&fake_shell, "#!/bin/sh\npwd\n").unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [
+            ("SHELL", fake_shell.to_str().unwrap()),
+            ("HOME", dir.to_str().unwrap()),
+        ];
+        let (out, err) = run(&Command::host_shell(spawner, &spaced), &env);
+        assert_eq!(out.trim(), spaced.to_str().unwrap(), "{err}");
+        let (out, err) = run(&Command::host_shell(spawner, &dir.join("not here")), &env);
+        assert_eq!(out.trim(), dir.to_str().unwrap());
+        assert!(err.contains("is not on the host"), "{err}");
+        let mut program = Command::host_shell(spawner, &spaced);
+        program.program = "printf".into();
+        program.args = vec!["<%s>".into(), "a b".into(), "$HOME".into()];
+        let (out, _) = run(&program, &[]);
+        assert_eq!(out, "<a b><$HOME>");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_real_shell_on_a_pty() {
         let dir = std::env::temp_dir();
         let command = Command {
@@ -267,6 +346,7 @@ mod tests {
             ],
             cwd: dir,
             env: vec![("TERM".into(), "xterm-256color".into())],
+            host_spawn: None,
         };
         let mut pty = Pty::spawn(&command, 33, 7).expect("pty");
         let mut term = Terminal::new(33, 7);

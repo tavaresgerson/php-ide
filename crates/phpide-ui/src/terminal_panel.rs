@@ -37,6 +37,17 @@ pub struct TermSession {
 }
 
 impl TermSession {
+    /// The shell's working directory: as it reported it (OSC 7), else the
+    /// foreground process's (not visible for a shell on the host of a
+    /// Flatpak sandbox: that is `host-spawn`, which stays where it started).
+    fn current_dir(&self) -> Option<PathBuf> {
+        self.term
+            .cwd
+            .clone()
+            .filter(|path| path.is_dir())
+            .or_else(|| self.pty.as_ref().and_then(|p| p.cwd()))
+    }
+
     pub fn title(&self) -> String {
         if !self.term.title.is_empty() {
             let title: String = self.term.title.chars().take(30).collect();
@@ -117,7 +128,7 @@ impl TerminalState {
         let pty = match Pty::spawn_with_waker(&command, cols, rows, Some(waker)) {
             Ok(pty) => Some(pty),
             Err(error) => {
-                self.error = Some(format!("could not start {}: {error}", command.program));
+                self.error = Some(format!("could not start {}: {error}", command.describe()));
                 None
             }
         };
@@ -252,7 +263,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             .terminal
             .sessions
             .get(app.terminal.active)
-            .and_then(|s| s.pty.as_ref().and_then(|p| p.cwd()))
+            .and_then(TermSession::current_dir)
             .unwrap_or_else(|| app.ws.root.clone());
         app.terminal.open(&ctx, &cwd);
     }
@@ -353,11 +364,7 @@ fn terminal_view(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         }
     } else if response.clicked() {
         if let (true, Some((_, link))) = (modifiers.ctrl, &hover_link) {
-            let base = session
-                .pty
-                .as_ref()
-                .and_then(|p| p.cwd())
-                .unwrap_or_else(|| session.cwd.clone());
+            let base = session.current_dir().unwrap_or_else(|| session.cwd.clone());
             let path = if Path::new(&link.path).is_absolute() {
                 PathBuf::from(&link.path)
             } else {
