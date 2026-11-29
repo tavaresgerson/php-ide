@@ -16,6 +16,7 @@ pub mod error;
 pub mod fixtures;
 pub mod fsutil;
 pub mod history;
+pub mod host;
 pub mod jobs;
 pub mod log;
 pub mod offsets;

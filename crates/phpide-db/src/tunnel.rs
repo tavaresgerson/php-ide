@@ -170,9 +170,10 @@ impl SshTunnel {
         if let Some(identity) = &config.identity {
             command.arg("-i").arg(identity);
         }
+        command.arg("--").arg(&config.host);
+        // The user's ssh, keys and ~/.ssh/config: on the host inside Flatpak.
+        let mut command = phpide_core::host::on_host(command);
         command
-            .arg("--")
-            .arg(&config.host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

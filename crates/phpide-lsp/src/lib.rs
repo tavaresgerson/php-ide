@@ -404,9 +404,11 @@ impl LspClient {
         root: &Path,
         options: &InitOptions,
     ) -> Result<(Self, mpsc::Receiver<Value>), String> {
-        let mut child = Command::new(command)
-            .args(args)
-            .current_dir(root)
+        let mut cmd = Command::new(command);
+        cmd.args(args).current_dir(root);
+        // intelephense and phpactor are the user's; the bundled PHPantom
+        // (under /app in the Flatpak) stays in the sandbox.
+        let mut child = phpide_core::host::on_host(cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

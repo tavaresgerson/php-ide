@@ -9,10 +9,13 @@
 # flatpak-cargo-generator (flatpak-builder-tools) from Cargo.lock, add it to
 # the sources below and drop --share=network.
 #
-# Inside the sandbox the IDE runs the PHP, Composer and Git of the sandbox,
-# not the host's: the Freedesktop runtime has Git but no PHP. Running host
-# tools through flatpak-spawn is not supported yet; use the .deb or the
-# AppImage for full PHP tooling.
+# Inside the sandbox the IDE runs the user's PHP, Composer, Git, ssh,
+# database tools and language servers on the host through
+# `flatpak-spawn --host` (crates/phpide-core/src/host.rs), which needs
+# --talk-name=org.freedesktop.Flatpak below. Projects must live under the
+# home folder: the sandbox's /tmp is not the host's. The Terminal tool
+# window still opens the sandbox's shell: flatpak-spawn gives the host
+# program no terminal (no job control, no window size).
 app-id: io.github.tavaresgerson.PhpIde
 runtime: org.freedesktop.Platform
 runtime-version: "24.08"
@@ -28,6 +31,8 @@ finish-args:
   - --device=dri
   # Projects live anywhere under the home folder.
   - --filesystem=home
+  # The user's PHP, Composer, Git and ssh run on the host (flatpak-spawn).
+  - --talk-name=org.freedesktop.Flatpak
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:

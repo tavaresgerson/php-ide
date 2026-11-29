@@ -11,7 +11,7 @@ use std::path::Path;
 use phpide_core::{Component, ErrorKind, IdeError};
 
 use crate::branches::{branches, remotes, RepoOperation};
-use crate::repo::{git_error, run_git, PLUMBING_FLAGS};
+use crate::repo::{git_error, run_git, GIT_ENV, PLUMBING_FLAGS};
 
 /// A Git command line ready to spawn in the repository root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +31,10 @@ impl GitCommand {
         GitCommand {
             title: title.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
-            env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
+            env: GIT_ENV
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             network: false,
         }
     }
@@ -236,10 +239,11 @@ pub fn continue_op(op: RepoOperation) -> GitCommand {
 
 /// Runs a command to the end: `(success, stdout + stderr)`.
 pub fn run(root: &Path, cmd: &GitCommand) -> Result<(bool, String), IdeError> {
-    let out = std::process::Command::new("git")
-        .current_dir(root)
+    let mut git = std::process::Command::new("git");
+    git.current_dir(root)
         .args(cmd.full_args())
-        .envs(cmd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .envs(cmd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let out = phpide_core::host::on_host(git)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| {

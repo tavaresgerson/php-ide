@@ -108,17 +108,19 @@ pub fn kill_process_tree(child: &mut Child, kill_tree: bool) {
 
 /// Configura o spawn: pipes, cwd, env e (Unix) grupo de processos próprio.
 pub(crate) fn build_command(spec: &CommandSpec) -> Command {
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut base = Command::new(&spec.program);
+    base.args(&spec.args);
     if let Some(cwd) = &spec.cwd {
-        cmd.current_dir(cwd);
+        base.current_dir(cwd);
     }
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        base.env(k, v);
     }
+    // The user's PHP, Composer and Git: on the host when inside Flatpak.
+    let mut cmd = phpide_core::host::on_host(base);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     if spec.kill_tree {
         use std::os::unix::process::CommandExt;

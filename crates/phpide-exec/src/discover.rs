@@ -74,34 +74,15 @@ pub struct ToolInfo {
 }
 
 /// `true` se o arquivo existe e tem bit executável (Unix) ou existe (outros).
+/// Dentro do Flatpak a pergunta vai para o sistema (`phpide_core::host`).
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    phpide_core::host::is_executable(path)
 }
 
-/// Procura `name` no PATH, sem shell (paths com espaços são naturais).
+/// Procura `name` no PATH, sem shell (paths com espaços são naturais). Dentro
+/// do Flatpak, no PATH do sistema.
 pub fn which_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    phpide_core::host::which(name)
 }
 
 /// Extrai a primeira versão `x.y.z` (ou `x.y`) de um texto.
@@ -123,8 +104,9 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 fn probe_version(program: &Path, args: &[&str]) -> (Option<String>, Option<(u64, u64, u64)>) {
     let mut attempt = 0;
     loop {
-        let output = std::process::Command::new(program)
-            .args(args)
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        let output = phpide_core::host::on_host(cmd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -161,7 +143,7 @@ fn probe_version(program: &Path, args: &[&str]) -> (Option<String>, Option<(u64,
 pub fn discover(req: &ToolRequest) -> Result<ToolInfo, IdeError> {
     // 1. Configuração explícita (settings / env) tem prioridade absoluta.
     if let Some(explicit) = &req.explicit {
-        if !explicit.exists() {
+        if !phpide_core::host::exists(explicit) {
             return Err(IdeError::new(
                 Component::Exec,
                 "discover",
@@ -197,7 +179,10 @@ pub fn discover(req: &ToolRequest) -> Result<ToolInfo, IdeError> {
 
     // 2. PATH do sistema. Arquivo existe mas sem bit de execução é erro
     // distinto de "não encontrado" (matriz de falhas, §5.2).
-    if let Some(path_var) = std::env::var_os("PATH") {
+    // (Dentro do Flatpak o PATH é o do sistema e não se vê daqui: fica só o
+    // "não encontrado".)
+    let path_var = std::env::var_os("PATH").filter(|_| !phpide_core::host::sandboxed());
+    if let Some(path_var) = path_var {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(req.name);
             if candidate.exists() && !is_executable(&candidate) {

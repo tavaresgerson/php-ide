@@ -99,12 +99,9 @@ impl RemoteInfo {
 
 fn detect_remote(root: &std::path::Path) -> Option<RemoteInfo> {
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(root).args(args);
+        let out = phpide_core::host::on_host(cmd).output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

@@ -237,6 +237,9 @@ pub struct Discovery {
     pub checkouts: Vec<PathBuf>,
     /// Directories of `PATH`.
     pub path: Vec<PathBuf>,
+    /// Look programs up in the host's `PATH` instead (inside Flatpak, where
+    /// the host's folders are not visible).
+    pub host_lookup: bool,
 }
 
 impl Discovery {
@@ -252,6 +255,7 @@ impl Discovery {
             path: std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
+            host_lookup: phpide_core::host::sandboxed(),
         }
     }
 
@@ -279,6 +283,9 @@ impl Discovery {
     }
 
     fn on_path(&self, name: &str) -> Option<PathBuf> {
+        if self.host_lookup {
+            return phpide_core::host::which(name);
+        }
         self.path
             .iter()
             .map(|dir| dir.join(name))
@@ -386,6 +393,7 @@ mod tests {
             exe: Some(dir.join("prefix/bin/phpide")),
             checkouts: vec![dir.join("checkout")],
             path: vec![dir.join("path")],
+            host_lookup: false,
         }
     }
 

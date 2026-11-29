@@ -51,19 +51,26 @@ pub(crate) const PLUMBING_FLAGS: [&str; 6] = [
     "advice.detachedHead=false",
 ];
 
+/// Environment every call gets: never prompt (there is no terminal), and
+/// messages in English whatever the session's language — the Git console
+/// picks its summary line and its error colour from them, and the UI is in
+/// English. `LANGUAGE` changes the messages only, not the character set.
+pub(crate) const GIT_ENV: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("LANGUAGE", "en")];
+
 /// [`run_git`] with extra environment variables.
 pub(crate) fn run_git_env(
     root: &Path,
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, IdeError> {
-    Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(root)
         .args(PLUMBING_FLAGS)
         .args(args)
-        .envs(env.iter().copied())
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(GIT_ENV)
+        .envs(env.iter().copied());
+    phpide_core::host::on_host(cmd)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| {

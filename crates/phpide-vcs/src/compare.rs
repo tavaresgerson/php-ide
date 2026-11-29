@@ -292,11 +292,13 @@ pub fn apply_hunk(
         HunkAction::Revert => args.push("-R"),
     }
     args.push("-");
-    let mut child = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(root)
         .args(PLUMBING_FLAGS)
         .args(&args)
+        .envs(crate::repo::GIT_ENV);
+    let mut child = phpide_core::host::on_host(cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

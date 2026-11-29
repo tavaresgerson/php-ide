@@ -1462,9 +1462,9 @@ fn run_clone(job: &JobContext, url: &str, target: &Path) -> Result<PathBuf, IdeE
             "check the URL and your access to the repository",
         )
     };
-    let mut child = Command::new("git")
-        .args(["clone", "--quiet", "--", url])
-        .arg(target)
+    let mut cmd = Command::new("git");
+    cmd.args(["clone", "--quiet", "--", url]).arg(target);
+    let mut child = phpide_core::host::on_host(cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

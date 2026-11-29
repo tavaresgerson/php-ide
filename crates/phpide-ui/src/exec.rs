@@ -61,15 +61,13 @@ impl ExecState {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         thread::spawn(move || {
-            let mut command = Command::new(&cmd);
-            command
-                .args(&args)
-                .current_dir(&cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let mut base = Command::new(&cmd);
+            base.args(&args).current_dir(&cwd);
             for (k, v) in env_vars {
-                command.env(k, v);
+                base.env(k, v);
             }
+            let mut command = phpide_core::host::on_host(base);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
