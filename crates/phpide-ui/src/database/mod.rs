@@ -19,6 +19,7 @@ mod plan_view;
 mod sql_assist;
 mod sql_pane;
 mod table_edits;
+mod transfer;
 mod worker;
 
 pub(crate) use console::GuardedClose;
@@ -29,8 +30,15 @@ pub(crate) use data_tabs::DataTab as DataTabView;
 pub(crate) use data_tabs::{owns_shortcut, show_data_tab, strip_tabs, DataTabs, StripAction};
 pub(crate) use explorer::show;
 #[cfg(test)]
+pub(crate) use explorer::{apply as apply_explorer, Action as ExplorerAction};
+#[cfg(test)]
 pub(crate) use explorer::{Folder, Group, Node, ObjectKind};
 pub(crate) use sql_pane::{is_sql, open_paths};
+pub(crate) use transfer::show as show_transfer;
+#[cfg(test)]
+pub(crate) use transfer::{
+    DumpDialog, ExportDialog, ImportDialog, Scope as ExportScope, TransferDialog,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -123,6 +131,10 @@ pub struct DatabaseState {
     next_test: u64,
     /// Consoles and `.sql` files.
     pub(crate) sql: console::SqlFiles,
+    /// The export, import, dump or restore dialog (Phase 18).
+    pub(crate) transfer: Option<transfer::TransferDialog>,
+    /// The folder of the dump and restore tools (empty: the `PATH`).
+    pub(crate) tools_folder: String,
 }
 
 impl DatabaseState {
@@ -192,6 +204,8 @@ impl DatabaseState {
             tree: explorer::TreeState::default(),
             dialog: None,
             confirm_drop: None,
+            transfer: None,
+            tools_folder: String::new(),
             confirm_remove: None,
             detected: Vec::new(),
             tabs: DataTabs::default(),

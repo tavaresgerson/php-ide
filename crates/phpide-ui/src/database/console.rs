@@ -346,7 +346,7 @@ impl SqlFiles {
 
     /// The binding of `path`: chosen in the toolbar, or the console's own
     /// data source.
-    fn binding(&self, path: &Path) -> Option<SqlBinding> {
+    pub(super) fn binding(&self, path: &Path) -> Option<SqlBinding> {
         if let Some(binding) = self.bindings.get(path.to_string_lossy().as_ref()) {
             return Some(binding.clone());
         }

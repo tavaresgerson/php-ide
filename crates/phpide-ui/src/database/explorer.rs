@@ -676,6 +676,12 @@ fn table_rows(out: &mut Vec<Row>, db: &DatabaseState, id: &str, schema: &str, ta
 /// What the explorer can ask for.
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
+    /// Export Data… of a table.
+    Export(Node),
+    /// Import Data… into a schema or a table.
+    Import(Node),
+    /// Dump… (or Restore…) of a data source, schema or table.
+    Dump(Node, bool),
     New(DriverKind),
     AddDetected(usize),
     DismissDetected,
@@ -1019,6 +1025,15 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             if menu_item(ui, Some(IconId::Copy), "Duplicate", "Ctrl+D", true).clicked() {
                 push(ui, actions, Action::Duplicate(id.clone()));
             }
+            if db.source(id).is_some_and(|s| s.driver.is_network()) {
+                menu_separator(ui);
+                if menu_item(ui, Some(IconId::Export), "Dump…", "", true).clicked() {
+                    push(ui, actions, Action::Dump(node.clone(), false));
+                }
+                if menu_item(ui, Some(IconId::Import), "Restore…", "", !read_only).clicked() {
+                    push(ui, actions, Action::Dump(node.clone(), true));
+                }
+            }
             if let Some(list) = db.catalogs.get(id).and_then(|c| c.list.as_ref()) {
                 let visible = db.visible_schemas(id);
                 menu_submenu(ui, Some(IconId::Schema), "Schemas", true, |ui| {
@@ -1059,6 +1074,18 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
                 push(ui, actions, Action::Copy(schema.clone()));
             }
             menu_separator(ui);
+            if menu_item(ui, Some(IconId::Import), "Import Data…", "", !read_only).clicked() {
+                push(ui, actions, Action::Import(node.clone()));
+            }
+            if db.source(id).is_some_and(|s| s.driver.is_network()) {
+                if menu_item(ui, Some(IconId::Export), "Dump…", "", true).clicked() {
+                    push(ui, actions, Action::Dump(node.clone(), false));
+                }
+                if menu_item(ui, Some(IconId::Import), "Restore…", "", !read_only).clicked() {
+                    push(ui, actions, Action::Dump(node.clone(), true));
+                }
+            }
+            menu_separator(ui);
             if menu_item(ui, Some(IconId::Eye), "Hide Schema", "", true).clicked() {
                 push(
                     ui,
@@ -1075,6 +1102,25 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             }
             if menu_item(ui, Some(IconId::Code), "Generate DDL", "Ctrl+B", true).clicked() {
                 push(ui, actions, Action::Ddl(node.clone()));
+            }
+            if kind.has_data() {
+                menu_separator(ui);
+                if menu_item(ui, Some(IconId::Export), "Export Data…", "", true).clicked() {
+                    push(ui, actions, Action::Export(node.clone()));
+                }
+                if *kind == ObjectKind::Table {
+                    if menu_item(ui, Some(IconId::Import), "Import Data…", "", !read_only).clicked()
+                    {
+                        push(ui, actions, Action::Import(node.clone()));
+                    }
+                    if db
+                        .source(node.source())
+                        .is_some_and(|s| s.driver.is_network())
+                        && menu_item(ui, Some(IconId::Export), "Dump…", "", true).clicked()
+                    {
+                        push(ui, actions, Action::Dump(node.clone(), false));
+                    }
+                }
             }
             menu_separator(ui);
             if menu_item(ui, Some(IconId::Copy), "Copy Name", "Ctrl+C", true).clicked() {
@@ -1529,5 +1575,23 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             db.tree.filter.pop();
         }
         Action::FilterClear => db.tree.filter.clear(),
+        Action::Export(node) => {
+            if let Node::Object(id, schema, _, table) = &node {
+                db.open_export(id, schema, table);
+            }
+        }
+        Action::Import(node) => match &node {
+            Node::Schema(id, schema) => db.open_import(id, schema, None),
+            Node::Object(id, schema, _, table) => db.open_import(id, schema, Some(table)),
+            _ => {}
+        },
+        Action::Dump(node, restore) => match &node {
+            Node::Source(id) => db.open_dump(id, None, None, restore),
+            Node::Schema(id, schema) => db.open_dump(id, Some(schema), None, restore),
+            Node::Object(id, schema, _, table) => {
+                db.open_dump(id, Some(schema), Some(table), restore)
+            }
+            _ => {}
+        },
     }
 }

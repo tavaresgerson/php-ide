@@ -101,6 +101,9 @@ jobs:
       - name: Data editor (Phase 17 gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked gate_data_editor -- --nocapture 2>&1 | tee -a db.log
+      - name: Export, import, dump and restore (Phase 18 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_db_transfer -- --nocapture 2>&1 | tee -a db.log
       - name: Data editor with a million rows (measured)
         shell: bash
         run: |

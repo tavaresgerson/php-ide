@@ -667,6 +667,32 @@ pub fn split_command_line(text: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// Points a command line at `host:port` (the local end of an SSH tunnel):
+/// the long `--host`/`--port` options, alone or with `=`.
+pub fn retarget(words: &mut [String], host: &str, port: &str) {
+    let mut index = 0;
+    while index < words.len() {
+        let value = match words[index].as_str() {
+            "--host" => Some(host),
+            "--port" => Some(port),
+            _ => None,
+        };
+        if let Some(value) = value {
+            if let Some(next) = words.get_mut(index + 1) {
+                *next = value.to_string();
+            }
+            index += 2;
+            continue;
+        }
+        if words[index].starts_with("--host=") {
+            words[index] = format!("--host={host}");
+        } else if words[index].starts_with("--port=") {
+            words[index] = format!("--port={port}");
+        }
+        index += 1;
+    }
+}
+
 /// A password file: written with mode 0600 and removed when dropped.
 pub struct SecretFile(PathBuf);
 
@@ -967,6 +993,25 @@ mod tests {
         );
         assert!(split_command_line("a 'b").is_err());
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        let mut words: Vec<String> = [
+            "pg_dump", "--host", "db", "--port", "5432", "--host=x", "--port=1", "--file=a",
+        ]
+        .map(String::from)
+        .to_vec();
+        retarget(&mut words, "127.0.0.1", "40000");
+        assert_eq!(
+            words,
+            [
+                "pg_dump",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "40000",
+                "--host=127.0.0.1",
+                "--port=40000",
+                "--file=a"
+            ]
+        );
         assert_eq!(split_command_line(&shell_quote("it's")).unwrap(), ["it's"]);
     }
 

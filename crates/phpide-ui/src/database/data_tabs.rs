@@ -715,6 +715,8 @@ enum Action {
         table: String,
         filter: String,
     },
+    Export,
+    Import,
 }
 
 fn grid_rows(tab: &DataTab) -> usize {
@@ -1325,6 +1327,42 @@ fn copy_as(tab: &DataTab, info: &TableInfo, format: Format) -> Result<String, St
     formats::to_text(format, options, Some(target), &names, &values).map_err(|e| e.to_string())
 }
 
+/// The selected rows and columns as shown (pending changes included); `None`
+/// for one cell or none.
+fn selection_rows(tab: &DataTab) -> Option<super::transfer::Rows> {
+    let page = tab.data.as_ref()?;
+    let selection = tab.grid.selection()?;
+    let visible = tab.grid.visible_columns();
+    let rows = grid_rows(tab);
+    if rows == 0 || visible.is_empty() {
+        return None;
+    }
+    let (r0, r1, c0, c1) = selection.bounds(rows, visible.len());
+    if r0 == r1 && c0 == c1 {
+        return None;
+    }
+    let columns: Vec<usize> = (c0..=c1).map(|display| visible[display]).collect();
+    let names = columns
+        .iter()
+        .map(|column| page.columns[*column].clone())
+        .collect();
+    let values = (r0..=r1)
+        .filter_map(|row| tab.edits.row_ref(page.rows.len(), row))
+        .map(|row| {
+            columns
+                .iter()
+                .map(|column| {
+                    tab.edits
+                        .value(page, row, *column)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                })
+                .collect()
+        })
+        .collect();
+    Some((names, values))
+}
+
 /// A filter that finds the rows `columns` point at, with the values of
 /// `ours` in `row`; `None` when one of them is NULL.
 fn reference_filter(
@@ -1444,6 +1482,41 @@ fn run_actions(
                 app.db
                     .open_data_filtered(&source, &schema, &table, Some(filter), active_buffer);
                 return;
+            }
+            Action::Export => {
+                let source_id = tab.source_id.clone();
+                let sql = match tab.applied.select_sql(info.kind) {
+                    Ok(sql) => sql,
+                    Err(error) => {
+                        tab.notice = Some((true, error.message));
+                        continue;
+                    }
+                };
+                let page = tab
+                    .data
+                    .as_ref()
+                    .map(|page| (page.columns.clone(), page.rows.clone()));
+                let key = match (&info.key, tab.data.as_ref()) {
+                    (Ok(key), Some(page)) => key
+                        .iter()
+                        .filter_map(|column| page.columns.get(*column).cloned())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let selection = selection_rows(tab);
+                let (schema, table) = (tab.schema.clone(), tab.table.clone());
+                let Some(source) = app.db.source(&source_id).cloned() else {
+                    continue;
+                };
+                let dialog = super::transfer::ExportDialog::table(
+                    source, &schema, &table, sql, key, page, selection,
+                );
+                app.db.open_export_dialog(dialog);
+            }
+            Action::Import => {
+                let (source, schema, table) =
+                    (tab.source_id.clone(), tab.schema.clone(), tab.table.clone());
+                app.db.open_import(&source, &schema, Some(&table));
             }
         }
     }
@@ -1595,6 +1668,21 @@ fn draw_tab(ui: &mut egui::Ui, tab: &mut DataTab, info: &TableInfo, actions: &mu
                 {
                     tab.edits.clear();
                     tab.editing = None;
+                }
+                ui.separator();
+                if IconButton::new(IconId::Export, "Export Data…")
+                    .enabled(tab.data.is_some())
+                    .show(ui)
+                    .clicked()
+                {
+                    actions.push(Action::Export);
+                }
+                if IconButton::new(IconId::Import, "Import Data…")
+                    .enabled(info.kind != DriverKind::Fake)
+                    .show(ui)
+                    .clicked()
+                {
+                    actions.push(Action::Import);
                 }
                 ui.add_space(space::S4);
                 ui.label(

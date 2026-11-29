@@ -660,6 +660,16 @@
       "name": "check-constraint",
       "tabler": "circle-check",
       "file": "assets/check-constraint.svg"
+    },
+    {
+      "name": "export",
+      "tabler": "file-export",
+      "file": "assets/export.svg"
+    },
+    {
+      "name": "import",
+      "tabler": "file-import",
+      "file": "assets/import.svg"
     }
   ]
 }

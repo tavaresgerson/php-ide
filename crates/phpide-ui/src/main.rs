@@ -740,6 +740,7 @@ impl PhpIdeApp {
         }
         self.editor(ui);
         self.dirty_close_modal(ctx);
+        crate::database::show_transfer(self, ctx);
         self.data_close_guard(ctx);
         self.sql_close_guard(ctx);
 
@@ -758,6 +759,8 @@ mod gate_a11y;
 mod gate_data_editor;
 #[cfg(test)]
 mod gate_db_explorer;
+#[cfg(test)]
+mod gate_db_transfer;
 #[cfg(test)]
 mod gate_git;
 #[cfg(test)]

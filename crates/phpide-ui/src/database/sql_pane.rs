@@ -89,6 +89,7 @@ enum SqlAction {
     HidePanel,
     FetchMore(u64),
     Limit(u64),
+    Export(u64),
 }
 
 const LIMIT_LABELS: [&str; 5] = [
@@ -387,6 +388,7 @@ impl PhpIdeApp {
             }
             SqlAction::HidePanel => self.db.sql.file(path).panel_open = false,
             SqlAction::FetchMore(id) => self.db.fetch_more(path, id),
+            SqlAction::Export(id) => self.db.open_result_export(path, id),
             SqlAction::Limit(rows) => {
                 self.db.sql.max_rows = rows;
                 self.settings.sql_result_rows = rows;
@@ -792,6 +794,13 @@ impl PhpIdeApp {
                         if fetch.clicked() {
                             actions.push(SqlAction::FetchMore(tab.id));
                         }
+                    }
+                    ui.add_space(space::S4);
+                    if IconButton::new(IconId::Export, "Export Result…")
+                        .show(ui)
+                        .clicked()
+                    {
+                        actions.push(SqlAction::Export(tab.id));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(space::S4);

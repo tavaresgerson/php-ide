@@ -124,6 +124,8 @@ icons! {
     Index => "index", "list-search", "Index";
     Sequence => "sequence", "sort-ascending-numbers", "Sequence";
     CheckConstraint => "check-constraint", "circle-check", "Check constraint";
+    Export => "export", "file-export", "Export";
+    Import => "import", "file-import", "Import";
     Notifications => "notifications", "bell", "Notifications";
     RemoteHost => "remote-host", "cloud", "Remote host";
     Plus => "plus", "plus", "Add";
