@@ -32,6 +32,7 @@ mod file_templates;
 mod header;
 mod hierarchy;
 mod hints;
+mod http_client;
 mod intelligence;
 mod keymap_page;
 mod lens;
@@ -271,6 +272,8 @@ type GitMarkerCache = (PathBuf, u64, Vec<(u32, bool)>);
 struct PhpIdeApp {
     ws: Workspace,
     db: database::DatabaseState,
+    /// HTTP Client: the project's Bruno collections (Phase 19).
+    http: http_client::HttpState,
     tree: project_tree::TreeState,
     /// A project is loaded (false on the Home screen before the first one
     /// and after Close Project).
@@ -573,6 +576,7 @@ impl PhpIdeApp {
         self.poll_symbol_query();
         self.exec.poll();
         self.db.poll();
+        self.http.poll(ctx);
         for path in self.db.take_open_requests() {
             self.open_file_tab(&path, false);
         }
@@ -722,8 +726,10 @@ impl PhpIdeApp {
         if self.tw.is_visible(ToolWindow::Hierarchy) {
             self.hierarchy_panel(ui);
         }
-        if self.tw.is_visible(ToolWindow::RemoteHost) {
-            tool_panels::show(self, ui, ToolWindow::RemoteHost);
+        for tw in [ToolWindow::HttpClient, ToolWindow::RemoteHost] {
+            if self.tw.is_visible(tw) {
+                tool_panels::show(self, ui, tw);
+            }
         }
 
         if self.tw.is_visible(ToolWindow::Find) {
@@ -800,6 +806,10 @@ mod gate_ui_ed;
 // Frontend language servers are frozen until v1.0 (see `scope`).
 #[cfg(all(test, feature = "experimental"))]
 mod gate_fe;
+
+// The HTTP Client is frozen until the Phase 19 gate (D16).
+#[cfg(all(test, feature = "experimental"))]
+mod gate_http_collections;
 
 #[cfg(test)]
 mod gate_tests;

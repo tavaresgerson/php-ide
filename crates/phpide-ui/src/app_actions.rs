@@ -684,12 +684,19 @@ impl PhpIdeApp {
                     .get_temp::<bool>(egui::Id::new("db-grid-focused"))
                     .unwrap_or(false)
             });
+        // So does the HTTP Client's collection tree (Phase 19).
+        let http_tree = self.http.tree.active
+            && self.tw.is_visible(ToolWindow::HttpClient)
+            && !self.editors.editor_focused;
         ctx.input_mut(|i| {
             for (shortcut, command) in &pairs {
                 if other_focus && command.is_text_command() {
                     continue;
                 }
                 if grid_focused && crate::database::owns_shortcut(shortcut) {
+                    continue;
+                }
+                if http_tree && crate::http_client::owns_shortcut(shortcut) {
                     continue;
                 }
                 if terminal_focused

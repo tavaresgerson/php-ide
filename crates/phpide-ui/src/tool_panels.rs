@@ -13,6 +13,7 @@ use crate::PhpIdeApp;
 pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
     let size = match tw {
         ToolWindow::Database => 360.0,
+        ToolWindow::HttpClient => 320.0,
         ToolWindow::Commit => 330.0,
         ToolWindow::VersionControl => 300.0,
         _ => 240.0,
@@ -32,6 +33,7 @@ fn panel(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
         ToolWindow::Database => database(app, ui),
         ToolWindow::Notifications => notifications(app, ui),
         ToolWindow::RemoteHost => remote_host(app, ui),
+        ToolWindow::HttpClient => crate::http_client::show(app, ui),
         _ => {}
     }
 }

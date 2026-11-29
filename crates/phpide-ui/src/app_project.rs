@@ -15,6 +15,7 @@ impl PhpIdeApp {
             fe_servers::FeServers::empty()
         };
         let db = database::DatabaseState::new(&root);
+        let http = http_client::HttpState::new(&root, has_project && scope::EXPERIMENTAL);
         let (settings, settings_err) = settings::Settings::load_or_default();
         crate::commands::set_overrides(&settings.shortcuts);
         let theme = ThemeId::from_name(&settings.theme);
@@ -34,6 +35,7 @@ impl PhpIdeApp {
                 None
             },
             db,
+            http,
             // The file index is built in the background by `files`.
             ws: Workspace::unscanned(root.clone()),
             tree: Default::default(),
@@ -301,6 +303,7 @@ impl PhpIdeApp {
         self.outline_local_revision = None;
         self.syntax = None;
         self.db.reset_project(&root);
+        self.http = http_client::HttpState::new(&root, scope::EXPERIMENTAL);
         self.ws = Workspace::unscanned(root.clone());
         self.files = services::files::ProjectFiles::new(root.clone());
         self.reload_run_configs();
@@ -438,6 +441,7 @@ impl PhpIdeApp {
         self.ws = Workspace::unscanned(home.clone());
         self.files = services::files::ProjectFiles::new(home.clone());
         self.git = services::git::GitService::new(home.clone());
+        self.http = http_client::HttpState::new(&home, false);
         self.reset_vcs(&home);
         self.tree = Default::default();
         self.editors = editor_area::EditorArea::default();
@@ -607,6 +611,10 @@ impl PhpIdeApp {
             if since.elapsed() > Duration::from_millis(300) {
                 self.change_pending_since = None;
                 self.files.refresh(&self.jobs, ctx);
+                // Collections added, changed or removed outside the IDE.
+                if scope::EXPERIMENTAL {
+                    self.http.start_scan();
+                }
                 // Mudança externa no composer.json → re-descoberta
                 // (T-PHP-030-03: alteração externa solicita reload).
                 let composer_file = self.ws.root.join("composer.json");

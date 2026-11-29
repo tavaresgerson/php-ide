@@ -40,6 +40,15 @@ Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
   and import JSON (Redis keys with their type, TTL and bytes; MongoDB as
   relaxed or canonical extended JSON, an array or one document per line).
   A read-only data source runs only commands that read.
+- HTTP Client, first steps (Phase 19.1–19.2; behind
+  `--features experimental` until the phase's gate): Bruno collections in
+  both of Bruno's formats (OpenCollection YAML and `.bru`) are read and
+  written changing only what was edited. The HTTP Client tool window lists
+  the project's collections — folders, then requests with their method —
+  and creates collections (YAML by default), folders and requests,
+  renames, deletes (after asking) and reorders them (Move Up/Down,
+  Alt+Shift+Up/Down, writes `seq` as Bruno does). Collection folders and
+  request files have their own icons in the Project tree.
 
 ### Changed
 

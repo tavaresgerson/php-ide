@@ -718,6 +718,18 @@ fn draw_row(
                 "npm packages"
             });
     }
+    // Bruno collections and their requests (the HTTP Client).
+    if entry.is_dir && app.http.is_collection(&entry.path) {
+        widget = widget
+            .icon(IconId::HttpCollection, p.accent)
+            .detail("HTTP collection");
+    } else if let Some(method) = app.http.request_method(&entry.path) {
+        let theme = crate::design::current(ui.ctx());
+        widget = widget.icon(
+            IconId::HttpRequest,
+            crate::http_client::method_color(&theme, method),
+        );
+    }
     // Coverage of the last run with coverage, per file.
     if !entry.is_dir {
         if let Some(file) = app.rd.coverage.as_ref().and_then(|c| c.file(&entry.path)) {

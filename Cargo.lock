@@ -3643,6 +3643,7 @@ dependencies = [
  "phpide-dbgp",
  "phpide-editor",
  "phpide-exec",
+ "phpide-http",
  "phpide-icons",
  "phpide-lsp",
  "phpide-php",

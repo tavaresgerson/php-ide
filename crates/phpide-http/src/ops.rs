@@ -1,0 +1,500 @@
+//! What the HTTP Client does to collections on disk: find them in a
+//! project, add folders and requests, rename, and reorder siblings (the
+//! `seq` field). Errors are messages for the user.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::collection::{file_name_for, Collection, Entry, File, Format};
+use crate::model::{CollectionRoot, Folder, Request};
+use crate::{yaml, yaml_map};
+
+/// Folders never searched for collections (dependencies, build output).
+const SKIPPED: [&str; 3] = ["vendor", "node_modules", "target"];
+/// How deep under the project root collections are looked for.
+const MAX_DEPTH: usize = 6;
+/// Folders looked at, at most: a huge tree stops early.
+const MAX_FOLDERS: usize = 20_000;
+
+/// The collections under `root` (itself included), sorted by path.
+/// Hidden folders, dependencies and links are skipped, and a collection's
+/// own folders are not searched (collections do not nest).
+pub fn find_collections(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_FOLDERS {
+            break;
+        }
+        if Format::detect(&dir).is_some() {
+            found.push(dir);
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || SKIPPED.contains(&name.as_ref()) {
+                continue;
+            }
+            // `file_type` does not follow links: no cycles.
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((item.path(), depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn msg(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn checked(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err("Enter a name".into())
+    } else {
+        Ok(name)
+    }
+}
+
+fn same_kind(entry: &Entry, folder: bool) -> bool {
+    !matches!(entry, Entry::Broken { .. }) && entry.is_folder() == folder
+}
+
+/// The `seq` after the last folder (or request) of `dir`.
+fn next_seq(c: &Collection, dir: &Path, folder: bool) -> i64 {
+    c.children_of(dir)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| same_kind(e, folder))
+        .filter_map(Entry::seq)
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Whether `target` is taken by another file (a case-only rename of the
+/// same file is not).
+fn taken(path: &Path, target: &Path) -> bool {
+    target != path
+        && target.exists()
+        && !target
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&path.to_string_lossy())
+}
+
+/// Adds the folder `name` to `parent` (a folder of `c` or its root), after
+/// its other folders. Returns the new folder.
+pub fn create_folder(c: &Collection, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = checked(name)?;
+    let dir = parent.join(file_name_for(name));
+    if dir.exists() {
+        return Err(format!("\"{}\" already exists", file_name_for(name)));
+    }
+    let seq = next_seq(c, parent, true);
+    fs::create_dir_all(&dir).map_err(msg)?;
+    File::new(
+        c.format,
+        Folder {
+            name: name.into(),
+            seq: Some(seq),
+            ..Folder::default()
+        },
+    )
+    .save(&dir.join(c.format.folder_file()))
+    .map_err(msg)?;
+    Ok(dir)
+}
+
+/// Adds `request` to `parent` (a folder of `c` or its root), after its
+/// other requests, in a file named after it. Returns the new file.
+pub fn create_request(
+    c: &Collection,
+    parent: &Path,
+    mut request: Request,
+) -> Result<PathBuf, String> {
+    let name = checked(&request.name)?.to_string();
+    let file_name = format!("{}.{}", file_name_for(&name), c.format.ext());
+    let path = parent.join(&file_name);
+    if path.exists() {
+        return Err(format!("\"{file_name}\" already exists"));
+    }
+    request.name = name;
+    request.seq = Some(next_seq(c, parent, false));
+    File::new(c.format, request).save(&path).map_err(msg)?;
+    Ok(path)
+}
+
+/// Renames the request at `path`: its name and its file. Returns the file.
+pub fn rename_request(c: &Collection, path: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = checked(name)?;
+    let mut file = File::<Request>::open(c.format, path).map_err(msg)?;
+    let target = path.with_file_name(format!("{}.{}", file_name_for(name), c.format.ext()));
+    if taken(path, &target) {
+        return Err(format!("\"{}\" already exists", target.display()));
+    }
+    if target != path {
+        fs::rename(path, &target).map_err(msg)?;
+    }
+    file.value.name = name.into();
+    file.save(&target).map_err(msg)?;
+    Ok(target)
+}
+
+/// Renames the folder `dir`: its name and the folder itself. Returns the
+/// folder.
+pub fn rename_folder(c: &Collection, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = checked(name)?;
+    let target = dir.with_file_name(file_name_for(name));
+    if taken(dir, &target) {
+        return Err(format!("\"{}\" already exists", target.display()));
+    }
+    if target != dir {
+        fs::rename(dir, &target).map_err(msg)?;
+    }
+    let folder_file = target.join(c.format.folder_file());
+    let mut file = if folder_file.is_file() {
+        File::<Folder>::open(c.format, &folder_file).map_err(msg)?
+    } else {
+        File::new(c.format, Folder::default())
+    };
+    file.value.name = name.into();
+    file.save(&folder_file).map_err(msg)?;
+    Ok(target)
+}
+
+/// Renames the collection (`opencollection.yml` / `bruno.json`); its
+/// folder keeps its name, as in Bruno.
+pub fn rename_collection(c: &Collection, name: &str) -> Result<(), String> {
+    let name = checked(name)?;
+    let (path, text) = match c.format {
+        Format::Yaml => {
+            let path = c.root.join("opencollection.yml");
+            let mut doc = yaml::parse(&fs::read_to_string(&path).map_err(msg)?).map_err(msg)?;
+            let old = yaml_map::read_collection(&doc);
+            let new = CollectionRoot {
+                name: name.into(),
+                ..old.clone()
+            };
+            yaml_map::write_collection(&mut doc, &old, &new);
+            (path, yaml::emit(&doc))
+        }
+        Format::Bru => {
+            let path = c.root.join("bruno.json");
+            let text = fs::read_to_string(&path).map_err(msg)?;
+            let text = json_set_name(&text, name).ok_or("bruno.json has no name to change")?;
+            (path, text)
+        }
+    };
+    phpide_core::fsutil::write_atomic(&path, text.as_bytes()).map_err(msg)
+}
+
+/// Moves the folder or request at `path` one place up or down among its
+/// siblings of the same kind, numbering their `seq` from 1 as Bruno does
+/// (only files whose `seq` changes are written). Returns whether it moved.
+pub fn move_entry(c: &Collection, path: &Path, up: bool) -> Result<bool, String> {
+    let entry = c
+        .entry(path)
+        .ok_or_else(|| format!("{} is not in the collection", path.display()))?;
+    let folder = entry.is_folder();
+    let parent = path.parent().unwrap_or(c.root.as_path());
+    let mut siblings: Vec<&Entry> = c
+        .children_of(parent)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| same_kind(e, folder))
+        .collect();
+    let Some(index) = siblings.iter().position(|e| e.path() == path) else {
+        return Ok(false);
+    };
+    let target = if up {
+        index.checked_sub(1)
+    } else {
+        (index + 1 < siblings.len()).then_some(index + 1)
+    };
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    siblings.swap(index, target);
+    for (i, sibling) in siblings.iter().enumerate() {
+        let seq = i as i64 + 1;
+        if sibling.seq() != Some(seq) {
+            set_seq(c.format, sibling, seq)?;
+        }
+    }
+    Ok(true)
+}
+
+fn set_seq(format: Format, entry: &Entry, seq: i64) -> Result<(), String> {
+    match entry {
+        Entry::Request { path, .. } => {
+            let mut file = File::<Request>::open(format, path).map_err(msg)?;
+            file.value.seq = Some(seq);
+            file.save(path).map_err(msg)?;
+        }
+        Entry::Folder { path, name, .. } => {
+            let folder_file = path.join(format.folder_file());
+            let mut file = if folder_file.is_file() {
+                File::<Folder>::open(format, &folder_file).map_err(msg)?
+            } else {
+                File::new(
+                    format,
+                    Folder {
+                        name: name.clone(),
+                        ..Folder::default()
+                    },
+                )
+            };
+            file.value.seq = Some(seq);
+            file.save(&folder_file).map_err(msg)?;
+        }
+        Entry::Broken { .. } => {}
+    }
+    Ok(())
+}
+
+/// `text` (a JSON object) with its top-level `"name"` string replaced and
+/// everything else as it was.
+fn json_set_name(text: &str, name: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    // The index after the string that starts at `start`.
+    let string_end = |start: usize| {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    let skip_space = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut depth = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let end = string_end(i)?;
+                let colon = skip_space(end);
+                // A key of the top-level object.
+                if depth == 1 && bytes.get(colon) == Some(&b':') {
+                    let key: String = serde_json::from_str(&text[i..end]).ok()?;
+                    let value = skip_space(colon + 1);
+                    if key == "name" && bytes.get(value) == Some(&b'"') {
+                        let value_end = string_end(value)?;
+                        let quoted = serde_json::to_string(name).ok()?;
+                        return Some(format!("{}{quoted}{}", &text[..value], &text[value_end..]));
+                    }
+                    i = value;
+                } else {
+                    i = end;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::create_collection;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("phpide-http-ops-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(entries: &[Entry]) -> Vec<String> {
+        entries.iter().map(Entry::name).collect()
+    }
+
+    #[test]
+    fn collections_are_found_outside_dependencies_and_hidden_folders() {
+        let root = temp("find");
+        create_collection(&root.join("http/shop"), "Shop", Format::Yaml).unwrap();
+        create_collection(&root.join("docs/api"), "Docs", Format::Bru).unwrap();
+        // Not searched: dependencies, hidden folders, inside a collection.
+        create_collection(&root.join("vendor/acme/api"), "Vendor", Format::Yaml).unwrap();
+        create_collection(&root.join(".cache/api"), "Hidden", Format::Yaml).unwrap();
+        create_collection(&root.join("http/shop/nested"), "Nested", Format::Yaml).unwrap();
+        assert_eq!(
+            find_collections(&root),
+            [root.join("docs/api"), root.join("http/shop")]
+        );
+        // The project itself can be the collection.
+        let own = temp("find-own");
+        create_collection(&own, "Own", Format::Bru).unwrap();
+        assert_eq!(find_collections(&own), std::slice::from_ref(&own));
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&own).unwrap();
+    }
+
+    #[test]
+    fn folders_and_requests_are_added_after_their_siblings() {
+        for format in [Format::Yaml, Format::Bru] {
+            let root = temp(&format!("create-{}", format.ext()));
+            let c = create_collection(&root, "Shop", format).unwrap();
+            let users = create_folder(&c, &root, "Users").unwrap();
+            let c = Collection::load(&root).unwrap();
+            let orders = create_folder(&c, &root, "Orders").unwrap();
+            assert_eq!(
+                create_folder(&c, &root, "Users").unwrap_err(),
+                "\"Users\" already exists"
+            );
+            let c = Collection::load(&root).unwrap();
+            let list = create_request(
+                &c,
+                &users,
+                Request::new("List users", "get", "{{base}}/users"),
+            )
+            .unwrap();
+            assert_eq!(list, users.join(format!("List users.{}", format.ext())));
+            let c = Collection::load(&root).unwrap();
+            create_request(&c, &users, Request::new("Create: user", "post", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            // Folders keep their order of creation, by `seq`.
+            assert_eq!(names(&c.entries), ["Users", "Orders"]);
+            let Entry::Folder { children, seq, .. } = c.entry(&users).unwrap() else {
+                panic!()
+            };
+            assert_eq!(*seq, Some(1));
+            assert_eq!(names(children), ["List users", "Create: user"]);
+            let Entry::Request {
+                method, seq, path, ..
+            } = &children[1]
+            else {
+                panic!()
+            };
+            assert_eq!((method.as_str(), *seq), ("POST", Some(2)));
+            assert_eq!(
+                path.file_name().unwrap().to_string_lossy(),
+                format!("Create- user.{}", format.ext())
+            );
+            assert_eq!(c.children_of(&orders).unwrap().len(), 0);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn moving_renumbers_the_siblings_of_the_same_kind() {
+        for format in [Format::Yaml, Format::Bru] {
+            let root = temp(&format!("move-{}", format.ext()));
+            let mut c = create_collection(&root, "Shop", format).unwrap();
+            for name in ["A", "B", "C"] {
+                create_request(&c, &root, Request::new(name, "get", "")).unwrap();
+                c = Collection::load(&root).unwrap();
+            }
+            // A folder without a folder file (made outside Bruno).
+            fs::create_dir(root.join("plain")).unwrap();
+            create_folder(&c, &root, "Users").unwrap();
+            c = Collection::load(&root).unwrap();
+            assert_eq!(names(&c.entries), ["Users", "plain", "A", "B", "C"]);
+            let c_path = root.join(format!("C.{}", format.ext()));
+            assert!(move_entry(&c, &c_path, true).unwrap());
+            c = Collection::load(&root).unwrap();
+            assert_eq!(names(&c.entries), ["Users", "plain", "A", "C", "B"]);
+            assert!(move_entry(&c, &c_path, true).unwrap());
+            c = Collection::load(&root).unwrap();
+            assert_eq!(names(&c.entries), ["Users", "plain", "C", "A", "B"]);
+            // The first request does not go above the folders.
+            assert!(!move_entry(&c, &c_path, true).unwrap());
+            // Folders move among folders; the plain one gets a folder file.
+            assert!(move_entry(&c, &root.join("plain"), true).unwrap());
+            c = Collection::load(&root).unwrap();
+            assert_eq!(names(&c.entries), ["plain", "Users", "C", "A", "B"]);
+            assert!(root.join("plain").join(format.folder_file()).is_file());
+            assert!(!move_entry(&c, &root.join("Users"), false).unwrap());
+            let seqs: Vec<_> = c.entries.iter().map(Entry::seq).collect();
+            assert_eq!(seqs, [Some(1), Some(2), Some(1), Some(2), Some(3)]);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn renaming_changes_the_name_and_the_file() {
+        for format in [Format::Yaml, Format::Bru] {
+            let root = temp(&format!("rename-{}", format.ext()));
+            let c = create_collection(&root, "Shop", format).unwrap();
+            let users = create_folder(&c, &root, "Users").unwrap();
+            let c = Collection::load(&root).unwrap();
+            let list = create_request(&c, &users, Request::new("List", "get", "/users")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            let people = rename_folder(&c, &users, "People").unwrap();
+            assert_eq!(people, root.join("People"));
+            let c = Collection::load(&root).unwrap();
+            let list = people.join(list.file_name().unwrap());
+            let renamed = rename_request(&c, &list, "All people").unwrap();
+            assert!(!list.exists());
+            assert_eq!(renamed, people.join(format!("All people.{}", format.ext())));
+            rename_collection(&c, "Store").unwrap();
+            let c = Collection::load(&root).unwrap();
+            assert_eq!(c.name, "Store");
+            let Entry::Folder {
+                name,
+                seq,
+                children,
+                ..
+            } = &c.entries[0]
+            else {
+                panic!()
+            };
+            assert_eq!((name.as_str(), *seq), ("People", Some(1)));
+            let Entry::Request { name, method, .. } = &children[0] else {
+                panic!()
+            };
+            assert_eq!((name.as_str(), method.as_str()), ("All people", "GET"));
+            let request = File::<Request>::open(format, &renamed).unwrap().value;
+            assert_eq!(request.url, "/users");
+            // Taken names are refused.
+            let c = Collection::load(&root).unwrap();
+            create_request(&c, &people, Request::new("Other", "get", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            assert!(rename_request(&c, &renamed, "Other").is_err());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn bruno_json_keeps_its_keys_when_renamed() {
+        let text = "{\n  \"version\": \"1\",\n  \"name\": \"Old \\\"one\\\"\",\n  \"type\": \"collection\",\n  \"scripts\": { \"name\": \"inner\" },\n  \"ignore\": [\"name\", \".git\"]\n}\n";
+        assert_eq!(
+            json_set_name(text, "New/é").unwrap(),
+            "{\n  \"version\": \"1\",\n  \"name\": \"New/é\",\n  \"type\": \"collection\",\n  \"scripts\": { \"name\": \"inner\" },\n  \"ignore\": [\"name\", \".git\"]\n}\n"
+        );
+        // Only the top-level key counts.
+        assert_eq!(json_set_name("{\"a\": {\"name\": \"x\"}}", "y"), None);
+        assert_eq!(
+            json_set_name("{\"a\": [\"name\"], \"name\": \"x\"}", "y").unwrap(),
+            "{\"a\": [\"name\"], \"name\": \"y\"}"
+        );
+    }
+}

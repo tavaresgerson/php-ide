@@ -663,6 +663,13 @@ pub const REGISTRY: &[CommandSpec] = &[
         true,
     ),
     spec(
+        K::ToggleToolWindow(Tw::HttpClient),
+        C::View,
+        "HTTP Client",
+        &[],
+        true,
+    ),
+    spec(
         K::HideActiveToolWindow,
         C::View,
         "Hide Active Tool Window",

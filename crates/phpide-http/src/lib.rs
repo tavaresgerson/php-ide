@@ -8,10 +8,13 @@
 //!   [`bru_map`] and [`yaml_map`] read them from and write them to each.
 //! - [`collection`]: collections on disk, their tree, and files that save
 //!   only what changed.
+//! - [`ops`]: finding collections in a project, adding, renaming and
+//!   reordering folders and requests.
 
 pub mod bru;
 pub mod bru_map;
 pub mod collection;
 pub mod model;
+pub mod ops;
 pub mod yaml;
 pub mod yaml_map;

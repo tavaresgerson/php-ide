@@ -15,6 +15,7 @@ phpide-db = { path = "../phpide-db" }
 phpide-sql = { path = "../phpide-sql" }
 phpide-dbgp = { path = "../phpide-dbgp" }
 phpide-exec = { path = "../phpide-exec" }
+phpide-http = { path = "../phpide-http" }
 phpide-lsp = { path = "../phpide-lsp" }
 phpide-run = { path = "../phpide-run" }
 phpide-vcs = { path = "../phpide-vcs" }

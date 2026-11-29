@@ -23,6 +23,7 @@ pub enum ToolWindow {
     Database,
     Notifications,
     RemoteHost,
+    HttpClient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub fn dock(
 }
 
 impl ToolWindow {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
     pub const ALL: [ToolWindow; Self::COUNT] = [
         ToolWindow::Project,
         ToolWindow::Bookmarks,
@@ -123,6 +124,7 @@ impl ToolWindow {
         ToolWindow::Database,
         ToolWindow::Notifications,
         ToolWindow::RemoteHost,
+        ToolWindow::HttpClient,
     ];
 
     pub fn title(self) -> &'static str {
@@ -142,6 +144,7 @@ impl ToolWindow {
             ToolWindow::Database => "Database",
             ToolWindow::Notifications => "Notifications",
             ToolWindow::RemoteHost => "Remote Host",
+            ToolWindow::HttpClient => "HTTP Client",
         }
     }
 
@@ -162,6 +165,7 @@ impl ToolWindow {
             ToolWindow::Database => IconId::Database,
             ToolWindow::Notifications => IconId::Notifications,
             ToolWindow::RemoteHost => IconId::RemoteHost,
+            ToolWindow::HttpClient => IconId::HttpClient,
         }
     }
 
@@ -179,17 +183,20 @@ impl ToolWindow {
             ToolWindow::Structure
             | ToolWindow::Hierarchy
             | ToolWindow::RemoteHost
-            | ToolWindow::Database => Anchor::Right,
+            | ToolWindow::Database
+            | ToolWindow::HttpClient => Anchor::Right,
             _ => Anchor::Bottom,
         }
     }
 
     /// Whether the tool window belongs to the build. Frozen windows are
     /// only reachable with the `experimental` feature (Database left it with
-    /// the Phase 15 gate, D16).
+    /// the Phase 15 gate; the HTTP Client leaves it with Phase 19's, D16).
     pub fn is_available(self) -> bool {
         match self {
-            ToolWindow::Services | ToolWindow::RemoteHost => crate::scope::EXPERIMENTAL,
+            ToolWindow::Services | ToolWindow::RemoteHost | ToolWindow::HttpClient => {
+                crate::scope::EXPERIMENTAL
+            }
             _ => true,
         }
     }
@@ -422,12 +429,17 @@ mod tests {
         assert_eq!(ToolWindow::Database.shortcut_label(), "Ctrl+Alt+3");
         assert_eq!(ToolWindow::Terminal.shortcut_label(), "Alt+F12");
         assert_eq!(ToolWindow::Notifications.shortcut_label(), "");
+        assert_eq!(ToolWindow::HttpClient.shortcut_label(), "");
     }
 
     #[test]
     fn frozen_tool_windows_only_open_with_experimental_feature() {
         let mut tw = ToolWindows::default();
-        for frozen in [ToolWindow::Services, ToolWindow::RemoteHost] {
+        for frozen in [
+            ToolWindow::Services,
+            ToolWindow::RemoteHost,
+            ToolWindow::HttpClient,
+        ] {
             tw.set_visible(frozen, true);
             assert_eq!(tw.is_visible(frozen), crate::scope::EXPERIMENTAL);
         }

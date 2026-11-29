@@ -195,6 +195,9 @@ icons! {
     FileImage => "file-image", "photo", "Image";
     FileArchive => "file-archive", "file-zip", "Archive";
     FileSvg => "file-svg", "file-type-svg", "SVG file";
+    HttpClient => "http-client", "api", "HTTP Client";
+    HttpCollection => "http-collection", "api-app", "HTTP collection";
+    HttpRequest => "http-request", "send", "HTTP request";
 }
 
 /// Neutral fallback: a circle with a dot.
@@ -230,6 +233,8 @@ pub fn file_icon(file_name: &str) -> (IconId, FileKind) {
             return (IconId::FileDocker, FileKind::Config)
         }
         "artisan" => return (IconId::FilePhp, FileKind::Php),
+        // Bruno collection roots (the HTTP Client).
+        "opencollection.yml" | "bruno.json" => return (IconId::HttpCollection, FileKind::Config),
         _ => {}
     }
     if lower.starts_with(".env") || lower.ends_with(".dist") && lower.contains("phpunit") {
@@ -248,6 +253,7 @@ pub fn file_icon(file_name: &str) -> (IconId, FileKind) {
         "xml" | "xsd" | "xsl" => (IconId::FileXml, FileKind::Markup),
         "svg" => (IconId::FileSvg, FileKind::Image),
         "sql" => (IconId::FileSql, FileKind::Data),
+        "bru" => (IconId::HttpRequest, FileKind::Data),
         "json" => (IconId::FileJson, FileKind::Data),
         "csv" | "tsv" => (IconId::FileText, FileKind::Data),
         "md" | "markdown" => (IconId::FileMarkdown, FileKind::Text),
@@ -313,5 +319,7 @@ mod tests {
         assert_eq!(file_icon(".gitignore").1, FileKind::Vcs);
         assert_eq!(file_icon("README").0, IconId::File);
         assert_eq!(file_icon("logo.svg").0, IconId::FileSvg);
+        assert_eq!(file_icon("List users.bru").0, IconId::HttpRequest);
+        assert_eq!(file_icon("opencollection.yml").0, IconId::HttpCollection);
     }
 }

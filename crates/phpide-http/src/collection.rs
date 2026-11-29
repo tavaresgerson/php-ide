@@ -269,12 +269,36 @@ impl Entry {
         }
     }
 
-    fn seq(&self) -> Option<i64> {
+    pub fn seq(&self) -> Option<i64> {
         match self {
             Entry::Folder { seq, .. } | Entry::Request { seq, .. } => *seq,
             Entry::Broken { .. } => None,
         }
     }
+
+    pub fn is_folder(&self) -> bool {
+        matches!(self, Entry::Folder { .. })
+    }
+}
+
+/// The entry at `path` among `entries` and their folders.
+fn find<'a>(entries: &'a [Entry], path: &Path) -> Option<&'a Entry> {
+    for entry in entries {
+        if entry.path() == path {
+            return Some(entry);
+        }
+        if let Entry::Folder {
+            path: dir,
+            children,
+            ..
+        } = entry
+        {
+            if path.starts_with(dir) {
+                return find(children, path);
+            }
+        }
+    }
+    None
 }
 
 /// A collection on disk.
@@ -345,6 +369,22 @@ impl Collection {
             environments,
         })
     }
+
+    /// The folder or request at `path`.
+    pub fn entry(&self, path: &Path) -> Option<&Entry> {
+        find(&self.entries, path)
+    }
+
+    /// What the folder `dir` holds (the collection's root included).
+    pub fn children_of(&self, dir: &Path) -> Option<&[Entry]> {
+        if dir == self.root {
+            return Some(&self.entries);
+        }
+        match self.entry(dir)? {
+            Entry::Folder { children, .. } => Some(children),
+            _ => None,
+        }
+    }
 }
 
 fn scan(dir: &Path, format: Format, ignored: &[String], top: bool) -> Vec<Entry> {
@@ -409,12 +449,13 @@ fn scan(dir: &Path, format: Format, ignored: &[String], top: bool) -> Vec<Entry>
             }
         }
     }
-    // By `seq`, then by name; folders before requests with the same seq.
+    // As Bruno shows them: folders, then requests, each by `seq` and then
+    // by name (each kind numbers its own `seq`).
     entries.sort_by(|a, b| {
         let key = |e: &Entry| {
             (
+                !e.is_folder(),
                 e.seq().unwrap_or(i64::MAX),
-                !matches!(e, Entry::Folder { .. }),
                 e.name().to_lowercase(),
             )
         };

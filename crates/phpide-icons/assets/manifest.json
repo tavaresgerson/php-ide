@@ -670,6 +670,21 @@
       "name": "import",
       "tabler": "file-import",
       "file": "assets/import.svg"
+    },
+    {
+      "name": "http-client",
+      "tabler": "api",
+      "file": "assets/http-client.svg"
+    },
+    {
+      "name": "http-collection",
+      "tabler": "api-app",
+      "file": "assets/http-collection.svg"
+    },
+    {
+      "name": "http-request",
+      "tabler": "send",
+      "file": "assets/http-request.svg"
     }
   ]
 }
