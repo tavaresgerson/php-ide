@@ -157,6 +157,10 @@ pub struct RowDelete {
     pub key: Vec<(String, Value)>,
 }
 
+/// Receives the rows of [`DbSession::stream`] a batch at a time, with the
+/// columns; false stops the reading.
+pub type RowSink<'a> = dyn FnMut(&[String], Vec<Vec<Value>>) -> bool + 'a;
+
 /// Uma sessão conectada (cancelável, transacional).
 pub trait DbSession: Send {
     fn kind(&self) -> DriverKind;
@@ -181,6 +185,47 @@ pub trait DbSession: Send {
     fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError>;
     /// Deletes the row with the key; the rows deleted (≠ 1 is a conflict).
     fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError>;
+    /// The rows of a query handed to `sink` about `batch` at a time, so an
+    /// export never holds the whole result (18.1). `sink` gets the columns
+    /// with every batch (once with no rows for an empty result) and stops
+    /// the reading when it returns false. The rows handed over.
+    ///
+    /// This default reads the whole result first; the real drivers stream.
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        match self.execute(sql, &QueryOptions::default())? {
+            ExecResult::Rows { columns, rows, .. } => {
+                if rows.is_empty() {
+                    sink(&columns, Vec::new());
+                    return Ok(0);
+                }
+                let mut handed = 0;
+                let mut rows = rows.into_iter();
+                loop {
+                    let chunk: Vec<Vec<Value>> = rows.by_ref().take(batch.max(1)).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    handed += chunk.len() as u64;
+                    if !sink(&columns, chunk) {
+                        break;
+                    }
+                }
+                Ok(handed)
+            }
+            ExecResult::Affected { .. } => Err(not_a_query()),
+        }
+    }
+}
+
+/// A statement without rows given to [`DbSession::stream`].
+pub fn not_a_query() -> IdeError {
+    IdeError::new(
+        phpide_core::Component::Db,
+        "db.stream",
+        phpide_core::ErrorKind::InvalidInput,
+        "the statement returns no rows",
+        "export a SELECT (or another statement that returns rows)",
+    )
 }
 
 /// Fábrica de sessões ( Driver provider ).

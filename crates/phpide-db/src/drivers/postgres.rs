@@ -566,6 +566,97 @@ impl PostgresSession {
         Ok(Some((rows, complete)))
     }
 
+    /// Rows through a cursor, `batch` at a time ([`DbSession::stream`]), in
+    /// a transaction of its own or a savepoint in the user's.
+    fn stream_rows(
+        &mut self,
+        sql: &str,
+        batch: usize,
+        sink: &mut RowSink<'_>,
+    ) -> Result<u64, IdeError> {
+        let batch = batch.max(1);
+        let statement = self
+            .client
+            .prepare(sql)
+            .map_err(|error| db_error("postgresql.prepare", error))?;
+        let columns = statement
+            .columns()
+            .iter()
+            .map(|column| column.name().to_string())
+            .collect::<Vec<_>>();
+        let types = statement
+            .columns()
+            .iter()
+            .map(|column| column.type_().clone())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Err(not_a_query());
+        }
+        if !cursor_statement(sql) {
+            // `INSERT … RETURNING` and the like: no cursor holds them.
+            let messages = self
+                .client
+                .simple_query(sql)
+                .map_err(|error| db_error("postgresql.query", error))?;
+            let rows = text_rows(messages, &types)?;
+            let handed = rows.len() as u64;
+            sink(&columns, rows);
+            return Ok(handed);
+        }
+        let (open, undo, close) = if self.in_tx {
+            (
+                "SAVEPOINT phpide_stream",
+                "ROLLBACK TO SAVEPOINT phpide_stream; RELEASE SAVEPOINT phpide_stream",
+                "CLOSE phpide_stream; RELEASE SAVEPOINT phpide_stream",
+            )
+        } else {
+            ("BEGIN", "ROLLBACK", "CLOSE phpide_stream; COMMIT")
+        };
+        self.client
+            .batch_execute(open)
+            .map_err(|error| db_error("postgresql.cursor", error))?;
+        let body = sql.trim_end().trim_end_matches(';');
+        if let Err(error) = self.client.batch_execute(&format!(
+            "DECLARE phpide_stream NO SCROLL CURSOR FOR {body}"
+        )) {
+            let _ = self.client.batch_execute(undo);
+            return Err(db_error("postgresql.cursor", error));
+        }
+        let fetch = format!("FETCH FORWARD {batch} FROM phpide_stream");
+        let mut handed = 0u64;
+        let mut first = true;
+        let outcome = loop {
+            let rows = match self.client.simple_query(&fetch) {
+                Ok(messages) => match text_rows(messages, &types) {
+                    Ok(rows) => rows,
+                    Err(error) => break Err(error),
+                },
+                Err(error) => break Err(db_error("postgresql.query", error)),
+            };
+            let count = rows.len();
+            if count == 0 && !first {
+                break Ok(());
+            }
+            first = false;
+            handed += count as u64;
+            if !sink(&columns, rows) || count < batch {
+                break Ok(());
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                self.client
+                    .batch_execute(close)
+                    .map_err(|error| db_error("postgresql.cursor", error))?;
+                Ok(handed)
+            }
+            Err(error) => {
+                let _ = self.client.batch_execute(undo);
+                Err(error)
+            }
+        }
+    }
+
     fn execute_affected(&mut self, sql: &str) -> Result<ExecResult, IdeError> {
         let affected = self
             .client
@@ -818,6 +909,10 @@ impl DbSession for PostgresSession {
             let marks = (1..=count).map(placeholder).collect::<Vec<_>>().join(", ");
             format!("INSERT INTO {table} ({columns}) VALUES ({marks})")
         })
+    }
+
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        self.stream_rows(sql, batch, sink)
     }
 
     fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {

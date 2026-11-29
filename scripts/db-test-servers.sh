@@ -13,6 +13,9 @@
 #   phpide-mysql   MySQL 8.4, its own TLS certs    127.0.0.1:53306
 #   phpide-mariadb MariaDB 11.4 (LTS)              127.0.0.1:53307
 #
+# and the servers' dump and restore tools (target/db-test/tools/*), run in
+# their images.
+#
 # The PostgreSQL TLS certificate is issued by a throwaway CA for the name
 # "localhost" only, so verify-full passes for localhost and fails for
 # 127.0.0.1 (verify-ca passes for both).
@@ -32,7 +35,34 @@ export PHPIDE_TEST_MARIADB_URL=mysql://root@127.0.0.1:53307/phpide
 export PHPIDE_TEST_POSTGRES_TLS_URL=postgresql://postgres:gate@localhost:55433/phpide
 export PHPIDE_TEST_TLS_CA=$DIR/ca.crt
 export PHPIDE_TEST_MYSQL_CA=$DIR/mysql-ca.pem
+export PHPIDE_TEST_PG_TOOLS=$DIR/tools/postgresql
+export PHPIDE_TEST_MYSQL_TOOLS=$DIR/tools/mysql
+export PHPIDE_TEST_MARIADB_TOOLS=$DIR/tools/mariadb
 EOF
+}
+
+# Dump and restore tools as new as the servers (the system's may be older:
+# pg_dump refuses a newer server), run from the servers' images. The home
+# folder and /tmp are shared, so the files and password files they read and
+# write are the same paths.
+tool_wrapper() {
+  local folder=$1 image=$2 tool=$3
+  mkdir -p "$folder"
+  {
+    echo '#!/bin/sh'
+    echo "# $tool from $image (scripts/db-test-servers.sh)."
+    echo 'exec docker run --rm -i --network host --user "$(id -u):$(id -g)" \'
+    echo '  -v "$HOME:$HOME" -v /tmp:/tmp -w "$PWD" -e HOME \'
+    echo '  -e PGPASSFILE -e PGSSLMODE -e PGSSLROOTCERT -e PGCONNECT_TIMEOUT \'
+    echo "  --entrypoint $tool $image \"\$@\""
+  } > "$folder/$tool"
+  chmod +x "$folder/$tool"
+}
+
+tools() {
+  for tool in pg_dump pg_restore psql; do tool_wrapper "$DIR/tools/postgresql" "$PG_IMAGE" "$tool"; done
+  for tool in mysqldump mysql; do tool_wrapper "$DIR/tools/mysql" "$MYSQL_IMAGE" "$tool"; done
+  for tool in mariadb-dump mariadb; do tool_wrapper "$DIR/tools/mariadb" "$MARIADB_IMAGE" "$tool"; done
 }
 
 certificates() {
@@ -83,6 +113,7 @@ up() {
   wait_for phpide-mariadb docker exec phpide-mariadb mariadb -uroot -h 127.0.0.1 -e 'SELECT 1'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
+  tools
   env_lines
 }
 
@@ -92,7 +123,7 @@ down() {
 
 case "${1:-up}" in
   up) up ;;
-  env) env_lines ;;
+  env) mkdir -p "$DIR"; tools; env_lines ;;
   down) down ;;
   *) echo "usage: $0 [up|env|down]" >&2; exit 2 ;;
 esac

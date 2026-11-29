@@ -345,6 +345,10 @@ impl DbSession for TunneledSession {
     fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
         self.inner.insert_row(insert)
     }
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        self.inner.stream(sql, batch, sink)
+    }
+
     fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
         self.inner.delete_row(delete)
     }

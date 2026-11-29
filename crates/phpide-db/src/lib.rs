@@ -18,6 +18,8 @@ pub mod plan;
 pub mod secrets;
 pub mod statements;
 pub mod tls;
+pub mod tools;
+pub mod transfer;
 pub mod tunnel;
 pub mod value;
 
@@ -752,6 +754,562 @@ mod tests {
                 }
             }
             eprintln!("{label}: table edits checked");
+        }
+    }
+
+    /// Exports and imports (18.1, 18.2) on every server: a table with every
+    /// kind of value goes to CSV and JSON files and back into new tables
+    /// (types inferred), and comes out the same; an empty result, a
+    /// cancelled export (no file left), and bad rows that stop the import
+    /// (nothing kept, the new table dropped again) or are skipped (listed).
+    #[test]
+    fn exports_and_imports_on_every_server() {
+        use crate::formats::{Format, TextOptions};
+        use crate::transfer::*;
+
+        let mut urls = vec![("sqlite".to_string(), "sqlite://:memory:".to_string())];
+        for variable in [
+            "PHPIDE_TEST_POSTGRES_URL",
+            "PHPIDE_TEST_MYSQL_URL",
+            "PHPIDE_TEST_MARIADB_URL",
+        ] {
+            match std::env::var(variable) {
+                Ok(url) => urls.push((variable.to_string(), url)),
+                Err(_) => eprintln!("BLOCKED: {variable} missing; transfers not checked there"),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (label, url) in urls {
+            let mut s = drivers::remote::connect(&url).unwrap();
+            let kind = s.kind();
+            let plain = QueryOptions::default();
+            let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+                s.execute(sql, &plain)
+                    .unwrap_or_else(|error| panic!("{label}: {sql}: {error:?}"))
+            };
+            let rows_of = |s: &mut Box<dyn DbSession>, table: &str| -> Vec<Vec<String>> {
+                match s
+                    .execute(&format!("SELECT * FROM {table} ORDER BY id"), &plain)
+                    .unwrap()
+                {
+                    ExecResult::Rows { rows, .. } => rows
+                        .iter()
+                        .map(|row| row.iter().map(crate::formats::plain_text).collect())
+                        .collect(),
+                    other => panic!("{other:?}"),
+                }
+            };
+            for table in ["xfer_src", "xfer_csv", "xfer_json", "xfer_bad"] {
+                run(&mut s, &format!("DROP TABLE IF EXISTS {table}"));
+            }
+            let columns = match kind {
+                DriverKind::PostgreSql => "id INTEGER PRIMARY KEY, name TEXT, price NUMERIC(10,2), ok BOOLEAN, born DATE, seen TIMESTAMP, info JSONB, photo BYTEA",
+                DriverKind::MySql => "id INT PRIMARY KEY, name TEXT, price DECIMAL(10,2), ok BOOLEAN, born DATE, seen DATETIME, info JSON, photo BLOB",
+                _ => "id INTEGER PRIMARY KEY, name TEXT, price NUMERIC, ok BOOLEAN, born DATE, seen DATETIME, info TEXT, photo BLOB",
+            };
+            run(&mut s, &format!("CREATE TABLE xfer_src ({columns})"));
+            let (yes, no) = if kind == DriverKind::Sqlite {
+                ("1", "0")
+            } else {
+                ("TRUE", "FALSE")
+            };
+            let bytes = crate::grid::sql_literal(kind, &Value::Bytes(vec![0, 1, 254, 255]));
+            let name =
+                crate::grid::sql_literal(kind, &Value::Text("Ana, \"A\"\nline 2 'q' \\ é".into()));
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO xfer_src VALUES \
+                     (1, {name}, 10.50, {yes}, '1990-05-17', '2024-01-02 03:04:05', '{{\"a\": [1, 2]}}', {bytes}), \
+                     (2, 'Bob', 0.25, {no}, NULL, NULL, NULL, NULL), \
+                     (3, NULL, NULL, NULL, '2000-01-01', '1999-12-31 23:59:59', '{{\"b\": null}}', NULL)"
+                ),
+            );
+            let original = rows_of(&mut s, "xfer_src");
+
+            // Export to CSV and JSON, then back into new tables.
+            for (format, table) in [(Format::Csv, "xfer_csv"), (Format::Json, "xfer_json")] {
+                let path = dir.path().join(format!("{table}.{}", format.extension()));
+                let report = export_to_file(
+                    &mut *s,
+                    "SELECT * FROM xfer_src ORDER BY id",
+                    &path,
+                    format,
+                    TextOptions::default(),
+                    None,
+                    &mut |_| true,
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(
+                    report,
+                    ExportReport {
+                        rows: 3,
+                        cancelled: false
+                    },
+                    "{label}"
+                );
+                assert!(!partial_path(&path).exists());
+                let text = std::fs::read_to_string(&path).unwrap();
+                let read = ReadOptions {
+                    format: SourceFormat::from_path(&path),
+                    ..ReadOptions::default()
+                };
+                let data = read_source(&text, &read).unwrap();
+                assert_eq!(data.rows.len(), 3, "{label}: {text}");
+                let null_text = (format == Format::Csv).then(String::new);
+                let mut plan_columns = Vec::new();
+                let mut types = Vec::new();
+                for (index, name) in data.columns.iter().enumerate() {
+                    let inferred = infer(
+                        data.rows.iter().map(|row| row[index].as_deref()),
+                        null_text.as_deref(),
+                    );
+                    types.push((name.clone(), sql_type(kind, &inferred)));
+                    plan_columns.push(ImportColumn {
+                        source: index,
+                        target: name.clone(),
+                        ty: inferred.ty,
+                    });
+                }
+                let plan = ImportPlan {
+                    schema: None,
+                    table: table.into(),
+                    create: Some(create_table_sql(kind, None, table, &types)),
+                    columns: plan_columns,
+                    null_text,
+                    on_error: OnError::Stop,
+                    batch: 2,
+                };
+                let mut steps = Vec::new();
+                let report = import(&mut *s, &plan, &data, &mut |done| {
+                    steps.push(done);
+                    true
+                })
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert!(
+                    report.committed && report.failed.is_empty(),
+                    "{label}: {report:?} {types:?}"
+                );
+                assert_eq!((report.inserted, steps), (3, vec![2, 3]), "{label}");
+                assert_eq!(
+                    rows_of(&mut s, table),
+                    original,
+                    "{label}: {format:?} {types:?}"
+                );
+            }
+
+            // An empty result still writes the header (CSV) and `[]`.
+            let (text, report) = export_to_string(
+                &mut *s,
+                "SELECT id, name FROM xfer_src WHERE id < 0",
+                Format::Csv,
+                TextOptions::default(),
+                None,
+                1024,
+                &mut |_| true,
+            )
+            .unwrap();
+            assert_eq!((text.as_str(), report.rows), ("id,name\n", 0), "{label}");
+            let (text, _) = export_to_string(
+                &mut *s,
+                "SELECT id FROM xfer_src WHERE id < 0",
+                Format::Json,
+                TextOptions::default(),
+                None,
+                1024,
+                &mut |_| true,
+            )
+            .unwrap();
+            assert_eq!(text, "[\n]\n", "{label}");
+            // Too large for the limit: refused, not cut.
+            let error = export_to_string(
+                &mut *s,
+                "SELECT * FROM xfer_src",
+                Format::Csv,
+                TextOptions::default(),
+                None,
+                20,
+                &mut |_| true,
+            )
+            .unwrap_err();
+            assert!(error.message.contains("too large"), "{label}: {error:?}");
+
+            // A cancelled export leaves no file; the session goes on.
+            run(
+                &mut s,
+                "CREATE TABLE xfer_bad (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+            );
+            let many: Vec<String> = (1..=5000).map(|i| format!("({i}, {i})")).collect();
+            run(
+                &mut s,
+                &format!("INSERT INTO xfer_bad VALUES {}", many.join(", ")),
+            );
+            let path = dir.path().join("cancelled.csv");
+            let report = export_to_file(
+                &mut *s,
+                "SELECT * FROM xfer_bad ORDER BY id",
+                &path,
+                Format::Csv,
+                TextOptions::default(),
+                None,
+                &mut |rows| rows < EXPORT_BATCH as u64,
+            )
+            .unwrap();
+            assert!(
+                report.cancelled && report.rows == EXPORT_BATCH as u64,
+                "{label}: {report:?}"
+            );
+            assert!(!path.exists() && !partial_path(&path).exists(), "{label}");
+            assert_eq!(
+                rows_of(&mut s, "xfer_csv").len(),
+                3,
+                "{label}: still usable"
+            );
+            run(&mut s, "DELETE FROM xfer_bad");
+
+            // Bad rows: Stop keeps nothing, Skip keeps the good ones.
+            let data = ImportData {
+                columns: vec!["id".into(), "n".into()],
+                rows: vec![
+                    vec![Some("1".into()), Some("10".into())],
+                    vec![Some("2".into()), None],
+                    vec![Some("3".into()), Some("30".into())],
+                    vec![Some("1".into()), Some("11".into())],
+                ],
+                long_rows: 0,
+            };
+            let mut plan = ImportPlan {
+                schema: None,
+                table: "xfer_bad".into(),
+                create: None,
+                columns: vec![
+                    ImportColumn {
+                        source: 0,
+                        target: "id".into(),
+                        ty: ColumnType::Integer,
+                    },
+                    ImportColumn {
+                        source: 1,
+                        target: "n".into(),
+                        ty: ColumnType::Integer,
+                    },
+                ],
+                null_text: None,
+                on_error: OnError::Stop,
+                batch: 10,
+            };
+            let report = import(&mut *s, &plan, &data, &mut |_| true).unwrap();
+            assert!(!report.committed, "{label}: {report:?}");
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(report.failed[0].row, 1, "{label}: the NULL row");
+            assert!(
+                report.failed[0].message.to_lowercase().contains("null"),
+                "{label}: {report:?}"
+            );
+            assert!(
+                rows_of(&mut s, "xfer_bad").is_empty(),
+                "{label}: nothing kept"
+            );
+            plan.on_error = OnError::Skip;
+            let report = import(&mut *s, &plan, &data, &mut |_| true).unwrap();
+            assert!(report.committed, "{label}: {report:?}");
+            assert_eq!(report.inserted, 2);
+            assert_eq!(
+                report
+                    .failed
+                    .iter()
+                    .map(|failure| failure.row)
+                    .collect::<Vec<_>>(),
+                [1, 3],
+                "{label}: the NULL and the repeated key"
+            );
+            assert_eq!(rows_of(&mut s, "xfer_bad").len(), 2, "{label}");
+            // A new table is dropped again when the import stops.
+            plan.table = "xfer_new".into();
+            plan.create = Some(create_table_sql(
+                kind,
+                None,
+                "xfer_new",
+                &[
+                    ("id".into(), "integer primary key".into()),
+                    ("n".into(), "integer not null".into()),
+                ],
+            ));
+            plan.on_error = OnError::Stop;
+            let report = import(&mut *s, &plan, &data, &mut |_| true).unwrap();
+            assert!(report.created && !report.committed, "{label}: {report:?}");
+            assert!(
+                s.execute("SELECT * FROM xfer_new", &plain).is_err(),
+                "{label}: the new table is gone"
+            );
+            // Cancelled: rolled back.
+            plan.table = "xfer_bad".into();
+            plan.create = None;
+            run(&mut s, "DELETE FROM xfer_bad");
+            let good = ImportData {
+                columns: data.columns.clone(),
+                rows: (1..=30)
+                    .map(|i| vec![Some(i.to_string()), Some("1".into())])
+                    .collect(),
+                long_rows: 0,
+            };
+            let report = import(&mut *s, &plan, &good, &mut |done| done < 20).unwrap();
+            assert!(report.cancelled && !report.committed, "{label}: {report:?}");
+            assert!(
+                rows_of(&mut s, "xfer_bad").is_empty(),
+                "{label}: rolled back"
+            );
+            assert!(!s.in_transaction(), "{label}");
+
+            for table in ["xfer_src", "xfer_csv", "xfer_json", "xfer_bad"] {
+                run(&mut s, &format!("DROP TABLE IF EXISTS {table}"));
+            }
+            eprintln!("{label}: transfers checked");
+        }
+    }
+
+    /// Dump and restore (18.3) with the servers' own tools: a schema of
+    /// PostgreSQL as a script (psql) and as an archive (pg_restore), a MySQL
+    /// and a MariaDB database with a user whose password needs quoting, and
+    /// MySQL's mysqldump against MariaDB. Passwords go through files that
+    /// are gone afterwards.
+    #[test]
+    fn dump_and_restore_on_every_server() {
+        use crate::tools::*;
+        use std::sync::atomic::AtomicBool;
+
+        let servers = [
+            ("PHPIDE_TEST_POSTGRES_URL", "PHPIDE_TEST_PG_TOOLS"),
+            ("PHPIDE_TEST_MYSQL_URL", "PHPIDE_TEST_MYSQL_TOOLS"),
+            ("PHPIDE_TEST_MARIADB_URL", "PHPIDE_TEST_MARIADB_TOOLS"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let plain = QueryOptions::default();
+        for (url_var, tools_var) in servers {
+            let (Ok(url), Ok(folder)) = (std::env::var(url_var), std::env::var(tools_var)) else {
+                eprintln!(
+                    "BLOCKED: {url_var} or {tools_var} missing; dump and restore not checked there"
+                );
+                continue;
+            };
+            let folder = std::path::PathBuf::from(folder);
+            let mut s = drivers::remote::connect(&url).unwrap();
+            let kind = s.kind();
+            let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+                s.execute(sql, &plain)
+                    .unwrap_or_else(|error| panic!("{url_var}: {sql}: {error:?}"))
+            };
+            let count = |s: &mut Box<dyn DbSession>, sql: &str| match s.execute(sql, &plain) {
+                Ok(ExecResult::Rows { rows, .. }) => rows[0][0].display(),
+                other => format!("{other:?}"),
+            };
+            let server = server_version(&mut *s).unwrap();
+            let (_, params) = parse_url(&url).unwrap();
+            let mut target = Target {
+                kind,
+                host: params["host"].clone(),
+                port: params["port"].parse().ok(),
+                user: params.get("user").cloned().unwrap_or_else(|| "root".into()),
+                password: params.get("password").cloned().filter(|p| !p.is_empty()),
+                database: params["db"].clone(),
+                tls: crate::datasource::TlsMode::Disable,
+                ca: None,
+            };
+            let lines = |cmd: &ToolCommand| {
+                let mut out = Vec::new();
+                let code = run_tool(cmd, &mut out);
+                (code, out.join("\n"))
+            };
+            fn run_tool(cmd: &ToolCommand, out: &mut Vec<String>) -> i32 {
+                let cancel = AtomicBool::new(false);
+                crate::tools::run(cmd, None, &cancel, &mut |line, _| out.push(line)).unwrap()
+            }
+            let check_no_secret = |cmd: &ToolCommand| {
+                if let Some((path, _)) = &cmd.secret {
+                    assert!(!path.exists(), "the password file is removed");
+                }
+            };
+            if kind == DriverKind::PostgreSql {
+                run(&mut s, "DROP SCHEMA IF EXISTS dump_s CASCADE");
+                run(&mut s, "CREATE SCHEMA dump_s");
+                run(
+                    &mut s,
+                    "CREATE TABLE dump_s.items (id INT PRIMARY KEY, name TEXT)",
+                );
+                run(
+                    &mut s,
+                    "INSERT INTO dump_s.items VALUES (1, 'one'), (2, 'two ''quoted''')",
+                );
+                run(
+                    &mut s,
+                    "CREATE VIEW dump_s.named AS SELECT name FROM dump_s.items",
+                );
+                let dump = find(Tool::PgDump, Some(&folder), false).expect("pg_dump");
+                assert_eq!(version_problem(&dump, &server), None, "{dump:?} {server:?}");
+                for format in [DumpFormat::Plain, DumpFormat::Custom] {
+                    let file = dir.path().join(format!("schema.{}", format.extension()));
+                    let options = DumpOptions {
+                        file: file.clone(),
+                        format,
+                        content: Content::All,
+                        schemas: vec!["dump_s".into()],
+                        tables: Vec::new(),
+                        no_owner: true,
+                        clean: false,
+                    };
+                    let cmd = dump_command(&dump, &target, &options, false);
+                    assert!(cmd.secret.is_some(), "the password goes in a file");
+                    let (code, output) = lines(&cmd);
+                    assert_eq!(code, 0, "{format:?}: {output}");
+                    check_no_secret(&cmd);
+                    assert_eq!(is_pg_archive(&file), format == DumpFormat::Custom);
+                    run(&mut s, "DROP SCHEMA dump_s CASCADE");
+                    let tool = Tool::restore(kind, &file).unwrap();
+                    let restorer = find(tool, Some(&folder), false).expect("restore tool");
+                    let restore = RestoreOptions {
+                        file: file.clone(),
+                        clean: false,
+                        no_owner: true,
+                        single_transaction: true,
+                    };
+                    let cmd = restore_command(&restorer, &target, &restore);
+                    let (code, output) = lines(&cmd);
+                    assert_eq!(code, 0, "{tool:?}: {output}");
+                    check_no_secret(&cmd);
+                    assert_eq!(
+                        count(&mut s, "SELECT COUNT(*) FROM dump_s.named"),
+                        "2",
+                        "{format:?}"
+                    );
+                }
+                // A failing restore says why and exits with an error.
+                let bad = dir.path().join("bad.sql");
+                std::fs::write(&bad, "CREATE TABLE dump_s.items (id INT);\n").unwrap();
+                let psql = find(Tool::Psql, Some(&folder), false).unwrap();
+                let cmd = restore_command(
+                    &psql,
+                    &target,
+                    &RestoreOptions {
+                        file: bad,
+                        clean: false,
+                        no_owner: false,
+                        single_transaction: true,
+                    },
+                );
+                let (code, output) = lines(&cmd);
+                assert_ne!(code, 0);
+                assert!(output.contains("already exists"), "{output}");
+                // A wrong password is the server's refusal, not a prompt.
+                target.password = Some("wrong".into());
+                let (code, output) = lines(&dump_command(
+                    &dump,
+                    &target,
+                    &DumpOptions {
+                        file: dir.path().join("never.sql"),
+                        format: DumpFormat::Plain,
+                        content: Content::SchemaOnly,
+                        schemas: Vec::new(),
+                        tables: Vec::new(),
+                        no_owner: false,
+                        clean: false,
+                    },
+                    false,
+                ));
+                assert_ne!(code, 0);
+                assert!(
+                    output.contains("password authentication failed"),
+                    "{output}"
+                );
+                run(&mut s, "DROP SCHEMA dump_s CASCADE");
+                // The system's older pg_dump is named as the problem.
+                if let Some(system) = find(Tool::PgDump, None, false) {
+                    if system
+                        .version
+                        .is_some_and(|(major, _)| major < server.major)
+                    {
+                        assert!(version_problem(&system, &server)
+                            .unwrap()
+                            .contains("cannot dump"));
+                    }
+                }
+            } else {
+                // A user whose password needs quoting in the option file.
+                run(&mut s, "DROP USER IF EXISTS 'dumper'@'%'");
+                run(
+                    &mut s,
+                    "CREATE USER 'dumper'@'%' IDENTIFIED BY 'p\"w\\\\x:1'",
+                );
+                run(
+                    &mut s,
+                    &format!("GRANT ALL ON `{}`.* TO 'dumper'@'%'", target.database),
+                );
+                target.user = "dumper".into();
+                target.password = Some("p\"w\\x:1".into());
+                run(&mut s, "DROP TABLE IF EXISTS dump_items");
+                run(
+                    &mut s,
+                    "CREATE TABLE dump_items (id INT PRIMARY KEY, name TEXT)",
+                );
+                run(
+                    &mut s,
+                    "INSERT INTO dump_items VALUES (1, 'one'), (2, 'two ''q''')",
+                );
+                let mut dumps =
+                    vec![find(Tool::MysqlDump, Some(&folder), server.mariadb).expect("dump tool")];
+                assert_eq!(
+                    version_problem(&dumps[0], &server),
+                    None,
+                    "{:?} {server:?}",
+                    dumps[0]
+                );
+                // The system's mysqldump too (MySQL's against MariaDB).
+                if let Some(system) = find(Tool::MysqlDump, None, false) {
+                    if !system.mariadb && server.mariadb {
+                        assert!(version_problem(&system, &server)
+                            .unwrap()
+                            .contains("MariaDB"));
+                    }
+                    dumps.push(system);
+                }
+                for dump in dumps {
+                    let file = dir.path().join("db.sql");
+                    let options = DumpOptions {
+                        file: file.clone(),
+                        format: DumpFormat::Plain,
+                        content: Content::All,
+                        schemas: Vec::new(),
+                        tables: vec!["dump_items".into()],
+                        no_owner: false,
+                        clean: true,
+                    };
+                    let cmd = dump_command(&dump, &target, &options, server.mariadb);
+                    assert!(cmd.secret.is_some());
+                    let (code, output) = lines(&cmd);
+                    assert_eq!(code, 0, "{}: {output}", dump.version_text);
+                    check_no_secret(&cmd);
+                    run(&mut s, "DROP TABLE dump_items");
+                    let client = find(Tool::MysqlClient, Some(&folder), server.mariadb).unwrap();
+                    let restore = RestoreOptions {
+                        file,
+                        clean: false,
+                        no_owner: false,
+                        single_transaction: false,
+                    };
+                    let cmd = restore_command(&client, &target, &restore);
+                    let (code, output) = lines(&cmd);
+                    assert_eq!(code, 0, "{output}");
+                    check_no_secret(&cmd);
+                    assert_eq!(
+                        count(&mut s, "SELECT COUNT(*) FROM dump_items"),
+                        "2",
+                        "{}",
+                        dump.version_text
+                    );
+                }
+                run(&mut s, "DROP TABLE dump_items");
+                run(&mut s, "DROP USER 'dumper'@'%'");
+            }
+            eprintln!("{url_var}: dump and restore checked");
         }
     }
 

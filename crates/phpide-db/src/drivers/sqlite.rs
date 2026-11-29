@@ -54,6 +54,46 @@ impl SqliteSession {
     }
 }
 
+impl SqliteSession {
+    fn stream_rows(
+        &mut self,
+        sql: &str,
+        batch: usize,
+        sink: &mut RowSink<'_>,
+    ) -> Result<u64, IdeError> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| io("prepare", e))?;
+        if stmt.column_count() == 0 {
+            return Err(not_a_query());
+        }
+        let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let ncol = stmt.column_count();
+        let mut q = stmt.query([]).map_err(|e| io("query", e))?;
+        let mut chunk = Vec::with_capacity(batch);
+        let mut handed = 0u64;
+        let mut any = false;
+        while let Some(r) = q.next().map_err(|e| io("next", e))? {
+            let mut row = Vec::with_capacity(ncol);
+            for i in 0..ncol {
+                let v: rusqlite::types::Value = r.get(i).map_err(|e| io("get", e))?;
+                row.push(val(&v));
+            }
+            chunk.push(row);
+            if chunk.len() >= batch.max(1) {
+                handed += chunk.len() as u64;
+                any = true;
+                if !sink(&cols, std::mem::take(&mut chunk)) {
+                    return Ok(handed);
+                }
+            }
+        }
+        if !chunk.is_empty() || !any {
+            handed += chunk.len() as u64;
+            sink(&cols, chunk);
+        }
+        Ok(handed)
+    }
+}
+
 impl SqliteDriver {
     pub fn boxed() -> Box<dyn Driver> {
         Box::new(SqliteDriver)
@@ -300,6 +340,10 @@ impl DbSession for SqliteSession {
             .execute(&sql, rusqlite::params_from_iter(params))
             .map_err(|error| io("insert", error))?;
         Ok(affected as u64)
+    }
+
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        self.stream_rows(sql, batch, sink)
     }
 
     fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {

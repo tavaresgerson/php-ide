@@ -429,6 +429,10 @@ impl DbSession for MysqlSession {
         Ok(self.conn.affected_rows())
     }
 
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        self.stream_rows(sql, batch, sink)
+    }
+
     fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
         if delete.key.is_empty() {
             return Err(db_error("mysql.delete", "a delete needs the row's key"));
@@ -466,6 +470,58 @@ fn key_condition(kind: DriverKind, column: &str, value: &Value) -> String {
 }
 
 impl MysqlSession {
+    /// Rows read off the wire as they come ([`DbSession::stream`]). A stop
+    /// kills the query on the server, so the rest is not sent.
+    fn stream_rows(
+        &mut self,
+        sql: &str,
+        batch: usize,
+        sink: &mut RowSink<'_>,
+    ) -> Result<u64, IdeError> {
+        let batch = batch.max(1);
+        let (url, id) = (self.url.clone(), self.connection_id);
+        let mut result = self
+            .conn
+            .query_iter(sql)
+            .map_err(|error| db_error("mysql.query", error))?;
+        let meta = result.columns().as_ref().to_vec();
+        if meta.is_empty() {
+            return Err(not_a_query());
+        }
+        let columns = meta
+            .iter()
+            .map(|column| column.name_str().into_owned())
+            .collect::<Vec<_>>();
+        let mut chunk = Vec::with_capacity(batch);
+        let mut handed = 0u64;
+        let mut any = false;
+        for row in result.by_ref() {
+            let row = row.map_err(|error| db_error("mysql.row", error))?;
+            chunk.push(
+                meta.iter()
+                    .enumerate()
+                    .map(|(index, column)| {
+                        row_value(row.get(index).unwrap_or(mysql::Value::NULL), column)
+                    })
+                    .collect(),
+            );
+            if chunk.len() >= batch {
+                handed += chunk.len() as u64;
+                any = true;
+                if !sink(&columns, std::mem::take(&mut chunk)) {
+                    kill_query(&url, id);
+                    drop(result);
+                    return Ok(handed);
+                }
+            }
+        }
+        if !chunk.is_empty() || !any {
+            handed += chunk.len() as u64;
+            sink(&columns, chunk);
+        }
+        Ok(handed)
+    }
+
     fn run(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
         if read_statement(sql) {
             let mut result = self

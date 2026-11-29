@@ -189,6 +189,15 @@ impl TableQuery {
         Ok(sql)
     }
 
+    /// `SELECT * …` with the order and no limit: every row (exports).
+    pub fn select_sql(&self, kind: crate::contracts::DriverKind) -> Result<String, IdeError> {
+        let mut sql = format!("SELECT * {}", self.source_sql(kind)?);
+        if let Some(order) = fragment(kind, self.order.as_deref(), "ORDER BY")? {
+            sql.push_str(&format!("\nORDER BY\n{order}\n"));
+        }
+        Ok(sql)
+    }
+
     pub fn count_sql(&self, kind: crate::contracts::DriverKind) -> Result<String, IdeError> {
         Ok(format!("SELECT COUNT(*) {}", self.source_sql(kind)?))
     }
