@@ -6,18 +6,28 @@ set -euo pipefail
 
 log="${1:?usage: ci-test-failures.sh <cargo test log>}"
 
-# Each failure's output: "---- <test> stdout ----" up to the next one or the
-# "failures:" list. The first 20 lines go into the annotation.
+# Each failure's output runs from "---- <test> stdout ----" to the next one
+# or to the "failures:" list. The annotation takes the panic (its line and
+# the 25 after it) or, without one, the last 25 lines: the test's own log
+# lines come before the panic and would hide it.
 awk '
 function esc_data(s) { gsub(/%/, "%25", s); gsub(/\r/, "%0D", s); return s }
 function esc_prop(s) { s = esc_data(s); gsub(/:/, "%3A", s); gsub(/,/, "%2C", s); return s }
-function flush() {
-  if (name != "") printf "::error title=%s::%s\n", esc_prop(name), body
-  name = ""; body = ""; n = 0
+function flush(   i, from, to, body) {
+  if (name == "") return
+  from = (panic > 0) ? panic : (n > 25 ? n - 24 : 1)
+  to = from + 25; if (to > n) to = n
+  body = ""
+  for (i = from; i <= to; i++) body = body (i > from ? "%0A" : "") esc_data(lines[i])
+  printf "::error title=%s::%s\n", esc_prop(name), body
+  name = ""; n = 0; panic = 0
 }
 /^---- .* (stdout|stderr) ----$/ { flush(); name = $2; next }
 /^failures:$/ { flush(); next }
-name != "" && n < 20 { body = body (n ? "%0A" : "") esc_data($0); n++ }
+name != "" {
+  lines[++n] = $0
+  if (panic == 0 && $0 ~ /panicked at/) panic = n
+}
 END { flush() }
 ' "$log"
 
