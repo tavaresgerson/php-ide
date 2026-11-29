@@ -613,6 +613,25 @@ mod tests {
                 assert!(preview.contains("'C:\\path\\x o''k'"), "{label}: {preview}");
             }
             assert_eq!(apply_ops(&mut *s, &inserts).unwrap(), 2, "{label}");
+            // The server's own words reach the editor (NOT NULL here).
+            let refused = apply_ops(
+                &mut *s,
+                &[RowOp::Insert(RowInsert {
+                    schema: sch.clone(),
+                    table: table.clone(),
+                    values: vec![("name".into(), Value::Null)],
+                })],
+            )
+            .unwrap_err();
+            let words = format!("{} {:?}", refused.error.message, refused.error.detail);
+            assert!(words.to_lowercase().contains("null"), "{label}: {words}");
+            assert!(refused.rolled_back && refused.index == 0);
+            // And a statement's error (the console's path) too.
+            let missing = s
+                .execute("SELECT * FROM no_such_table_xyz", &plain)
+                .unwrap_err();
+            let words = format!("{} {:?}", missing.message, missing.detail);
+            assert!(words.contains("no_such_table_xyz"), "{label}: {words}");
 
             let mut query = TableQuery::new(Some(schema), "edit_items");
             query.order = Some("id".into());

@@ -158,9 +158,20 @@ fn run_op(session: &mut dyn DbSession, op: &RowOp) -> Result<(), IdeError> {
     }
 }
 
+/// The error with `note` after the server's own text (`with_detail` alone
+/// would replace it).
+fn annotate(error: IdeError, note: String) -> IdeError {
+    let detail = match error.detail.as_deref().map(str::trim) {
+        Some(detail) if !detail.is_empty() => format!("{detail}\n{note}"),
+        _ => note,
+    };
+    error.with_detail(detail)
+}
+
 /// Runs the batch in order. With no transaction open, the IDE opens one and
 /// commits it at the end, or rolls everything back at the first failure;
-/// inside the session's own transaction the operations stay in it.
+/// inside the session's own transaction the operations stay in it. The
+/// failure keeps the server's error as it came.
 pub fn apply_ops(session: &mut dyn DbSession, ops: &[RowOp]) -> Result<usize, OpFailure> {
     let own = !session.in_transaction();
     let fail = |index: usize, error: IdeError, rolled_back: bool| OpFailure {
@@ -174,37 +185,36 @@ pub fn apply_ops(session: &mut dyn DbSession, ops: &[RowOp]) -> Result<usize, Op
     for (index, op) in ops.iter().enumerate() {
         if let Err(error) = run_op(session, op) {
             if !own {
-                return Err(fail(
-                    index,
-                    error.with_detail(format!(
-                        "failed after {index} change(s) in the open transaction; run Rollback to discard them"
-                    )),
-                    false,
-                ));
+                return Err(fail(index, error, false));
             }
-            let error = match session.rollback() {
-                Ok(()) => error.with_detail(format!(
-                    "batch rolled back after {index} change(s); none of its changes were kept"
-                )),
-                Err(rollback) => error.with_detail(format!(
-                    "failed after {index} change(s); the rollback failed too: {}",
-                    rollback.log_line()
-                )),
-            };
-            return Err(fail(index, error, true));
+            let rolled_back = session.rollback().is_ok();
+            return Err(fail(index, error, rolled_back));
         }
     }
     if own {
         if let Err(error) = session.commit() {
-            let rollback = session.rollback();
-            return Err(fail(
-                ops.len().saturating_sub(1),
-                error.with_detail(format!("commit failed; rolled back: {}", rollback.is_ok())),
-                true,
-            ));
+            let rolled_back = session.rollback().is_ok();
+            return Err(fail(ops.len().saturating_sub(1), error, rolled_back));
         }
     }
     Ok(ops.len())
+}
+
+impl OpFailure {
+    /// What happened to the batch, for the message under the error.
+    pub fn outcome(&self) -> String {
+        if self.rolled_back {
+            format!(
+                "Nothing was saved: the batch was rolled back at change {}.",
+                self.index + 1
+            )
+        } else {
+            format!(
+                "Change {} failed in the open transaction; the earlier ones are still in it (Rollback discards them).",
+                self.index + 1
+            )
+        }
+    }
 }
 
 // --- Cell edits (the console-era API, on top of the batches) -------------
@@ -279,7 +289,10 @@ pub fn preview_dml(changes: &PendingChanges, kind: DriverKind) -> String {
 }
 
 pub fn apply(session: &mut dyn DbSession, changes: &PendingChanges) -> Result<usize, IdeError> {
-    apply_ops(session, &changes.ops()).map_err(|failure| failure.error)
+    apply_ops(session, &changes.ops()).map_err(|failure| {
+        let note = failure.outcome();
+        annotate(failure.error, note)
+    })
 }
 
 #[cfg(test)]

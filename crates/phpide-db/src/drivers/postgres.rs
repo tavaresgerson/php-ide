@@ -26,8 +26,50 @@ impl PostgresDriver {
     }
 }
 
-fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
-    let detail = error.to_string();
+/// The text of an error, for [`db_error`].
+trait ErrorText {
+    fn error_text(&self) -> String;
+}
+
+impl ErrorText for postgres::Error {
+    /// The server's own message (with its DETAIL and HINT): since
+    /// tokio-postgres 0.7.11 the error's `Display` is just "db error".
+    /// Other errors: the chain of causes.
+    fn error_text(&self) -> String {
+        if let Some(db) = self.as_db_error() {
+            let mut text = db.message().to_string();
+            if let Some(detail) = db.detail() {
+                text.push_str(&format!("\nDETAIL: {detail}"));
+            }
+            if let Some(hint) = db.hint() {
+                text.push_str(&format!("\nHINT: {hint}"));
+            }
+            return text;
+        }
+        let mut text = self.to_string();
+        let mut source = std::error::Error::source(self);
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        text
+    }
+}
+
+impl ErrorText for &str {
+    fn error_text(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl ErrorText for String {
+    fn error_text(&self) -> String {
+        self.clone()
+    }
+}
+
+fn db_error(operation: &str, error: impl ErrorText) -> IdeError {
+    let detail = error.error_text();
     let lower = detail.to_ascii_lowercase();
     let (kind, action) = if lower.contains("password")
         || lower.contains("authentication")
