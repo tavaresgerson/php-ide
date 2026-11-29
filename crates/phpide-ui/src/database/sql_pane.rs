@@ -1182,7 +1182,17 @@ impl PhpIdeApp {
     /// was committed or rolled back. A question already shown keeps its
     /// close.
     pub(crate) fn guard_transactions(&mut self, closing: &[PathBuf], then: GuardedClose) -> bool {
-        if self.db.sql.close_guard.is_some() {
+        if self.db.sql.close_guard.is_some() || self.db.tabs.close_guard.is_some() {
+            return true;
+        }
+        // Table changes not submitted ask first (17.2): closing the project
+        // or the window closes the data tabs too.
+        if matches!(
+            then,
+            GuardedClose::Home | GuardedClose::Project(_) | GuardedClose::Exit
+        ) && !self.db.tabs.pending().is_empty()
+        {
+            self.db.tabs.close_guard = Some(then);
             return true;
         }
         let paths = self
@@ -1302,7 +1312,7 @@ impl PhpIdeApp {
 
     /// The close a question about transactions held, asked again: dirty
     /// files still ask, and a transaction opened meanwhile asks again.
-    fn continue_close(&mut self, then: GuardedClose, ctx: &egui::Context) {
+    pub(crate) fn continue_close(&mut self, then: GuardedClose, ctx: &egui::Context) {
         match then {
             GuardedClose::Tab(path) => {
                 if let Some(index) = self

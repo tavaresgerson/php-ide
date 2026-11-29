@@ -391,7 +391,7 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: TabAction) {
             app.diffs.active = None;
             app.db.tabs.focus(k, active);
         }
-        TabAction::DataClose(k) => app.db.tabs.close(k),
+        TabAction::DataClose(k) => app.db.tabs.request_close(k),
         TabAction::Close(i) => app.request_close_tab(i),
         TabAction::CloseOthers(i) => app.request_close_others(i),
         TabAction::CloseAll { keep_pinned } => app.request_close_all(keep_pinned),

@@ -113,7 +113,7 @@ impl PhpIdeApp {
             Command::CloseTab => {
                 // A data or diff tab in front closes first.
                 if let Some(index) = self.db.tabs.active {
-                    self.db.tabs.close(index);
+                    self.db.tabs.request_close(index);
                 } else if let Some(index) = self.diffs.active {
                     self.diffs.close(index);
                 } else {
@@ -677,9 +677,19 @@ impl PhpIdeApp {
         }
         // The terminal keeps every key but the tool window shortcuts.
         let terminal_focused = self.terminal.focused;
+        // The data grid (Phase 17) keeps its own keys.
+        let grid_focused = self.db.tabs.active.is_some()
+            && ctx.memory(|m| {
+                m.data
+                    .get_temp::<bool>(egui::Id::new("db-grid-focused"))
+                    .unwrap_or(false)
+            });
         ctx.input_mut(|i| {
             for (shortcut, command) in &pairs {
                 if other_focus && command.is_text_command() {
+                    continue;
+                }
+                if grid_focused && crate::database::owns_shortcut(shortcut) {
                     continue;
                 }
                 if terminal_focused

@@ -13,7 +13,7 @@ mod toast;
 pub use buttons::{Button, ButtonKind, IconButton, ToolbarWidget};
 pub use data_grid::{
     CellKind, CellState, DataGrid, DataGridResponse, DataGridState, GridCell, GridGeometry,
-    GridPos, GridSource, RowState, Selection, SelectionKind,
+    GridMenu, GridMenuAction, GridPos, GridSource, RowState, Selection, SelectionKind,
 };
 pub use inputs::{Checkbox, Select, TextInput};
 pub use navigation::{

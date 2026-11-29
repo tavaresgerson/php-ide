@@ -740,6 +740,7 @@ impl PhpIdeApp {
         }
         self.editor(ui);
         self.dirty_close_modal(ctx);
+        self.data_close_guard(ctx);
         self.sql_close_guard(ctx);
 
         if self.watcher.is_some() {
@@ -753,6 +754,8 @@ impl PhpIdeApp {
 
 #[cfg(test)]
 mod gate_a11y;
+#[cfg(test)]
+mod gate_data_editor;
 #[cfg(test)]
 mod gate_db_explorer;
 #[cfg(test)]

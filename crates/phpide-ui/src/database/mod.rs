@@ -18,12 +18,15 @@ mod explorer;
 mod plan_view;
 mod sql_assist;
 mod sql_pane;
+mod table_edits;
 mod worker;
 
 pub(crate) use console::GuardedClose;
 #[cfg(test)]
 pub(crate) use console::{ResultView, SqlFile as SqlFileView, SqlPrompt};
-pub(crate) use data_tabs::{show_data_tab, strip_tabs, DataTabs, StripAction};
+#[cfg(test)]
+pub(crate) use data_tabs::DataTab as DataTabView;
+pub(crate) use data_tabs::{owns_shortcut, show_data_tab, strip_tabs, DataTabs, StripAction};
 pub(crate) use explorer::show;
 #[cfg(test)]
 pub(crate) use explorer::{Folder, Group, Node, ObjectKind};
@@ -211,6 +214,7 @@ impl DatabaseState {
         }
         self.pending.clear();
         self.sql.shutdown();
+        self.tabs.shutdown();
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -352,23 +356,6 @@ impl DatabaseState {
         if new {
             self.request_page(index);
         }
-    }
-
-    pub(crate) fn request_page(&mut self, index: usize) {
-        let Some(tab) = self.tabs.tabs.get_mut(index) else {
-            return;
-        };
-        tab.loading = true;
-        tab.error = None;
-        let command = worker::Command::Page {
-            tab: tab.id,
-            schema: Some(tab.schema.clone()),
-            table: tab.table.clone(),
-            page: tab.page,
-            size: tab.page_size,
-        };
-        let id = tab.source_id.clone();
-        self.send(&id, command);
     }
 
     pub(crate) fn drop_object(&mut self, request: DropRequest) {
@@ -610,6 +597,7 @@ impl DatabaseState {
         for (id, event) in events {
             self.handle(&id, event);
         }
+        self.poll_data_tabs();
         self.poll_sql();
     }
 
@@ -634,7 +622,6 @@ impl DatabaseState {
                 if let Some(catalog) = self.catalogs.get_mut(id) {
                     catalog.loading.clear();
                 }
-                self.tabs.failed(id, &error);
             }
             Event::Schemas(Ok(list)) => {
                 let current = list.current.clone();
@@ -703,9 +690,11 @@ impl DatabaseState {
                 }
                 Err(error) => self.notice = Some(error),
             },
-            Event::Page(tab, result) => self.tabs.loaded(tab, result),
-            // Console events come from console workers only.
-            Event::Statement { .. }
+            // Data tab and console events come from their own workers.
+            Event::Page(_)
+            | Event::Count(_)
+            | Event::Applied(_)
+            | Event::Statement { .. }
             | Event::RunDone { .. }
             | Event::Transaction(_)
             | Event::Plan { .. } => {}

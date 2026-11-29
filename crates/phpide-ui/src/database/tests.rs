@@ -172,11 +172,18 @@ fn a_failed_connection_reports_and_can_be_retried() {
     source.database = "x".into();
     let id = source.id.clone();
     state.save_source(source, PasswordChange::Keep).unwrap();
+    // A data tab reads on a connection of its own: its failure shows there.
     state.open_data(&id, "public", "t", None);
+    wait_for(&mut state, "the tab's failure", |s| {
+        s.tabs
+            .active_tab()
+            .is_some_and(|tab| tab.error.is_some() && !tab.loading)
+    });
+    // The explorer's connection fails the same way.
+    state.connect(&id);
     wait_for(&mut state, "the failure", |s| {
         matches!(s.link(&id), Some(Link::Failed(_)))
     });
-    assert!(state.tabs.active_tab().unwrap().error.is_some());
     let shown = labels(&state);
     assert!(shown.iter().any(|l| l.contains("down")), "{shown:?}");
     // Connecting again starts over.

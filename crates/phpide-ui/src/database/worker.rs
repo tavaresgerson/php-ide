@@ -13,7 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use phpide_db::datasource::{password_key, DataSource};
-use phpide_db::grid::{paginate_in, GridPage};
+use phpide_db::edit::{apply_ops, RowOp};
+use phpide_db::grid::{count_rows, table_page, GridPage, TableQuery};
 use phpide_db::introspect::{self, ObjectRef, Schema, SchemaList};
 use phpide_db::{DbSession, DriverKind, ExecResult, QueryOptions};
 
@@ -30,13 +31,14 @@ pub(super) enum Command {
         sql: String,
         schema: String,
     },
+    /// Data tabs (17.1/17.2), each on a connection of its own.
     Page {
-        tab: u64,
-        schema: Option<String>,
-        table: String,
+        query: TableQuery,
         page: u64,
         size: u64,
     },
+    Count(TableQuery),
+    Apply(Vec<RowOp>),
     /// Console: the statements in order, stopping at the first error. With
     /// `manual`, a transaction is opened before the first one that needs it.
     Run {
@@ -69,7 +71,10 @@ pub(super) enum Event {
         schema: String,
         result: Result<(), String>,
     },
-    Page(u64, Result<GridPage, String>),
+    Page(Result<GridPage, String>),
+    Count(Result<u64, String>),
+    /// Submit of a data tab: the changes saved, or which one failed.
+    Applied(Result<usize, ApplyFailure>),
     /// One statement of a console run.
     Statement {
         run: u64,
@@ -89,6 +94,15 @@ pub(super) enum Event {
         result: Result<phpide_db::plan::Plan, String>,
         elapsed: Duration,
     },
+}
+
+/// A Submit that failed: the change, the server's words, and what became of
+/// the batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApplyFailure {
+    pub index: usize,
+    pub message: String,
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,23 +233,22 @@ impl Worker {
                                 result,
                             }
                         }
-                        Command::Page {
-                            tab,
-                            schema,
-                            table,
-                            page,
-                            size,
-                        } => {
-                            let result = paginate_in(
-                                &mut *session,
-                                schema.as_deref(),
-                                &table,
-                                page,
-                                size,
-                                &QueryOptions::default(),
-                            )
-                            .map_err(|e| e.to_string());
-                            Event::Page(tab, result)
+                        Command::Page { query, page, size } => Event::Page(
+                            table_page(&mut *session, &query, page, size)
+                                .map_err(|error| statement_error(&error)),
+                        ),
+                        Command::Count(query) => Event::Count(
+                            count_rows(&mut *session, &query)
+                                .map_err(|error| statement_error(&error)),
+                        ),
+                        Command::Apply(ops) => {
+                            Event::Applied(apply_ops(&mut *session, &ops).map_err(|failure| {
+                                ApplyFailure {
+                                    index: failure.index,
+                                    message: statement_error(&failure.error),
+                                    outcome: failure.outcome(),
+                                }
+                            }))
                         }
                         Command::Run {
                             run,

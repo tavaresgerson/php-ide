@@ -666,6 +666,25 @@ mod tests {
                 })
             };
             assert_eq!(apply_ops(&mut *s, &[update("alpha", "gamma")]).unwrap(), 1);
+            // JSON typed as text (the value panel): the old value as read.
+            let json = RowOp::Update(RowUpdate {
+                schema: sch.clone(),
+                table: table.clone(),
+                key: vec![("id".into(), alpha_id.clone())],
+                changes: vec![ColumnUpdate {
+                    column: "info".into(),
+                    old: alpha[col("info")].clone(),
+                    new: Value::Text("{\"b\": [1, 2]}".into()),
+                }],
+            });
+            assert_eq!(
+                apply_ops(&mut *s, &[json]).unwrap(),
+                1,
+                "{label}: JSON as text"
+            );
+            let page = table_page(&mut *s, &query, 0, 50).unwrap();
+            let stored = page.rows[0][col("info")].display();
+            assert!(stored.contains("\"b\""), "{label}: {stored}");
             // A batch with a stale row: the failing op is named and the first
             // one is undone with it.
             let delete_beta = RowOp::Delete(RowDelete {

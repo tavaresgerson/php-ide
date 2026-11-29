@@ -326,6 +326,143 @@ fn push_tsv_field(out: &mut String, text: &str) {
     }
 }
 
+/// An entry the caller adds to the grid's context menu, shown above the
+/// grid's own ones (copy, columns).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridMenu {
+    Item {
+        id: String,
+        label: String,
+        shortcut: String,
+        icon: Option<IconId>,
+        enabled: bool,
+        /// Shown when the menu opens on a header; otherwise on a cell.
+        on_header: bool,
+    },
+    Submenu {
+        label: String,
+        enabled: bool,
+        on_header: bool,
+        items: Vec<GridMenu>,
+    },
+    Separator {
+        on_header: bool,
+    },
+}
+
+impl GridMenu {
+    /// A cell menu item.
+    pub fn item(id: impl Into<String>, label: impl Into<String>) -> Self {
+        GridMenu::Item {
+            id: id.into(),
+            label: label.into(),
+            shortcut: String::new(),
+            icon: None,
+            enabled: true,
+            on_header: false,
+        }
+    }
+
+    pub fn shortcut(mut self, text: impl Into<String>) -> Self {
+        if let GridMenu::Item { shortcut, .. } = &mut self {
+            *shortcut = text.into();
+        }
+        self
+    }
+
+    pub fn icon(mut self, value: IconId) -> Self {
+        if let GridMenu::Item { icon, .. } = &mut self {
+            *icon = Some(value);
+        }
+        self
+    }
+
+    pub fn enabled(mut self, value: bool) -> Self {
+        match &mut self {
+            GridMenu::Item { enabled, .. } | GridMenu::Submenu { enabled, .. } => *enabled = value,
+            GridMenu::Separator { .. } => {}
+        }
+        self
+    }
+
+    /// Shown on headers instead of cells.
+    pub fn header(mut self) -> Self {
+        match &mut self {
+            GridMenu::Item { on_header, .. }
+            | GridMenu::Submenu { on_header, .. }
+            | GridMenu::Separator { on_header } => *on_header = true,
+        }
+        self
+    }
+
+    pub fn submenu(label: impl Into<String>, items: Vec<GridMenu>) -> Self {
+        GridMenu::Submenu {
+            label: label.into(),
+            enabled: true,
+            on_header: false,
+            items,
+        }
+    }
+
+    pub fn separator() -> Self {
+        GridMenu::Separator { on_header: false }
+    }
+
+    fn on_header(&self) -> bool {
+        match self {
+            GridMenu::Item { on_header, .. }
+            | GridMenu::Submenu { on_header, .. }
+            | GridMenu::Separator { on_header } => *on_header,
+        }
+    }
+}
+
+/// A caller's menu entry chosen this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridMenuAction {
+    pub id: String,
+    /// The header's source column when the menu opened on a header.
+    pub column: Option<usize>,
+}
+
+/// Draws caller entries; the id of the one clicked.
+fn show_entries(ui: &mut egui::Ui, entries: &[&GridMenu]) -> Option<String> {
+    let mut chosen = None;
+    for entry in entries {
+        match entry {
+            GridMenu::Item {
+                id,
+                label,
+                shortcut,
+                icon,
+                enabled,
+                ..
+            } => {
+                if menu_item(ui, *icon, label, shortcut, *enabled).clicked() {
+                    chosen = Some(id.clone());
+                    ui.close();
+                }
+            }
+            GridMenu::Submenu {
+                label,
+                enabled,
+                items,
+                ..
+            } => {
+                let items: Vec<&GridMenu> = items.iter().collect();
+                if let Some(Some(id)) =
+                    super::menu_submenu(ui, None, label, *enabled, |ui| show_entries(ui, &items))
+                {
+                    chosen = Some(id);
+                    ui.close();
+                }
+            }
+            GridMenu::Separator { .. } => menu_separator(ui),
+        }
+    }
+    chosen
+}
+
 /// What happened in the grid this frame.
 pub struct DataGridResponse {
     pub response: Response,
@@ -334,6 +471,8 @@ pub struct DataGridResponse {
     pub activated: Option<GridPos>,
     /// TSV put on the clipboard this frame (Ctrl+C or the menu).
     pub copied: Option<String>,
+    /// A caller's context-menu entry chosen this frame.
+    pub menu_action: Option<GridMenuAction>,
     /// Rows painted this frame (the tests check the virtualization).
     pub painted_rows: usize,
     /// Where things were drawn this frame (for tests and callers that
@@ -387,6 +526,9 @@ pub struct DataGrid<'a> {
     state: &'a mut DataGridState,
     source: &'a dyn GridSource,
     label: String,
+    /// Source column and ascending, for the header's arrow.
+    sort: Option<(usize, bool)>,
+    menu: Vec<GridMenu>,
 }
 
 /// Geometry of one frame, in screen coordinates.
@@ -575,7 +717,21 @@ impl<'a> DataGrid<'a> {
             state,
             source,
             label: "Data grid".into(),
+            sort: None,
+            menu: Vec::new(),
         }
+    }
+
+    /// The column the rows are sorted by (an arrow in its header).
+    pub fn sorted(mut self, sort: Option<(usize, bool)>) -> Self {
+        self.sort = sort;
+        self
+    }
+
+    /// Entries added to the context menu.
+    pub fn menu(mut self, entries: Vec<GridMenu>) -> Self {
+        self.menu = entries;
+        self
     }
 
     /// Accessible name of the grid.
@@ -591,6 +747,8 @@ impl<'a> DataGrid<'a> {
             state,
             source,
             label,
+            sort,
+            menu,
         } = self;
         state.sync(source.column_count());
         let theme = theme(ui);
@@ -738,10 +896,21 @@ impl<'a> DataGrid<'a> {
             ui.memory_mut(|memory| memory.data.insert_temp(menu_column, column));
         }
         let mut menu_copy = false;
+        let mut menu_action = None;
         response.context_menu(|ui| {
             let column: Option<usize> = ui
                 .memory(|memory| memory.data.get_temp(menu_column))
                 .flatten();
+            let entries: Vec<&GridMenu> = menu
+                .iter()
+                .filter(|entry| entry.on_header() == column.is_some())
+                .collect();
+            if !entries.is_empty() {
+                if let Some(id) = show_entries(ui, &entries) {
+                    menu_action = Some(GridMenuAction { id, column });
+                }
+                menu_separator(ui);
+            }
             if menu_item(
                 ui,
                 Some(IconId::Copy),
@@ -797,7 +966,15 @@ impl<'a> DataGrid<'a> {
         state.top = state.top.clamp(0.0, layout.max_top());
         state.left = state.left.clamp(0.0, layout.max_left());
         let layout = Layout::new(state, rect, row_height, numbers_width, rows);
-        let painted_rows = paint(ui, &layout, state, source, &font, response.has_focus());
+        let painted_rows = paint(
+            ui,
+            &layout,
+            state,
+            source,
+            &font,
+            response.has_focus(),
+            sort,
+        );
         let geometry = GridGeometry {
             body: layout.body,
             corner: layout.corner,
@@ -815,6 +992,7 @@ impl<'a> DataGrid<'a> {
             response,
             activated,
             copied,
+            menu_action,
             painted_rows,
             geometry,
         }
@@ -1024,6 +1202,7 @@ fn paint(
     source: &dyn GridSource,
     font: &FontId,
     focused: bool,
+    sort: Option<(usize, bool)>,
 ) -> usize {
     let theme = theme(ui);
     let p = theme.palette;
@@ -1206,15 +1385,33 @@ fn paint(
         if column_selected || dragged == Some(display) {
             header.rect_filled(rect, CornerRadius::ZERO, p.bg_hover);
         }
+        // The sort arrow takes the right end of the header.
+        let arrow = sort
+            .filter(|(sorted, _)| sorted == column)
+            .map(|(_, up)| up);
+        let arrow_room = if arrow.is_some() { 12.0 } else { 0.0 };
         let galley = galley_truncated(
             ui,
             source.header(*column).as_ref(),
             label_font(),
             p.text_secondary,
-            width - 2.0 * pad,
+            width - 2.0 * pad - arrow_room,
         );
         let at = egui::pos2(left + pad, rect.center().y - galley.size().y / 2.0);
         header.galley(at, galley, p.text_secondary);
+        if let Some(up) = arrow {
+            let c = egui::pos2(left + width - pad - 4.0, rect.center().y);
+            let (tip, base) = if up { (-3.0, 2.0) } else { (3.0, -2.0) };
+            header.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x, c.y + tip),
+                    egui::pos2(c.x + 4.0, c.y + base),
+                    egui::pos2(c.x - 4.0, c.y + base),
+                ],
+                p.accent,
+                Stroke::NONE,
+            ));
+        }
         header.vline(left + width - 0.5, rect.y_range(), grid_line);
     }
     painter.hline(

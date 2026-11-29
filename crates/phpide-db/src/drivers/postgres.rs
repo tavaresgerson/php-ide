@@ -378,6 +378,8 @@ impl ToSql for PgBind {
                     let uuid = uuid::Uuid::parse_str(value)?;
                     uuid.to_sql(ty, out)
                 }
+                // JSON typed as text (the value panel, a pasted cell).
+                Type::JSONB | Type::JSON => Self::Json(value.clone()).to_sql(ty, out),
                 _ => value.to_sql(ty, out),
             },
             Self::Bytes(value) => value.to_sql(ty, out),
