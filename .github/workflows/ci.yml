@@ -98,6 +98,14 @@ jobs:
       - name: SQL consoles (Phase 16 gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked gate_sql_console -- --nocapture 2>&1 | tee -a db.log
+      - name: Data editor (Phase 17 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_data_editor -- --nocapture 2>&1 | tee -a db.log
+      - name: Data editor with a million rows (measured)
+        shell: bash
+        run: |
+          cargo test -p phpide-ui --locked data_editor_million_rows -- --ignored --nocapture 2>&1 \
+            | tee -a db.log | grep -E '^(MEASURE|  )' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: No test skipped for lack of a server
         shell: bash
         run: |

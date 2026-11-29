@@ -907,7 +907,7 @@ fn million_rows(url: &str, name: &str) {
     );
     // No frame waits for the server; a debug build is several times slower.
     let limit = if cfg!(debug_assertions) {
-        Duration::from_millis(400)
+        Duration::from_millis(200)
     } else {
         Duration::from_millis(50)
     };
