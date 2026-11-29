@@ -59,6 +59,14 @@ Phases 17, 18 and 22, and the Flatpak terminal (2026-11-29).
   `tlsCertificateKeyFile`…) are read as the data source's. The local end
   is a Unix socket in a folder only the user can open.
 - Flatpak: runtime 26.08 (24.08's support ended in September 2026).
+- Releases: a `v*` tag publishes a GitHub release with the .deb, the
+  AppImage, the Flatpak and a `SHA256SUMS`, its text taken from the tag's
+  message; every push to `master` that passes the CI replaces a `nightly`
+  pre-release with the same packages under fixed names. The version of the
+  packages and of the binary (`--version`, About) comes from the tag
+  (`scripts/release-version.sh`, `PHPIDE_VERSION`) instead of always being
+  the crate's 0.1.0. The Flatpak bundle names Flathub as its runtime's
+  source, so installing it also installs a missing runtime.
 
 ### Fixed
 

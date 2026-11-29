@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_ID="io.github.tavaresgerson.PhpIde"
-VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}"
+VERSION="${VERSION:-${PHPIDE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}}"
 ARCH="${ARCH:-$(uname -m)}"
 TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [ -z "$TOOL" ]; then

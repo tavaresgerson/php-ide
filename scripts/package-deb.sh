@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}"
+VERSION="${VERSION:-${PHPIDE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}}"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
 OUT="$ROOT/target/package"
 STAGE="$OUT/deb/phpide_${VERSION}_${ARCH}"

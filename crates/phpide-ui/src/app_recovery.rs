@@ -66,7 +66,7 @@ pub(crate) fn install_crash_hook() {
         state_dir().join("crashes"),
         diag::BuildInfo {
             name: "PHP IDE",
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::VERSION,
         },
         recent_lines(),
     );
@@ -296,7 +296,7 @@ impl PhpIdeApp {
             let mut close = false;
             modal(ctx, "about", 420.0, |ui| {
                 ui.label(egui::RichText::new("PHP IDE").heading().strong());
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Version {}", crate::VERSION));
                 ui.add_space(6.0);
                 ui.label("An IDE for PHP, written in Rust.");
                 ui.label(

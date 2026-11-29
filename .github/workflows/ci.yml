@@ -123,10 +123,23 @@ jobs:
   package:
     needs: [lint, test, database]
     runs-on: ubuntu-22.04 # oldest supported glibc for the binary
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tags, for scripts/release-version.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Version (the tag's, or the last tag plus the commits since it)
+        id: version
+        run: |
+          version="$(bash scripts/release-version.sh)"
+          # Compiled into the binary (--version, About) and used by the
+          # packaging scripts.
+          echo "PHPIDE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Tools
         run: |
           sudo apt-get update
@@ -144,6 +157,7 @@ jobs:
         run: |
           sudo apt-get install -y ./target/package/phpide_*.deb
           phpide --version
+          test "$(phpide --version)" = "PHP IDE $PHPIDE_VERSION"
           dpkg -L phpide | grep -q io.github.tavaresgerson.PhpIde.desktop
           /usr/lib/phpide/phpantom_lsp --version
           test -f /usr/share/doc/phpide/third-party/phpstorm-stubs/LICENSE
@@ -159,42 +173,133 @@ jobs:
           path: |
             target/package/*.deb
             target/package/*.AppImage
+          if-no-files-found: error
 
   flatpak:
-    # Slow (downloads the runtime and the SDK): tags and manual runs only.
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # Slow (downloads the runtime and the SDK): not on pull requests. Pushes
+    # to master need it for the nightly pre-release, tags for the release.
+    if: github.event_name != 'pull_request'
     needs: [lint, test]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tags, for scripts/release-version.sh
+      - name: Version
+        run: echo "PHPIDE_VERSION=$(bash scripts/release-version.sh)" >> "$GITHUB_ENV"
       - name: Flatpak tools
         run: |
+          # Ubuntu 24.04 keeps unprivileged user namespaces from bubblewrap
+          # by default; flatpak-builder's sandbox needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
       - name: Build
         run: |
-          flatpak-builder --user --install-deps-from=flathub --force-clean \
-            --repo=repo build-dir packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
-          flatpak build-bundle repo PHP_IDE.flatpak io.github.tavaresgerson.PhpIde
+          # flatpak-builder does not pass the runner's environment to the
+          # build: the version goes in through the manifest (this copy only).
+          manifest=packaging/flatpak/io.github.tavaresgerson.PhpIde.yml
+          sed -i "s|^    CARGO_HOME: /run/build/phpide/cargo\$|&\n    PHPIDE_VERSION: \"$PHPIDE_VERSION\"|" "$manifest"
+          grep -qF "    PHPIDE_VERSION: \"$PHPIDE_VERSION\"" "$manifest"
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse \
+            --repo=repo build-dir "$manifest"
+          test "$(flatpak build build-dir phpide --version)" = "PHP IDE $PHPIDE_VERSION"
+          # --runtime-repo: installing the bundle also fetches the runtime
+          # from Flathub when it is missing.
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo "PHP_IDE-$PHPIDE_VERSION-x86_64.flatpak" io.github.tavaresgerson.PhpIde
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak
-          path: PHP_IDE.flatpak
+          path: PHP_IDE-*.flatpak
+          if-no-files-found: error
+
+  nightly:
+    # Each green push to master replaces the "nightly" pre-release with that
+    # commit's packages, under fixed names so the links never change:
+    # https://github.com/tavaresgerson/php-ide/releases/download/nightly/PHP_IDE-nightly-x86_64.AppImage
+    # The version inside them is the last tag plus the commits since it.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [package, flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: flatpak
+          path: dist
+      - name: Replace the nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          # A run that ends after a newer push leaves the newer build alone.
+          head="$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq .object.sha)"
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "master is at $head now: that run publishes the nightly"
+            exit 0
+          fi
+          cd dist
+          mv phpide_*_amd64.deb phpide_nightly_amd64.deb
+          mv PHP_IDE-*-x86_64.AppImage PHP_IDE-nightly-x86_64.AppImage
+          mv PHP_IDE-*-x86_64.flatpak PHP_IDE-nightly-x86_64.flatpak
+          sha256sum -- * > SHA256SUMS
+          cat > ../notes.md <<NOTES
+          Automatic build of \`master\` at ${GITHUB_SHA::7} (version \`$VERSION\`), replaced on every push that passes the CI. It is not a stable release: those are the \`v*\` releases.
+
+          \`\`\`bash
+          sudo apt install ./phpide_nightly_amd64.deb                  # Debian, Ubuntu
+          chmod +x PHP_IDE-nightly-x86_64.AppImage && ./PHP_IDE-nightly-x86_64.AppImage
+          flatpak install --user PHP_IDE-nightly-x86_64.flatpak
+          \`\`\`
+          NOTES
+          gh release delete nightly --yes --cleanup-tag || true
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/nightly" 2>/dev/null || true
+          gh release create nightly ./* --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "Nightly ($VERSION)" --notes-file ../notes.md
 
   release:
+    # A v* tag publishes a release with the packages and their checksums.
+    # The text is the tag's message, followed by GitHub's generated notes;
+    # a tag with a hyphen (v1.0.0-rc.1) makes a pre-release.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [package, flatpak]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Text from the tag's message
+        run: |
+          # checkout leaves a lightweight copy of an annotated tag: fetch it as is.
+          git fetch --force --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          title="$(git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents:subject)')"
+          echo "TITLE=${title:-$GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents:body)' > "$RUNNER_TEMP/notes.md"
       - uses: actions/download-artifact@v4
         with:
+          name: linux-packages
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: flatpak
+          path: dist
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/linux-packages/*
-            dist/flatpak/*
+          name: ${{ env.TITLE }}
+          body_path: ${{ runner.temp }}/notes.md
+          files: dist/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

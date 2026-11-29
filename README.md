@@ -17,17 +17,23 @@ source under MIT OR Apache-2.0, with no proprietary components.
 
 ## Install
 
-Packages are attached to each GitHub release (built by CI):
+Download the packages from the
+[latest release](https://github.com/tavaresgerson/php-ide/releases/latest)
+(each `v*` tag is built and published by the CI, with a `SHA256SUMS` file):
 
 ```bash
 sudo apt install ./phpide_<version>_amd64.deb      # Debian, Ubuntu
 chmod +x PHP_IDE-<version>-x86_64.AppImage && ./PHP_IDE-<version>-x86_64.AppImage
-flatpak install --user PHP_IDE.flatpak              # see the note below
+flatpak install --user PHP_IDE-<version>-x86_64.flatpak
 ```
 
-The IDE uses the PHP, Composer, Git and Node.js of your system. Inside the
-Flatpak sandbox it only sees the sandbox's tools (Git, no PHP) for now, so
-prefer the .deb or the AppImage for PHP work. To build the packages
+The [nightly](https://github.com/tavaresgerson/php-ide/releases/tag/nightly)
+pre-release has the same packages built from `master` after every push that
+passes the CI, under fixed names (`phpide_nightly_amd64.deb`,
+`PHP_IDE-nightly-x86_64.AppImage`, `PHP_IDE-nightly-x86_64.flatpak`).
+
+The IDE uses the PHP, Composer, Git and Node.js of your system; the Flatpak
+runs them on the host through `flatpak-spawn --host`. To build the packages
 yourself, see [CONTRIBUTING.md](CONTRIBUTING.md#packages).
 
 Logs are in `~/.local/state/phpide/logs/` (Help › Show Log); a crash leaves

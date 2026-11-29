@@ -125,9 +125,7 @@ fn help_about_and_log_commands() {
     h.state_mut()
         .dispatch_command(crate::commands::Command::About, &ctx);
     h.run_steps(2);
-    assert!(h
-        .query_by_label_contains(env!("CARGO_PKG_VERSION"))
-        .is_some());
+    assert!(h.query_by_label_contains(crate::VERSION).is_some());
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     assert!(!h.state().recovery.about_open);

@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${1:?usage: install-files.sh <destdir> [prefix]}"
 PREFIX="${2:-/usr}"
 APP_ID="io.github.tavaresgerson.PhpIde"
-VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}"
+VERSION="${VERSION:-${PHPIDE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/phpide-ui/Cargo.toml" | head -n1)}}"
 DATE="${RELEASE_DATE:-$(date -u +%Y-%m-%d)}"
 BIN="${BIN:-$ROOT/target/release/phpide-ui}"
 

@@ -148,6 +148,14 @@ fn app_icon() -> Option<egui::IconData> {
     })
 }
 
+/// The product version: `PHPIDE_VERSION` at build time when set (the CI
+/// sets it from the release tag, `scripts/release-version.sh`), otherwise
+/// the crate's.
+pub(crate) const VERSION: &str = match option_env!("PHPIDE_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 fn main() -> eframe::Result<()> {
     // Uso: phpide [projeto] [arquivos...]. Sem projeto, abre a Welcome Screen;
     // arquivos extras são abertos em abas (preview) após carregar o projeto.
@@ -155,7 +163,7 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("PHP IDE {}", env!("CARGO_PKG_VERSION"));
+            println!("PHP IDE {VERSION}");
             return Ok(());
         }
         Some("--help" | "-h") => {
@@ -165,7 +173,7 @@ fn main() -> eframe::Result<()> {
                  Options:\n  -h, --help     Show this help\n  -V, --version  Show the version\n  \
                  --gallery      Show every UI component\n\n\
                  Logs: {}",
-                env!("CARGO_PKG_VERSION"),
+                VERSION,
                 phpide_core::diag::log_dir().display()
             );
             return Ok(());

@@ -46,7 +46,23 @@ flatpak-builder --user --install-deps-from=flathub --install --force-clean \
 ```
 
 All three install the same files through `scripts/install-files.sh`. The
-version comes from `crates/phpide-ui/Cargo.toml`.
+version is `PHPIDE_VERSION` when set (also compiled into the binary, for
+`--version` and About), otherwise the one in `crates/phpide-ui/Cargo.toml`.
+
+## Releases
+
+The CI publishes them (`.github/workflows/ci.yml`); the version always
+comes from the tags (`scripts/release-version.sh`):
+
+- **Pushing a `v*` tag** (annotated: its message is the release text)
+  builds the .deb, the AppImage and the Flatpak with that version
+  (`v1.2.3` → `1.2.3`) and publishes the release with them and a
+  `SHA256SUMS`. A tag with a hyphen (`v1.0.0-rc.1`) makes a pre-release.
+  Tag a commit of `master` whose CI is green: `git tag -a v1.2.3` and
+  `git push origin v1.2.3`.
+- **Every push to `master`** that passes the CI replaces the `nightly`
+  pre-release, with fixed file names and the version
+  `<last tag>+git<commits>.g<hash>`.
 
 ## Rules
 
