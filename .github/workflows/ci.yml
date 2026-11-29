@@ -42,14 +42,22 @@ jobs:
       - run: npm ci --prefix third_party
       - name: PHPantom (the release pinned in third_party/phpantom.lock)
         run: bash scripts/fetch-phpantom.sh
+      # A failure becomes an annotation (scripts/ci-test-failures.sh): the
+      # run's page shows it without the log, which needs a sign-in.
       - name: Unit, integration and UI interaction tests
+        shell: bash
         env:
           PHPIDE_REQUIRE_PHPANTOM: "1"
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked 2>&1 | tee test.log \
+            || { bash scripts/ci-test-failures.sh test.log; exit 1; }
       - name: Frozen features (experimental build)
+        shell: bash
         env:
           PHPIDE_REQUIRE_PHPANTOM: "1"
-        run: cargo test -p phpide-ui --locked --features experimental
+        run: |
+          cargo test -p phpide-ui --locked --features experimental 2>&1 | tee test-experimental.log \
+            || { bash scripts/ci-test-failures.sh test-experimental.log; exit 1; }
       - name: PHPantom measurements (Laravel with vendor/)
         continue-on-error: true
         run: |
@@ -112,6 +120,10 @@ jobs:
         run: |
           cargo test -p phpide-ui --locked data_editor_million_rows -- --ignored --nocapture 2>&1 \
             | tee -a db.log | grep -E '^(MEASURE|  )' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Failed database tests as annotations
+        if: failure()
+        shell: bash
+        run: bash scripts/ci-test-failures.sh db.log
       - name: No test skipped for lack of a server
         shell: bash
         run: |
