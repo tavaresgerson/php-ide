@@ -31,9 +31,9 @@ pub use listener::{
 };
 pub use mapping::{ConnectionMatch, PathMappings};
 pub use proto::{
-    elements, encode_command, error_message, fileuri, listen, parse_response, property_names,
-    read_packet, response_element, uri_to_path, DbgpSession, ResponseInfo, XmlElement,
-    DEFAULT_PORT,
+    accept_session, elements, encode_command, error_message, fileuri, listen, parse_response,
+    property_names, read_packet, response_element, uri_to_path, DbgpSession, ResponseInfo,
+    XmlElement, DEFAULT_PORT,
 };
 pub use session::{
     base64_encode, parse_context, parse_stack, ContinueCommand, Frame, StepOutcome, StopReason,

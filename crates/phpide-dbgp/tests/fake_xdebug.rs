@@ -91,13 +91,6 @@ fn start_fake(port: u16, idekey: &str, script: Vec<(&'static str, Option<String>
     }
 }
 
-fn free_port() -> u16 {
-    let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    port
-}
-
 fn bp_response(id: &str) -> String {
     format!(
         r#"<response command="breakpoint_set" transaction_id="2" id="{id}" success="1"></response>"#
@@ -113,30 +106,33 @@ fn run_break(file: &str, line: u32) -> String {
 const STACK: &str = r#"<response command="stack_get" transaction_id="4"><stack where="{main}" level="0" type="file" filename="file:///proj/index.php" lineno="7"/><stack where="App\Calc->soma" level="1" type="file" filename="file:///proj/src/Calc.php" lineno="8"/></response>"#;
 const CONTEXT: &str = r#"<response command="context_get" transaction_id="5"><property name="$total" fullname="$total" type="int"><![CDATA[42]]></property></response>"#;
 
-fn engine_with_store(
-    port: u16,
-    store: BreakpointStore,
-) -> (DebugEngine, Arc<Mutex<BreakpointStore>>) {
+/// Starts the engine on a port the system picks and waits for it to listen:
+/// a port probed and released first could be taken by another test before
+/// the engine binds it.
+fn engine_with_store(store: BreakpointStore) -> (DebugEngine, Arc<Mutex<BreakpointStore>>, u16) {
     let shared = Arc::new(Mutex::new(store));
-    let engine = DebugEngine::start(
+    let mut engine = DebugEngine::start(
         ListenerConfig {
-            port,
+            port: 0,
             ..Default::default()
         },
         PathMappings::new(PathBuf::from(PROJECT)),
         shared.clone(),
     )
     .unwrap();
-    (engine, shared)
+    match engine.wait_event(Duration::from_secs(5)) {
+        Some(EngineEvent::Listening { port }) => (engine, shared, port),
+        other => panic!("esperava Listening: {other:?}"),
+    }
 }
 
 #[test]
 fn full_session_breakpoints_stepping_eval_watches_and_resume() {
-    let port = free_port();
     let mut store = BreakpointStore::new();
     let bp_file = PathBuf::from("/proj/index.php");
     let bp_id = store.add_line(bp_file.clone(), 7);
 
+    let (mut engine, _store, port) = engine_with_store(store);
     let fake = start_fake(
         port,
         DEFAULT_IDE_KEY,
@@ -153,12 +149,7 @@ fn full_session_breakpoints_stepping_eval_watches_and_resume() {
         ],
     );
 
-    let (mut engine, _store) = engine_with_store(port, store);
-    // Listening → Connected (synced) → auto-Resume.
-    match engine.wait_event(Duration::from_secs(5)) {
-        Some(EngineEvent::Listening { port: p }) => assert_eq!(p, port),
-        other => panic!("esperava Listening: {other:?}"),
-    }
+    // Connected (synced) → auto-Resume.
     match engine.wait_event(Duration::from_secs(5)) {
         Some(EngineEvent::Connected {
             init,
@@ -267,7 +258,9 @@ fn session_level_evaluate_and_watches_per_frame() {
     // Nível sessão: evaluate associado ao frame (property_get -d) e
     // reavaliação de watches na parada. Após Resume os valores não têm mais
     // garantia — a UI os descarta (RUN-DBG-002, T-RUN-DBG-002-02).
-    let port = free_port();
+    // The port stays bound from here on: the fake knows it before the accept.
+    let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
     let fake = start_fake(
         port,
         DEFAULT_IDE_KEY,
@@ -281,7 +274,7 @@ fn session_level_evaluate_and_watches_per_frame() {
             ("detach", Some(r#"<response command="detach" transaction_id="5" status="stopping" reason="ok"></response>"#.into())),
         ],
     );
-    let mut session = phpide_dbgp::listen(port, Duration::from_secs(10))
+    let mut session = phpide_dbgp::accept_session(probe, Duration::from_secs(10))
         .unwrap()
         .expect("fake conecta de volta");
 
@@ -323,14 +316,9 @@ fn session_level_evaluate_and_watches_per_frame() {
 
 #[test]
 fn detach_while_running_closes_socket_immediately() {
-    let port = free_port();
     // run não responde (script longo): Detach deve interromper na hora.
+    let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
     let fake = start_fake(port, DEFAULT_IDE_KEY, vec![("run", None)]);
-    let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
-    assert!(matches!(
-        engine.wait_event(Duration::from_secs(5)),
-        Some(EngineEvent::Listening { .. })
-    ));
     assert!(matches!(
         engine.wait_event(Duration::from_secs(5)),
         Some(EngineEvent::Connected { .. })
@@ -354,13 +342,8 @@ fn detach_while_running_closes_socket_immediately() {
 
 #[test]
 fn stop_while_running_ends_session_and_releases_port() {
-    let port = free_port();
+    let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
     let fake = start_fake(port, DEFAULT_IDE_KEY, vec![("run", None)]);
-    let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
-    assert!(matches!(
-        engine.wait_event(Duration::from_secs(5)),
-        Some(EngineEvent::Listening { .. })
-    ));
     assert!(matches!(
         engine.wait_event(Duration::from_secs(5)),
         Some(EngineEvent::Connected { .. })
@@ -386,8 +369,8 @@ fn stop_while_running_ends_session_and_releases_port() {
 
 #[test]
 fn wrong_ide_key_is_rejected_and_engine_keeps_listening() {
-    let port = free_port();
     // Conecta com idekey errada depois com a certa.
+    let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
     let wrong = std::thread::spawn(move || {
         for _ in 0..50 {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
@@ -411,11 +394,6 @@ fn wrong_ide_key_is_rejected_and_engine_keeps_listening() {
         }
         panic!("não conectou");
     });
-    let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
-    assert!(matches!(
-        engine.wait_event(Duration::from_secs(5)),
-        Some(EngineEvent::Listening { .. })
-    ));
     let received = wrong.join().unwrap();
     assert!(
         received.contains("detach"),
@@ -431,8 +409,8 @@ fn wrong_ide_key_is_rejected_and_engine_keeps_listening() {
 
 #[test]
 fn foreign_project_connection_is_flagged_for_confirmation() {
-    let port = free_port();
     // init aponta para fora do projeto → Foreign (UI pede confirmação/mapping).
+    let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
     let fake = std::thread::spawn(move || {
         for _ in 0..50 {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
@@ -447,11 +425,6 @@ fn foreign_project_connection_is_flagged_for_confirmation() {
             std::thread::sleep(Duration::from_millis(20));
         }
     });
-    let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
-    assert!(matches!(
-        engine.wait_event(Duration::from_secs(5)),
-        Some(EngineEvent::Listening { .. })
-    ));
     match engine.wait_event(Duration::from_secs(5)) {
         Some(EngineEvent::Connected { matched, .. }) => {
             assert_eq!(
@@ -478,10 +451,10 @@ fn foreign_project_connection_is_flagged_for_confirmation() {
 #[test]
 fn breakpoint_statuses_follow_backend_responses() {
     // Recusado pelo backend → Invalid com mensagem (T-RUN-DBG-003-01).
-    let port = free_port();
     let mut store = BreakpointStore::new();
     let good = store.add_line(PathBuf::from("/proj/index.php"), 7);
     let bad = store.add_line(PathBuf::from("/proj/vazio.php"), 3);
+    let (mut engine, _store, port) = engine_with_store(store);
     let fake = start_fake(
         port,
         DEFAULT_IDE_KEY,
@@ -491,11 +464,6 @@ fn breakpoint_statuses_follow_backend_responses() {
             ("run", Some(r#"<response command="run" transaction_id="4" status="stopped" reason="ok"></response>"#.into())),
         ],
     );
-    let (mut engine, _store) = engine_with_store(port, store);
-    assert!(matches!(
-        engine.wait_event(Duration::from_secs(5)),
-        Some(EngineEvent::Listening { .. })
-    ));
     match engine.wait_event(Duration::from_secs(5)) {
         Some(EngineEvent::Connected { synced, .. }) => {
             eprintln!("[test] synced = {synced:?}");
@@ -534,13 +502,12 @@ fn breakpoint_statuses_follow_backend_responses() {
 
 #[test]
 fn stop_after_another_queued_command_still_ends_as_stopped() {
-    let port = free_port();
+    let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
     let fake = start_fake(port, DEFAULT_IDE_KEY, vec![("run", None)]);
-    let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
-    for _ in 0..3 {
+    for _ in 0..2 {
         engine
             .wait_event(Duration::from_secs(5))
-            .expect("listening/connected/continued");
+            .expect("connected/continued");
     }
     // A breakpoint toggled while the script runs, then Stop.
     engine.send(EngineCommand::UpdateBreakpoints);
@@ -559,13 +526,9 @@ fn stop_after_another_queued_command_still_ends_as_stopped() {
 #[test]
 fn an_interrupt_right_after_the_run_starts_is_never_lost() {
     for round in 0..25 {
-        let port = free_port();
+        let (mut engine, _store, port) = engine_with_store(BreakpointStore::new());
         let fake = start_fake(port, DEFAULT_IDE_KEY, vec![("run", None)]);
-        let (mut engine, _store) = engine_with_store(port, BreakpointStore::new());
         // No waiting for Continued: the interrupt races the run.
-        engine
-            .wait_event(Duration::from_secs(5))
-            .expect("listening");
         engine
             .wait_event(Duration::from_secs(5))
             .expect("connected");

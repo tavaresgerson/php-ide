@@ -971,6 +971,23 @@ fn terminal_goes_back_to_the_start_when_every_shell_ends() {
     assert_ne!(harness.state().terminal.sessions[0].id, second);
     assert_eq!(harness.state().terminal.active, 0);
 
+    // The shell's prompt can set the tab title (OSC 0/2), which widens the
+    // tab and moves its close button: wait until the prompt is on screen and
+    // the title stays put before clicking.
+    let mut last = String::new();
+    let mut steady = 0;
+    step_until(&mut harness, "the shell prompt to settle", |h| {
+        let session = &h.state().terminal.sessions[0];
+        let title = session.title();
+        if !session.screen_text().trim().is_empty() && title == last {
+            steady += 1;
+        } else {
+            steady = 0;
+            last = title;
+        }
+        steady >= 10
+    });
+
     // Closing the last tab hides the window and gives the keyboard back.
     let close = format!("Close {}", harness.state().terminal.sessions[0].title());
     harness
@@ -978,8 +995,9 @@ fn terminal_goes_back_to_the_start_when_every_shell_ends() {
         .find(|n| n.rect().top() > 400.0)
         .expect("the tab's close button")
         .click();
-    harness.run_steps(3);
-    assert!(harness.state().terminal.sessions.is_empty());
+    step_until(&mut harness, "the last tab to close", |h| {
+        h.state().terminal.sessions.is_empty()
+    });
     assert!(!visible(&harness), "the tool window hid");
     assert!(!harness.state().terminal.focused);
     harness.run_steps(5);

@@ -257,7 +257,12 @@ impl Drop for DbgpSession {
 /// `None` em timeout. O socket fica com read timeout curto para o polling da
 /// engine não travar em fim de sessão abrupto.
 pub fn listen(port: u16, timeout: Duration) -> io::Result<Option<DbgpSession>> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    accept_session(TcpListener::bind(("127.0.0.1", port))?, timeout)
+}
+
+/// Como [`listen`], num listener já aberto (porta 0 escolhida pelo sistema,
+/// por exemplo: quem conecta sabe a porta antes do aceite).
+pub fn accept_session(listener: TcpListener, timeout: Duration) -> io::Result<Option<DbgpSession>> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     loop {

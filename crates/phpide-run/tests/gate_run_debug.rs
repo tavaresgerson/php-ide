@@ -95,11 +95,25 @@ fn phpunit() -> Option<PathBuf> {
         })
 }
 
-fn free_port() -> u16 {
-    let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    port
+/// Starts the engine on a port the system picks and waits for it to listen.
+/// A port probed and released first could be taken by another test (or
+/// another test binary) before the engine binds it — the old race behind the
+/// occasional "esperava Connected" on a loaded machine.
+fn start_engine(
+    config: ListenerConfig,
+    mappings: PathMappings,
+    store: BreakpointStore,
+) -> (DebugEngine, u16) {
+    let mut engine = DebugEngine::start(
+        ListenerConfig { port: 0, ..config },
+        mappings,
+        std::sync::Arc::new(std::sync::Mutex::new(store)),
+    )
+    .unwrap();
+    match engine.wait_event(Duration::from_secs(10)) {
+        Some(EngineEvent::Listening { port }) => (engine, port),
+        other => panic!("esperava Listening: {other:?}"),
+    }
 }
 
 /// Extensão Xdebug carregável sem root: `.deb` do Debian (mesma ABI do
@@ -191,7 +205,16 @@ fn gate_executa_debuga_e_testa_php_real() {
 
     // 2) DEPURAR — processo PHP real com XDEBUG_CONFIG + engine DBGp contra
     //    peer protocolar (extensão Xdebug ausente no ambiente — documentado).
-    let port = free_port();
+    let mut store = BreakpointStore::new();
+    store.add_line(dir.path().join("gate.php"), 2);
+    let (mut engine, port) = start_engine(
+        ListenerConfig {
+            ide_key: Some("phpide".into()),
+            ..Default::default()
+        },
+        PathMappings::new(dir.path().to_path_buf()),
+        store,
+    );
     let (peer_done_tx, peer_done) = mpsc::channel();
     let peer_port = port;
     let gate_root = dir.path().to_path_buf();
@@ -261,19 +284,6 @@ fn gate_executa_debuga_e_testa_php_real() {
         let _ = reader.read_to_end(&mut sink);
         let _ = tx.take().map(|t| t.send("fim"));
     });
-
-    let mut store = BreakpointStore::new();
-    store.add_line(dir.path().join("gate.php"), 2);
-    let mut engine = DebugEngine::start(
-        ListenerConfig {
-            port,
-            ide_key: Some("phpide".into()),
-            ..Default::default()
-        },
-        PathMappings::new(dir.path().to_path_buf()),
-        std::sync::Arc::new(std::sync::Mutex::new(store)),
-    )
-    .unwrap();
 
     // Processo PHP REAL disparado com o env de debug (sem xdebug o env é
     // ignorado pelo PHP — o processo é real e seu ciclo de vida observável).
@@ -392,7 +402,11 @@ fn gate_stop_confiavel_mata_processo_php_real_e_fecha_socket() {
         skip("php not available");
         return;
     };
-    let port = free_port();
+    let (mut engine, port) = start_engine(
+        ListenerConfig::default(),
+        PathMappings::new(PathBuf::from("/tmp")),
+        BreakpointStore::new(),
+    );
     // Peer nunca responde ao run: Stop precisa matar o PHP real e fechar o
     // socket imediatamente (T-RUN-DBG-001-04).
     let (tx, rx) = mpsc::channel();
@@ -428,15 +442,6 @@ fn gate_stop_confiavel_mata_processo_php_real_e_fecha_socket() {
         let mut sink = Vec::new();
         let _ = reader.read_to_end(&mut sink);
     });
-    let mut engine = DebugEngine::start(
-        ListenerConfig {
-            port,
-            ..Default::default()
-        },
-        PathMappings::new(PathBuf::from("/tmp")),
-        std::sync::Arc::new(std::sync::Mutex::new(BreakpointStore::new())),
-    )
-    .unwrap();
     // PHP real longo (sleep) com env de debug.
     let mut child = Command::new(&php)
         .arg("-r")
@@ -482,7 +487,11 @@ fn gate_detach_confiavel_com_php_real_vivo() {
         skip("php not available");
         return;
     };
-    let port = free_port();
+    let (mut engine, port) = start_engine(
+        ListenerConfig::default(),
+        PathMappings::new(PathBuf::from("/tmp")),
+        BreakpointStore::new(),
+    );
     let (tx, rx) = mpsc::channel();
     let peer = std::thread::spawn(move || {
         let mut stream = loop {
@@ -500,15 +509,6 @@ fn gate_detach_confiavel_com_php_real_vivo() {
         let _ = reader.read_to_end(&mut sink);
         let _ = tx.send(());
     });
-    let mut engine = DebugEngine::start(
-        ListenerConfig {
-            port,
-            ..Default::default()
-        },
-        PathMappings::new(PathBuf::from("/tmp")),
-        std::sync::Arc::new(std::sync::Mutex::new(BreakpointStore::new())),
-    )
-    .unwrap();
     let mut child = Command::new(&php)
         .arg("-r")
         .arg("sleep(2);")
@@ -567,20 +567,17 @@ fn gate_debug_sessao_completa_xdebug_real() {
         "<?php\n$a = 40;\n$b = $a + 2;\necho \"soma=$b\\n\";\n",
     )
     .unwrap();
-    let port = free_port();
     let mut store = BreakpointStore::new();
     store.add_line(script.clone(), 2);
 
-    let mut engine = DebugEngine::start(
+    let (mut engine, port) = start_engine(
         ListenerConfig {
-            port,
             ide_key: Some("phpide".into()),
             ..Default::default()
         },
         PathMappings::new(dir.path().to_path_buf()),
-        std::sync::Arc::new(std::sync::Mutex::new(store)),
-    )
-    .unwrap();
+        store,
+    );
 
     // PHP REAL com Xdebug 3 real: conecta no listener e para no breakpoint.
     // Stdio nul/arquivo: o filho não pode herdar os pipes de captura do harness.
@@ -771,19 +768,16 @@ fn gate_detach_xdebug_real_deixa_php_completar() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("gate_detach.php");
     std::fs::write(&script, "<?php\nusleep(400000);\necho \"pos-detach\\n\";\n").unwrap();
-    let port = free_port();
     let mut store = BreakpointStore::new();
     store.add_line(script.clone(), 2);
-    let mut engine = DebugEngine::start(
+    let (mut engine, port) = start_engine(
         ListenerConfig {
-            port,
             ide_key: Some("phpide".into()),
             ..Default::default()
         },
         PathMappings::new(dir.path().to_path_buf()),
-        std::sync::Arc::new(std::sync::Mutex::new(store)),
-    )
-    .unwrap();
+        store,
+    );
     let out_path = dir.path().join("out.txt");
     let out_file = std::fs::File::create(&out_path).unwrap();
     let mut child = php_com_xdebug(&php, &so, "debug")
@@ -854,19 +848,16 @@ fn gate_stop_xdebug_real_termina_php_e_libera_porta() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("gate_stop.php");
     std::fs::write(&script, "<?php\nsleep(120);\n").unwrap();
-    let port = free_port();
     let mut store = BreakpointStore::new();
     store.add_line(script.clone(), 2);
-    let mut engine = DebugEngine::start(
+    let (mut engine, port) = start_engine(
         ListenerConfig {
-            port,
             ide_key: Some("phpide".into()),
             ..Default::default()
         },
         PathMappings::new(dir.path().to_path_buf()),
-        std::sync::Arc::new(std::sync::Mutex::new(store)),
-    )
-    .unwrap();
+        store,
+    );
     let mut child = php_com_xdebug(&php, &so, "debug")
         .arg("-d")
         .arg("xdebug.start_with_request=yes")
