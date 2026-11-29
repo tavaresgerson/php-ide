@@ -113,6 +113,58 @@ impl Table {
             .as_ref()
             .is_some_and(|key| key.columns.iter().any(|name| name == column))
     }
+
+    /// The columns that find one row for an edit (17.2): the primary key,
+    /// else a unique index over columns that cannot be NULL. Otherwise the
+    /// reason the data is read-only.
+    pub fn row_key(&self) -> Result<Vec<String>, String> {
+        if self.kind != TableKind::Table {
+            return Err(format!("a {} is read-only here", self.kind.label()));
+        }
+        if let Some(key) = self
+            .primary_key
+            .as_ref()
+            .filter(|key| !key.columns.is_empty())
+        {
+            return Ok(key.columns.clone());
+        }
+        self.indexes
+            .iter()
+            .filter(|index| index.unique && !index.columns.is_empty())
+            .find(|index| {
+                index.columns.iter().all(|name| {
+                    self.column(name)
+                        .is_some_and(|column| !column.nullable)
+                })
+            })
+            .map(|index| index.columns.clone())
+            .ok_or_else(|| {
+                "the table has no primary key or unique index over NOT NULL columns, so a row cannot be found again".to_string()
+            })
+    }
+}
+
+impl Schema {
+    /// Foreign keys of this schema's tables that point at `table`.
+    pub fn referencing<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> impl Iterator<Item = (&'a Table, &'a ForeignKey)> + 'a {
+        let schema = self.name.as_str();
+        self.tables.iter().flat_map(move |source| {
+            source
+                .foreign_keys
+                .iter()
+                .filter(move |key| {
+                    key.referenced_table == table
+                        && key
+                            .referenced_schema
+                            .as_deref()
+                            .is_none_or(|name| name == schema)
+                })
+                .map(move |key| (source, key))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1824,6 +1876,38 @@ mod tests {
             .iter()
             .find(|index| index.name == name)
             .unwrap_or_else(|| panic!("no index {name} in {:#?}", table.indexes))
+    }
+
+    /// The row key the data editor edits by, and who references a table.
+    #[test]
+    fn row_keys_and_references() {
+        let driver = crate::drivers::sqlite::SqliteDriver;
+        let mut session = crate::Driver::connect(&driver, "sqlite://:memory:").unwrap();
+        run(
+            &mut *session,
+            &[
+                "CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
+                "CREATE TABLE tags (code TEXT NOT NULL, label TEXT, UNIQUE (code))",
+                "CREATE TABLE notes (body TEXT, maybe TEXT UNIQUE)",
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id))",
+                "CREATE TABLE invoices (id INTEGER PRIMARY KEY, buyer INTEGER REFERENCES customers(id))",
+                "CREATE VIEW recent AS SELECT * FROM orders",
+            ],
+        );
+        let schema = read_schema(&mut *session, "main").unwrap();
+        assert_eq!(table(&schema, "customers").row_key().unwrap(), ["id"]);
+        assert_eq!(table(&schema, "tags").row_key().unwrap(), ["code"]);
+        let notes = table(&schema, "notes").row_key().unwrap_err();
+        assert!(notes.contains("no primary key"), "{notes}");
+        let view = table(&schema, "recent").row_key().unwrap_err();
+        assert!(view.contains("view is read-only"), "{view}");
+        let mut referencing: Vec<String> = schema
+            .referencing("customers")
+            .map(|(table, key)| format!("{}.{}", table.name, key.columns.join(",")))
+            .collect();
+        referencing.sort();
+        assert_eq!(referencing, ["invoices.buyer", "orders.customer_id"]);
+        assert_eq!(schema.referencing("orders").count(), 0);
     }
 
     #[test]

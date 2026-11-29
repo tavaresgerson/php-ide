@@ -404,6 +404,65 @@ impl DbSession for MysqlSession {
     fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
         self.update(update)
     }
+
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        let table = crate::grid::qualified(self.kind(), insert.schema.as_deref(), &insert.table);
+        let columns = insert
+            .values
+            .iter()
+            .map(|(column, _)| crate::grid::quote_ident(self.kind(), column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let marks = vec!["?"; insert.values.len()].join(", ");
+        let sql = format!("INSERT INTO {table} ({columns}) VALUES ({marks})");
+        let params: Vec<mysql::Value> = insert
+            .values
+            .iter()
+            .map(|(_, value)| mysql_value(value))
+            .collect();
+        let result = if params.is_empty() {
+            self.conn.query_drop(&sql)
+        } else {
+            self.conn.exec_drop(&sql, params)
+        };
+        result.map_err(|error| db_error("mysql.insert", error))?;
+        Ok(self.conn.affected_rows())
+    }
+
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        if delete.key.is_empty() {
+            return Err(db_error("mysql.delete", "a delete needs the row's key"));
+        }
+        let table = crate::grid::qualified(self.kind(), delete.schema.as_deref(), &delete.table);
+        let conditions = delete
+            .key
+            .iter()
+            .map(|(column, value)| key_condition(self.kind(), column, value))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let params: Vec<mysql::Value> = delete
+            .key
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(_, value)| mysql_value(value))
+            .collect();
+        self.conn
+            .exec_drop(format!("DELETE FROM {table} WHERE {conditions}"), params)
+            .map_err(|error| db_error("mysql.delete", error))?;
+        Ok(self.conn.affected_rows())
+    }
+}
+
+/// `column = ?` (or `IS NULL`) for a key or old value; a JSON value is
+/// parsed back to JSON for the comparison (a string compared with a JSON
+/// column is a JSON string scalar).
+fn key_condition(kind: DriverKind, column: &str, value: &Value) -> String {
+    let quoted = crate::grid::quote_ident(kind, column);
+    match value {
+        Value::Null => format!("{quoted} IS NULL"),
+        Value::Json(_) => format!("{quoted} = CAST(? AS JSON)"),
+        _ => format!("{quoted} = ?"),
+    }
 }
 
 impl MysqlSession {
@@ -474,7 +533,7 @@ impl MysqlSession {
                 "a key and at least one change are required",
             ));
         }
-        let table = crate::grid::quote_ident(self.kind(), &update.table);
+        let table = crate::grid::qualified(self.kind(), update.schema.as_deref(), &update.table);
         let sets = update
             .changes
             .iter()
@@ -486,23 +545,18 @@ impl MysqlSession {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let mut conditions = Vec::new();
-        let mut append = |column: &str, value: &Value| {
-            let quoted = crate::grid::quote_ident(self.kind(), column);
-            match value {
-                Value::Null => conditions.push(format!("{quoted} IS NULL")),
-                // A string compared with a JSON column is a JSON string scalar;
-                // the old document has to be parsed back to JSON.
-                Value::Json(_) => conditions.push(format!("{quoted} = CAST(? AS JSON)")),
-                _ => conditions.push(format!("{quoted} = ?")),
-            }
-        };
-        for (column, value) in &update.key {
-            append(column, value);
-        }
-        for change in &update.changes {
-            append(&change.column, &change.old);
-        }
+        let kind = self.kind();
+        let conditions: Vec<String> = update
+            .key
+            .iter()
+            .map(|(column, value)| key_condition(kind, column, value))
+            .chain(
+                update
+                    .changes
+                    .iter()
+                    .map(|change| key_condition(kind, &change.column, &change.old)),
+            )
+            .collect();
         let sql = format!(
             "UPDATE {table} SET {sets} WHERE {}",
             conditions.join(" AND ")
@@ -591,6 +645,7 @@ mod tests {
         assert_eq!(page.offset, 50);
         let mut b = driver.connect(&url).unwrap();
         let update = |old: &str, new: &str| RowUpdate {
+            schema: None,
             table: "phpide_gate".into(),
             key: vec![("id".into(), Value::Int(1))],
             changes: vec![ColumnUpdate {
@@ -711,6 +766,7 @@ mod tests {
         assert!(rows[1][1..].iter().all(Value::is_null), "{:?}", rows[1]);
 
         let edit = |column: &str, old: Value, new: Value| RowUpdate {
+            schema: None,
             table: "phpide_types".into(),
             key: vec![("id".into(), Value::Int(1))],
             changes: vec![ColumnUpdate {

@@ -342,6 +342,12 @@ impl DbSession for TunneledSession {
     fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
         self.inner.update_row(update)
     }
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        self.inner.insert_row(insert)
+    }
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        self.inner.delete_row(delete)
+    }
 }
 
 /// Opens the tunnel a data source URL asks for and returns the URL the

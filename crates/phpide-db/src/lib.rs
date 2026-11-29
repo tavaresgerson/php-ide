@@ -11,6 +11,7 @@ pub mod contracts;
 pub mod datasource;
 pub mod edit;
 pub mod env_detect;
+pub mod formats;
 pub mod grid;
 pub mod introspect;
 pub mod plan;
@@ -515,6 +516,204 @@ mod tests {
             let (rows, _) = rows_of(run(&mut s, "SELECT count(*) FROM console_cap", &capped));
             assert_eq!(rows[0][0].display(), "12");
             run(&mut s, "DROP TABLE console_cap", &plain);
+        }
+    }
+
+    /// The data editor's batches (17.2) on every server: inserts with
+    /// defaults and typed text, updates and deletes by key in a schema that
+    /// is not the default one (a table of the same name sits in the default
+    /// schema), conflicts that undo the whole batch, and the page and count
+    /// queries with typed WHERE/ORDER BY (a comment cannot swallow the
+    /// LIMIT; a second statement is refused).
+    #[test]
+    fn table_edits_and_pages_on_every_server() {
+        use crate::contracts::{ColumnUpdate, RowDelete, RowInsert, RowUpdate};
+        use crate::edit::{apply_ops, preview_ops, RowOp};
+        use crate::grid::{count_rows, table_page, TableQuery};
+
+        let mut urls = vec![("sqlite".to_string(), "sqlite://:memory:".to_string())];
+        for variable in [
+            "PHPIDE_TEST_POSTGRES_URL",
+            "PHPIDE_TEST_MYSQL_URL",
+            "PHPIDE_TEST_MARIADB_URL",
+        ] {
+            match std::env::var(variable) {
+                Ok(url) => urls.push((variable.to_string(), url)),
+                Err(_) => eprintln!("BLOCKED: {variable} missing; table edits not checked there"),
+            }
+        }
+        for (label, url) in urls {
+            let mut s = drivers::remote::connect(&url).unwrap();
+            let kind = s.kind();
+            let plain = QueryOptions::default();
+            let run = |s: &mut Box<dyn DbSession>, sql: &str| {
+                s.execute(sql, &plain)
+                    .unwrap_or_else(|error| panic!("{label}: {sql}: {error:?}"))
+            };
+            let schema = "edit_s";
+            match kind {
+                DriverKind::Sqlite => {
+                    run(&mut s, "ATTACH DATABASE ':memory:' AS edit_s");
+                }
+                DriverKind::PostgreSql => {
+                    run(&mut s, "DROP SCHEMA IF EXISTS edit_s CASCADE");
+                    run(&mut s, "CREATE SCHEMA edit_s");
+                }
+                _ => {
+                    run(&mut s, "DROP DATABASE IF EXISTS edit_s");
+                    run(&mut s, "CREATE DATABASE edit_s");
+                }
+            }
+            let columns = match kind {
+                DriverKind::PostgreSql => "id SERIAL PRIMARY KEY, name TEXT NOT NULL, price NUMERIC(10,2) DEFAULT 1.50, info JSONB, note TEXT",
+                DriverKind::MySql => "id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL, price DECIMAL(10,2) DEFAULT 1.50, info JSON, note TEXT",
+                _ => "id INTEGER PRIMARY KEY, name TEXT NOT NULL, price NUMERIC DEFAULT 1.50, info TEXT, note TEXT",
+            };
+            run(&mut s, "DROP TABLE IF EXISTS edit_items");
+            run(
+                &mut s,
+                &format!("CREATE TABLE edit_s.edit_items ({columns})"),
+            );
+            // Same name in the default schema: edits must not land here.
+            run(&mut s, &format!("CREATE TABLE edit_items ({columns})"));
+            run(&mut s, "INSERT INTO edit_items (name) VALUES ('decoy')");
+
+            let target = |table: &str| (Some(schema.to_string()), table.to_string());
+            let (sch, table) = target("edit_items");
+            let note = "C:\\path\\x o'k";
+            let info = if kind == DriverKind::Sqlite {
+                Value::Text("{\"a\":1}".into())
+            } else {
+                Value::Json("{\"a\":1}".into())
+            };
+            let inserts = vec![
+                RowOp::Insert(RowInsert {
+                    schema: sch.clone(),
+                    table: table.clone(),
+                    values: vec![
+                        ("name".into(), Value::Text("alpha".into())),
+                        ("price".into(), Value::Text("2.25".into())),
+                        ("info".into(), info.clone()),
+                        ("note".into(), Value::Text(note.into())),
+                    ],
+                }),
+                RowOp::Insert(RowInsert {
+                    schema: sch.clone(),
+                    table: table.clone(),
+                    values: vec![("name".into(), Value::Text("beta".into()))],
+                }),
+            ];
+            let preview = preview_ops(&inserts, kind);
+            if kind == DriverKind::MySql {
+                assert!(
+                    preview.contains("'C:\\\\path\\\\x o''k'"),
+                    "{label}: {preview}"
+                );
+            } else {
+                assert!(preview.contains("'C:\\path\\x o''k'"), "{label}: {preview}");
+            }
+            assert_eq!(apply_ops(&mut *s, &inserts).unwrap(), 2, "{label}");
+
+            let mut query = TableQuery::new(Some(schema), "edit_items");
+            query.order = Some("id".into());
+            let page = table_page(&mut *s, &query, 0, 50).unwrap();
+            assert_eq!(page.rows.len(), 2, "{label}: {page:?}");
+            let col = |name: &str| page.columns.iter().position(|c| c == name).unwrap();
+            let alpha = &page.rows[0];
+            let beta = &page.rows[1];
+            assert_eq!(alpha[col("note")].display(), note, "{label}: bytes kept");
+            assert_eq!(alpha[col("price")].display(), "2.25", "{label}");
+            // SQLite's NUMERIC affinity keeps 1.50 as the real 1.5.
+            let default = if kind == DriverKind::Sqlite {
+                "1.5"
+            } else {
+                "1.50"
+            };
+            assert_eq!(beta[col("price")].display(), default, "{label}: default");
+            let alpha_id = alpha[col("id")].clone();
+            let beta_id = beta[col("id")].clone();
+
+            // Update by key in the schema; the decoy in the default one stays.
+            let update = |old: &str, new: &str| {
+                RowOp::Update(RowUpdate {
+                    schema: sch.clone(),
+                    table: table.clone(),
+                    key: vec![("id".into(), alpha_id.clone())],
+                    changes: vec![ColumnUpdate {
+                        column: "name".into(),
+                        old: Value::Text(old.into()),
+                        new: Value::Text(new.into()),
+                    }],
+                })
+            };
+            assert_eq!(apply_ops(&mut *s, &[update("alpha", "gamma")]).unwrap(), 1);
+            // A batch with a stale row: the failing op is named and the first
+            // one is undone with it.
+            let delete_beta = RowOp::Delete(RowDelete {
+                schema: sch.clone(),
+                table: table.clone(),
+                key: vec![("id".into(), beta_id.clone())],
+            });
+            let failure =
+                apply_ops(&mut *s, &[delete_beta.clone(), update("alpha", "delta")]).unwrap_err();
+            assert_eq!(failure.index, 1, "{label}: {failure}");
+            assert!(failure.rolled_back);
+            assert!(failure.error.message.contains("conflict"), "{failure}");
+            assert_eq!(
+                count_rows(&mut *s, &query).unwrap(),
+                2,
+                "{label}: the batch was undone"
+            );
+            // Inside the user's transaction nothing is rolled back for them.
+            s.begin().unwrap();
+            let failure = apply_ops(&mut *s, &[update("alpha", "delta")]).unwrap_err();
+            assert!(!failure.rolled_back);
+            assert!(s.in_transaction());
+            s.rollback().unwrap();
+            assert_eq!(
+                apply_ops(&mut *s, std::slice::from_ref(&delete_beta)).unwrap(),
+                1
+            );
+            let again = apply_ops(&mut *s, &[delete_beta]).unwrap_err();
+            assert!(again.error.message.contains("0 row(s)"), "{label}: {again}");
+            let decoy = run(&mut s, "SELECT name FROM edit_items");
+            let ExecResult::Rows { rows, .. } = decoy else {
+                panic!("{label}: rows")
+            };
+            assert_eq!(rows.len(), 1, "{label}");
+            assert_eq!(rows[0][0].display(), "decoy", "{label}");
+
+            // Pages and counts with typed fragments.
+            let many: Vec<String> = (0..30).map(|i| format!("('n{i}')")).collect();
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO edit_s.edit_items (name) VALUES {}",
+                    many.join(", ")
+                ),
+            );
+            query.filter = Some("name LIKE 'n%' -- a comment".into());
+            query.order = Some("id DESC -- newest first".into());
+            assert_eq!(count_rows(&mut *s, &query).unwrap(), 30, "{label}");
+            let page = table_page(&mut *s, &query, 1, 10).unwrap();
+            assert_eq!(page.rows.len(), 10, "{label}: LIMIT kept");
+            assert_eq!(page.offset, 10);
+            assert_eq!(page.rows[0][col("name")].display(), "n19", "{label}");
+            query.filter = Some("1 = 1; DELETE FROM edit_items".into());
+            let refused = count_rows(&mut *s, &query).unwrap_err();
+            assert!(refused.message.contains("without ;"), "{refused:?}");
+
+            run(&mut s, "DROP TABLE edit_items");
+            match kind {
+                DriverKind::Sqlite => {}
+                DriverKind::PostgreSql => {
+                    run(&mut s, "DROP SCHEMA edit_s CASCADE");
+                }
+                _ => {
+                    run(&mut s, "DROP DATABASE edit_s");
+                }
+            }
+            eprintln!("{label}: table edits checked");
         }
     }
 

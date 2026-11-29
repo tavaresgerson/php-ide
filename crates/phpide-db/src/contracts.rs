@@ -128,11 +128,33 @@ pub struct ColumnUpdate {
     pub new: Value,
 }
 
+/// UPDATE of one row found by its key, with optimistic concurrency: the
+/// old value of each changed column is part of the condition, so a row
+/// changed by someone else meanwhile matches nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowUpdate {
+    /// `None`: the session's default schema.
+    pub schema: Option<String>,
     pub table: String,
     pub key: Vec<(String, Value)>,
     pub changes: Vec<ColumnUpdate>,
+}
+
+/// INSERT of one row. Columns left out get their default (`DEFAULT
+/// VALUES` when none is given).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowInsert {
+    pub schema: Option<String>,
+    pub table: String,
+    pub values: Vec<(String, Value)>,
+}
+
+/// DELETE of one row found by its key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowDelete {
+    pub schema: Option<String>,
+    pub table: String,
+    pub key: Vec<(String, Value)>,
 }
 
 /// Uma sessão conectada (cancelável, transacional).
@@ -155,6 +177,10 @@ pub trait DbSession: Send {
     /// Edição de linha: aplica um UPDATE por chave (DB-006-02), com checagem
     /// de concorrência (linhas afetadas ≠ 1 → conflito, DB-006-05).
     fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError>;
+    /// Inserts a row; the rows inserted (1).
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError>;
+    /// Deletes the row with the key; the rows deleted (≠ 1 is a conflict).
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError>;
 }
 
 /// Fábrica de sessões ( Driver provider ).

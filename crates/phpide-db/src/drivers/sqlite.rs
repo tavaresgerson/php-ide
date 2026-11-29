@@ -229,7 +229,8 @@ impl DbSession for SqliteSession {
                 "select a row by its primary key",
             ));
         }
-        let table = crate::grid::quote_ident(DriverKind::Sqlite, &update.table);
+        let table =
+            crate::grid::qualified(DriverKind::Sqlite, update.schema.as_deref(), &update.table);
         let sets = update
             .changes
             .iter()
@@ -272,6 +273,69 @@ impl DbSession for SqliteSession {
             .conn
             .execute(&sql, rusqlite::params_from_iter(params))
             .map_err(|error| io("update", error))?;
+        Ok(affected as u64)
+    }
+
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        let table =
+            crate::grid::qualified(DriverKind::Sqlite, insert.schema.as_deref(), &insert.table);
+        let sql = if insert.values.is_empty() {
+            format!("INSERT INTO {table} DEFAULT VALUES")
+        } else {
+            let columns = insert
+                .values
+                .iter()
+                .map(|(column, _)| crate::grid::quote_ident(DriverKind::Sqlite, column))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let marks = (1..=insert.values.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {table} ({columns}) VALUES ({marks})")
+        };
+        let params = insert.values.iter().map(|(_, value)| value.to_sql());
+        let affected = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params))
+            .map_err(|error| io("insert", error))?;
+        Ok(affected as u64)
+    }
+
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        if delete.key.is_empty() {
+            return Err(IdeError::new(
+                Component::Db,
+                "sqlite.delete",
+                ErrorKind::InvalidInput,
+                "a delete needs the row's key",
+                "select a row by its primary key",
+            ));
+        }
+        let table =
+            crate::grid::qualified(DriverKind::Sqlite, delete.schema.as_deref(), &delete.table);
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        let conditions = delete
+            .key
+            .iter()
+            .map(|(column, value)| {
+                let quoted = crate::grid::quote_ident(DriverKind::Sqlite, column);
+                if value.is_null() {
+                    format!("{quoted} IS NULL")
+                } else {
+                    params.push(value.to_sql());
+                    format!("{quoted} = ?{}", params.len())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let affected = self
+            .conn
+            .execute(
+                &format!("DELETE FROM {table} WHERE {conditions}"),
+                rusqlite::params_from_iter(params),
+            )
+            .map_err(|error| io("delete", error))?;
         Ok(affected as u64)
     }
 }

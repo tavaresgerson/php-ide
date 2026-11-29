@@ -1,7 +1,213 @@
+//! Pending edits of table data and how they reach the server (17.2).
+//!
+//! A batch is a list of [`RowOp`]s: updates by key with the old values in
+//! the condition (optimistic concurrency), inserts and deletes by key.
+//! [`preview_ops`] writes the statements as SQL text; [`apply_ops`] runs the
+//! batch in one transaction (or inside the session's open one) and, on a
+//! failure, says which operation failed so the editor can point at it. An
+//! update or delete that matches other than exactly one row is a conflict:
+//! the row changed meanwhile, or the key is not unique.
+
 use phpide_core::{Component, ErrorKind, IdeError};
 
-use crate::contracts::{ColumnUpdate, DbSession, DriverKind, RowUpdate};
+use crate::contracts::{ColumnUpdate, DbSession, DriverKind, RowDelete, RowInsert, RowUpdate};
+use crate::grid::{qualified, quote_ident, sql_literal};
 use crate::value::Value;
+
+/// One change to send.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowOp {
+    Update(RowUpdate),
+    Insert(RowInsert),
+    Delete(RowDelete),
+}
+
+/// Which operation of a batch failed, and why.
+#[derive(Debug, Clone)]
+pub struct OpFailure {
+    pub index: usize,
+    pub error: IdeError,
+    /// The batch was undone (the IDE opened the transaction); otherwise
+    /// the session's own transaction still holds the earlier operations.
+    pub rolled_back: bool,
+}
+
+impl std::fmt::Display for OpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+/// The batch as SQL text, one statement per line (the Submit preview).
+pub fn preview_ops(ops: &[RowOp], kind: DriverKind) -> String {
+    let mut out = String::new();
+    for op in ops {
+        out.push_str(&statement(op, kind));
+        out.push_str(";\n");
+    }
+    out
+}
+
+fn condition(kind: DriverKind, column: &str, value: &Value) -> String {
+    let column = quote_ident(kind, column);
+    if value.is_null() {
+        format!("{column} IS NULL")
+    } else {
+        format!("{column} = {}", sql_literal(kind, value))
+    }
+}
+
+fn statement(op: &RowOp, kind: DriverKind) -> String {
+    match op {
+        RowOp::Update(row) => {
+            let sets = row
+                .changes
+                .iter()
+                .map(|change| {
+                    format!(
+                        "{} = {}",
+                        quote_ident(kind, &change.column),
+                        sql_literal(kind, &change.new)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let conditions = row
+                .key
+                .iter()
+                .map(|(column, value)| condition(kind, column, value))
+                .chain(
+                    row.changes
+                        .iter()
+                        .map(|change| condition(kind, &change.column, &change.old)),
+                )
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!(
+                "UPDATE {} SET {sets} WHERE {conditions}",
+                qualified(kind, row.schema.as_deref(), &row.table)
+            )
+        }
+        RowOp::Insert(row) => {
+            let table = qualified(kind, row.schema.as_deref(), &row.table);
+            if row.values.is_empty() {
+                return match kind {
+                    DriverKind::MySql => format!("INSERT INTO {table} () VALUES ()"),
+                    _ => format!("INSERT INTO {table} DEFAULT VALUES"),
+                };
+            }
+            let columns = row
+                .values
+                .iter()
+                .map(|(column, _)| quote_ident(kind, column))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let values = row
+                .values
+                .iter()
+                .map(|(_, value)| sql_literal(kind, value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {table} ({columns}) VALUES ({values})")
+        }
+        RowOp::Delete(row) => {
+            let conditions = row
+                .key
+                .iter()
+                .map(|(column, value)| condition(kind, column, value))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!(
+                "DELETE FROM {} WHERE {conditions}",
+                qualified(kind, row.schema.as_deref(), &row.table)
+            )
+        }
+    }
+}
+
+fn conflict(table: &str, affected: u64) -> IdeError {
+    IdeError::new(
+        Component::Db,
+        "db.edit",
+        ErrorKind::Other,
+        format!("conflict in {table}: {affected} row(s) affected, expected exactly 1"),
+        "the row changed in the database or the key is not unique; reload the grid before editing",
+    )
+}
+
+fn run_op(session: &mut dyn DbSession, op: &RowOp) -> Result<(), IdeError> {
+    match op {
+        RowOp::Update(row) => match session.update_row(row)? {
+            1 => Ok(()),
+            affected => Err(conflict(&row.table, affected)),
+        },
+        RowOp::Delete(row) => match session.delete_row(row)? {
+            1 => Ok(()),
+            affected => Err(conflict(&row.table, affected)),
+        },
+        RowOp::Insert(row) => match session.insert_row(row)? {
+            1 => Ok(()),
+            affected => Err(IdeError::new(
+                Component::Db,
+                "db.edit",
+                ErrorKind::Other,
+                format!("insert into {}: {affected} row(s) inserted", row.table),
+                "check the table's triggers and rules",
+            )),
+        },
+    }
+}
+
+/// Runs the batch in order. With no transaction open, the IDE opens one and
+/// commits it at the end, or rolls everything back at the first failure;
+/// inside the session's own transaction the operations stay in it.
+pub fn apply_ops(session: &mut dyn DbSession, ops: &[RowOp]) -> Result<usize, OpFailure> {
+    let own = !session.in_transaction();
+    let fail = |index: usize, error: IdeError, rolled_back: bool| OpFailure {
+        index,
+        error,
+        rolled_back,
+    };
+    if own {
+        session.begin().map_err(|error| fail(0, error, true))?;
+    }
+    for (index, op) in ops.iter().enumerate() {
+        if let Err(error) = run_op(session, op) {
+            if !own {
+                return Err(fail(
+                    index,
+                    error.with_detail(format!(
+                        "failed after {index} change(s) in the open transaction; run Rollback to discard them"
+                    )),
+                    false,
+                ));
+            }
+            let error = match session.rollback() {
+                Ok(()) => error.with_detail(format!(
+                    "batch rolled back after {index} change(s); none of its changes were kept"
+                )),
+                Err(rollback) => error.with_detail(format!(
+                    "failed after {index} change(s); the rollback failed too: {}",
+                    rollback.log_line()
+                )),
+            };
+            return Err(fail(index, error, true));
+        }
+    }
+    if own {
+        if let Err(error) = session.commit() {
+            let rollback = session.rollback();
+            return Err(fail(
+                ops.len().saturating_sub(1),
+                error.with_detail(format!("commit failed; rolled back: {}", rollback.is_ok())),
+                true,
+            ));
+        }
+    }
+    Ok(ops.len())
+}
+
+// --- Cell edits (the console-era API, on top of the batches) -------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellChange {
@@ -53,6 +259,7 @@ impl PendingChanges {
                 row.changes.push(column);
             } else {
                 rows.push(RowUpdate {
+                    schema: None,
                     table: change.table.clone(),
                     key: change.key.clone(),
                     changes: vec![column],
@@ -61,123 +268,18 @@ impl PendingChanges {
         }
         rows
     }
-}
 
-fn condition(kind: DriverKind, column: &str, value: &Value) -> String {
-    let column = crate::grid::quote_ident(kind, column);
-    if value.is_null() {
-        format!("{column} IS NULL")
-    } else {
-        format!("{column} = {}", literal(value))
+    fn ops(&self) -> Vec<RowOp> {
+        self.by_row().into_iter().map(RowOp::Update).collect()
     }
 }
 
 pub fn preview_dml(changes: &PendingChanges, kind: DriverKind) -> String {
-    let mut out = String::new();
-    for row in changes.by_row() {
-        let sets = row
-            .changes
-            .iter()
-            .map(|change| {
-                format!(
-                    "{} = {}",
-                    crate::grid::quote_ident(kind, &change.column),
-                    literal(&change.new)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let conditions = row
-            .key
-            .iter()
-            .map(|(column, value)| condition(kind, column, value))
-            .chain(
-                row.changes
-                    .iter()
-                    .map(|change| condition(kind, &change.column, &change.old)),
-            )
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        out.push_str(&format!(
-            "UPDATE {} SET {sets} WHERE {conditions};\n",
-            crate::grid::quote_ident(kind, &row.table)
-        ));
-    }
-    out
-}
-
-fn literal(value: &Value) -> String {
-    match value {
-        Value::Null => "NULL".into(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Bytes(value) => format!(
-            "X'{}'",
-            value
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<String>()
-        ),
-        other => format!("'{}'", other.display().replace('\'', "''")),
-    }
-}
-
-fn conflict(table: &str, affected: u64) -> IdeError {
-    IdeError::new(
-        Component::Db,
-        "db.edit",
-        ErrorKind::Other,
-        format!("conflict in {table}: {affected} row(s) affected, expected exactly 1"),
-        "the row changed in the database or the key is not unique; reload the grid before editing",
-    )
+    preview_ops(&changes.ops(), kind)
 }
 
 pub fn apply(session: &mut dyn DbSession, changes: &PendingChanges) -> Result<usize, IdeError> {
-    let started_transaction = !session.in_transaction();
-    if started_transaction {
-        session.begin()?;
-    }
-    let mut applied = 0;
-    let result = (|| {
-        for row in changes.by_row() {
-            let affected = session.update_row(&row)?;
-            if affected != 1 {
-                return Err(conflict(&row.table, affected));
-            }
-            applied += 1;
-        }
-        Ok(applied)
-    })();
-    match result {
-        Ok(applied) => {
-            if started_transaction {
-                if let Err(error) = session.commit() {
-                    let rollback = session.rollback();
-                    return Err(error
-                        .with_detail(format!("commit failed; rolled back: {}", rollback.is_ok())));
-                }
-            }
-            Ok(applied)
-        }
-        Err(error) => {
-            if started_transaction {
-                match session.rollback() {
-                    Ok(()) => Err(error.with_detail(format!(
-                        "batch rolled back after {applied} update(s); none of its changes were kept"
-                    ))),
-                    Err(rollback) => Err(error.with_detail(format!(
-                        "failed after {applied} update(s); the rollback failed too: {}",
-                        rollback.log_line()
-                    ))),
-                }
-            } else {
-                Err(error.with_detail(format!(
-                    "failed after {applied} update(s) in the open transaction; run Rollback to discard the batch"
-                )))
-            }
-        }
-    }
+    apply_ops(session, &changes.ops()).map_err(|failure| failure.error)
 }
 
 #[cfg(test)]

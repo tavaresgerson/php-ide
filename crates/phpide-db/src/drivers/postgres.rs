@@ -707,7 +707,11 @@ impl DbSession for PostgresSession {
             ));
         }
         let quote = |name: &str| crate::grid::quote_ident(DriverKind::PostgreSql, name);
-        let table = quote(&update.table);
+        let table = crate::grid::qualified(
+            DriverKind::PostgreSql,
+            update.schema.as_deref(),
+            &update.table,
+        );
         // SET: one parameter per changed column.
         let mut params: Vec<PgBind> = update
             .changes
@@ -720,80 +724,167 @@ impl DbSession for PostgresSession {
             .map(|change| quote(&change.column))
             .collect::<Vec<_>>();
         // WHERE: key columns, then the old value of each changed column
-        // (optimistic concurrency). Text and JSON values are the server's own
-        // text output, so they are compared as text: that also works for
-        // types without an `=` operator (json, point, xml).
-        let mut conditions: Vec<(String, Option<usize>)> = Vec::new();
+        // (optimistic concurrency).
         let olds = update
             .key
             .iter()
-            .map(|(column, value)| (column, value))
+            .map(|(column, value)| (column.as_str(), value))
             .chain(
                 update
                     .changes
                     .iter()
-                    .map(|change| (&change.column, &change.old)),
+                    .map(|change| (change.column.as_str(), &change.old)),
             );
-        for (column, value) in olds {
-            let quoted = quote(column);
-            match value {
-                Value::Null => conditions.push((format!("{quoted} IS NULL"), None)),
-                Value::Text(text) | Value::Json(text) => {
-                    params.push(PgBind::Text(text.clone()));
-                    conditions.push((format!("{quoted}::text ="), Some(params.len())));
-                }
-                other => {
-                    params.push(bind(other));
-                    conditions.push((format!("{quoted} ="), Some(params.len())));
-                }
-            }
-        }
-        let render = |casts: &[Option<String>]| {
-            let placeholder = |index: usize| match &casts[index - 1] {
-                Some(ty) => format!("${index}::text::{ty}"),
-                None => format!("${index}"),
-            };
+        let conditions = key_conditions(olds, &mut params);
+        self.execute_cast("postgresql.update", params, |placeholder| {
             let sets = sets
                 .iter()
                 .enumerate()
                 .map(|(index, column)| format!("{column} = {}", placeholder(index + 1)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let conditions = conditions
+            format!(
+                "UPDATE {table} SET {sets} WHERE {}",
+                render_conditions(&conditions, placeholder)
+            )
+        })
+    }
+
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        let table = crate::grid::qualified(
+            DriverKind::PostgreSql,
+            insert.schema.as_deref(),
+            &insert.table,
+        );
+        if insert.values.is_empty() {
+            return self
+                .client
+                .execute(&format!("INSERT INTO {table} DEFAULT VALUES"), &[])
+                .map_err(|error| db_error("postgresql.insert", error));
+        }
+        let columns = insert
+            .values
+            .iter()
+            .map(|(column, _)| crate::grid::quote_ident(DriverKind::PostgreSql, column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params = insert.values.iter().map(|(_, value)| bind(value)).collect();
+        let count = insert.values.len();
+        self.execute_cast("postgresql.insert", params, |placeholder| {
+            let marks = (1..=count).map(placeholder).collect::<Vec<_>>().join(", ");
+            format!("INSERT INTO {table} ({columns}) VALUES ({marks})")
+        })
+    }
+
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        if delete.key.is_empty() {
+            return Err(db_error(
+                "postgresql.delete",
+                "a delete needs the row's key",
+            ));
+        }
+        let table = crate::grid::qualified(
+            DriverKind::PostgreSql,
+            delete.schema.as_deref(),
+            &delete.table,
+        );
+        let mut params = Vec::new();
+        let conditions = key_conditions(
+            delete
+                .key
                 .iter()
-                .map(|(condition, param)| match param {
-                    Some(index) => format!("{condition} {}", placeholder(*index)),
-                    None => condition.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            format!("UPDATE {table} SET {sets} WHERE {conditions}")
+                .map(|(column, value)| (column.as_str(), value)),
+            &mut params,
+        );
+        self.execute_cast("postgresql.delete", params, |placeholder| {
+            format!(
+                "DELETE FROM {table} WHERE {}",
+                render_conditions(&conditions, placeholder)
+            )
+        })
+    }
+}
+
+/// Types that [`PgBind::Text`]/[`PgBind::Json`] can encode directly.
+impl PostgresSession {
+    /// Runs the statement `render` writes with `params`. The server is asked
+    /// the type of each parameter first: a text value going into a column
+    /// whose binary format is not text (arrays, intervals, enums, inet…) is
+    /// converted by the server instead, as `$n::text::type`.
+    fn execute_cast(
+        &mut self,
+        operation: &str,
+        params: Vec<PgBind>,
+        render: impl Fn(&dyn Fn(usize) -> String) -> String,
+    ) -> Result<u64, IdeError> {
+        let with = |casts: &[Option<String>]| {
+            render(&|index: usize| match &casts[index - 1] {
+                Some(ty) => format!("${index}::text::{ty}"),
+                None => format!("${index}"),
+            })
         };
-        // Ask the server the type of each parameter. A text value going into
-        // a column whose binary format is not text (arrays, intervals, enums,
-        // inet…) is converted by the server instead: `$n::text::type`.
         let mut casts = vec![None; params.len()];
         let statement = self
             .client
-            .prepare(&render(&casts))
-            .map_err(|error| db_error("postgresql.update", error))?;
+            .prepare(&with(&casts))
+            .map_err(|error| db_error(operation, error))?;
+        let quote = |name: &str| crate::grid::quote_ident(DriverKind::PostgreSql, name);
         for (index, (param, ty)) in params.iter().zip(statement.params()).enumerate() {
             if matches!(param, PgBind::Text(_) | PgBind::Json(_)) && !binds_text(ty) {
                 casts[index] = Some(format!("{}.{}", quote(ty.schema()), quote(ty.name())));
             }
         }
-        let sql = render(&casts);
+        let sql = with(&casts);
         let refs = params
             .iter()
             .map(|param| param as &(dyn ToSql + Sync))
             .collect::<Vec<_>>();
         self.client
             .execute(&sql, &refs)
-            .map_err(|error| db_error("postgresql.update", error))
+            .map_err(|error| db_error(operation, error))
     }
 }
 
-/// Types that [`PgBind::Text`]/[`PgBind::Json`] can encode directly.
+/// Conditions for key columns and old values. Text and JSON values are the
+/// server's own text output, so they are compared as text: that also works
+/// for types without an `=` operator (json, point, xml).
+fn key_conditions<'a>(
+    values: impl Iterator<Item = (&'a str, &'a Value)>,
+    params: &mut Vec<PgBind>,
+) -> Vec<(String, Option<usize>)> {
+    let quote = |name: &str| crate::grid::quote_ident(DriverKind::PostgreSql, name);
+    values
+        .map(|(column, value)| {
+            let quoted = quote(column);
+            match value {
+                Value::Null => (format!("{quoted} IS NULL"), None),
+                Value::Text(text) | Value::Json(text) => {
+                    params.push(PgBind::Text(text.clone()));
+                    (format!("{quoted}::text ="), Some(params.len()))
+                }
+                other => {
+                    params.push(bind(other));
+                    (format!("{quoted} ="), Some(params.len()))
+                }
+            }
+        })
+        .collect()
+}
+
+fn render_conditions(
+    conditions: &[(String, Option<usize>)],
+    placeholder: &dyn Fn(usize) -> String,
+) -> String {
+    conditions
+        .iter()
+        .map(|(condition, param)| match param {
+            Some(index) => format!("{condition} {}", placeholder(*index)),
+            None => condition.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 fn binds_text(ty: &Type) -> bool {
     matches!(
         *ty,
@@ -938,6 +1029,7 @@ mod tests {
         assert_eq!(page.offset, 50);
         let mut b = driver.connect(&url).unwrap();
         let update = |old: &str, new: &str| RowUpdate {
+            schema: None,
             table: "phpide_gate".into(),
             key: vec![("id".into(), Value::Int(1))],
             changes: vec![ColumnUpdate {
@@ -948,6 +1040,7 @@ mod tests {
         };
         assert_eq!(b.update_row(&update("ana", "bia")).unwrap(), 1);
         let decimal_update = RowUpdate {
+            schema: None,
             table: "phpide_gate".into(),
             key: vec![("id".into(), Value::Int(1))],
             changes: vec![ColumnUpdate {
@@ -1058,6 +1151,7 @@ mod tests {
 
         // Values read back from the server go back unchanged in an edit.
         let edit = |column: &str, old: Value, new: Value| RowUpdate {
+            schema: None,
             table: "phpide_types".into(),
             key: vec![("id".into(), Value::Int(1))],
             changes: vec![ColumnUpdate {

@@ -240,6 +240,52 @@ impl DbSession for FakeSession {
         }
         Ok(matched)
     }
+
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        let mut state = self.state.lock().unwrap();
+        let mut row = vec![Value::Null; 6];
+        for (column, value) in &insert.values {
+            if let Some(index) = fake_column(column) {
+                row[index] = value.clone();
+            }
+        }
+        if row[0].is_null() {
+            let next = state
+                .rows
+                .iter()
+                .filter_map(|row| match row.first() {
+                    Some(Value::Int(id)) => Some(*id),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            row[0] = Value::Int(next);
+        }
+        state.rows.push(row);
+        Ok(1)
+    }
+
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(affected) = state.affected_override.take() {
+            return Ok(affected);
+        }
+        let before = state.rows.len();
+        state.rows.retain(|row| {
+            !delete.key.iter().all(|(column, value)| {
+                fake_column(column).is_some_and(|index| row.get(index) == Some(value))
+            })
+        });
+        Ok((before - state.rows.len()) as u64)
+    }
+}
+
+/// Column index of the fake table (`id, name, flag, saldo, blob, quando`).
+fn fake_column(name: &str) -> Option<usize> {
+    ["id", "name", "flag", "saldo", "blob", "quando"]
+        .iter()
+        .position(|column| *column == name)
 }
 
 #[cfg(test)]

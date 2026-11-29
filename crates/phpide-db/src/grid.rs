@@ -93,6 +93,181 @@ pub fn quote_ident(kind: crate::contracts::DriverKind, name: &str) -> String {
     }
 }
 
+/// `schema.table` quoted, or just the table in the session's default schema.
+pub fn qualified(kind: crate::contracts::DriverKind, schema: Option<&str>, table: &str) -> String {
+    match schema {
+        Some(schema) => format!("{}.{}", quote_ident(kind, schema), quote_ident(kind, table)),
+        None => quote_ident(kind, table),
+    }
+}
+
+/// A value written as an SQL literal of the dialect (previews, copied
+/// INSERT/UPDATE statements, SQL exports). MySQL strings escape the
+/// backslash too; PostgreSQL bytes use its `\x` text form.
+pub fn sql_literal(kind: crate::contracts::DriverKind, value: &Value) -> String {
+    use crate::contracts::DriverKind;
+    let quoted = |text: &str| {
+        let text = text.replace('\'', "''");
+        if kind == DriverKind::MySql {
+            format!("'{}'", text.replace('\\', "\\\\"))
+        } else {
+            format!("'{text}'")
+        }
+    };
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Int(value) => value.to_string(),
+        Value::Float(value) if value.is_finite() => value.to_string(),
+        Value::Float(value) => quoted(&value.to_string()),
+        Value::Decimal(value) => value.clone(),
+        Value::Bool(value) => match kind {
+            DriverKind::Sqlite | DriverKind::Fake => i32::from(*value).to_string(),
+            _ => value.to_string().to_uppercase(),
+        },
+        Value::Bytes(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            match kind {
+                DriverKind::PostgreSql => format!("'\\x{hex}'"),
+                _ => format!("X'{hex}'"),
+            }
+        }
+        other => quoted(&other.display()),
+    }
+}
+
+/// The rows of a table as the data editor reads them: an optional `WHERE`
+/// condition and `ORDER BY` list typed by the user (17.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableQuery {
+    pub schema: Option<String>,
+    pub table: String,
+    /// The condition after `WHERE`, as typed.
+    pub filter: Option<String>,
+    /// The list after `ORDER BY`, as typed.
+    pub order: Option<String>,
+}
+
+impl TableQuery {
+    pub fn new(schema: Option<&str>, table: &str) -> Self {
+        TableQuery {
+            schema: schema.map(str::to_string),
+            table: table.to_string(),
+            filter: None,
+            order: None,
+        }
+    }
+
+    /// `FROM … [WHERE …]`. Typed fragments go on their own lines, so a `--`
+    /// comment in them ends there and cannot swallow what follows (the
+    /// `LIMIT`); a fragment with more than one statement is refused.
+    fn source_sql(&self, kind: crate::contracts::DriverKind) -> Result<String, IdeError> {
+        let mut sql = format!(
+            "FROM {}",
+            qualified(kind, self.schema.as_deref(), &self.table)
+        );
+        if let Some(filter) = fragment(kind, self.filter.as_deref(), "WHERE")? {
+            sql.push_str(&format!("\nWHERE (\n{filter}\n)"));
+        }
+        Ok(sql)
+    }
+
+    /// `SELECT * … LIMIT size OFFSET page * size`.
+    pub fn page_sql(
+        &self,
+        kind: crate::contracts::DriverKind,
+        page: u64,
+        size: u64,
+    ) -> Result<String, IdeError> {
+        let mut sql = format!("SELECT * {}", self.source_sql(kind)?);
+        if let Some(order) = fragment(kind, self.order.as_deref(), "ORDER BY")? {
+            sql.push_str(&format!("\nORDER BY\n{order}\n"));
+        }
+        sql.push_str(&format!(
+            "\nLIMIT {size} OFFSET {}",
+            page.saturating_mul(size)
+        ));
+        Ok(sql)
+    }
+
+    pub fn count_sql(&self, kind: crate::contracts::DriverKind) -> Result<String, IdeError> {
+        Ok(format!("SELECT COUNT(*) {}", self.source_sql(kind)?))
+    }
+}
+
+/// A typed fragment, trimmed; `None` when blank.
+fn fragment<'a>(
+    kind: crate::contracts::DriverKind,
+    text: Option<&'a str>,
+    clause: &str,
+) -> Result<Option<&'a str>, IdeError> {
+    let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let statements = phpide_sql::split_statements(text, kind.dialect());
+    if statements.len() > 1 || text.trim_end().ends_with(';') {
+        return Err(IdeError::new(
+            Component::Db,
+            "grid.filter",
+            ErrorKind::InvalidInput,
+            format!("the {clause} text must be a single expression, without ;"),
+            format!("remove the ; from the {clause} field"),
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// One page of a table (17.1): server-side `WHERE`, `ORDER BY` and
+/// `LIMIT`/`OFFSET`.
+pub fn table_page(
+    session: &mut dyn DbSession,
+    query: &TableQuery,
+    page: u64,
+    size: u64,
+) -> Result<GridPage, IdeError> {
+    let sql = query.page_sql(session.kind(), page, size)?;
+    match session.execute(&sql, &QueryOptions::default())? {
+        ExecResult::Rows { columns, rows, .. } => Ok(GridPage {
+            columns,
+            rows,
+            offset: page.saturating_mul(size),
+            total: None,
+        }),
+        other => Err(IdeError::new(
+            Component::Db,
+            "grid.page",
+            ErrorKind::InvalidInput,
+            format!("unexpected page result: {other:?}"),
+            "check the table name",
+        )),
+    }
+}
+
+/// `COUNT(*)` of the rows the query shows (Count rows, 17.1).
+pub fn count_rows(session: &mut dyn DbSession, query: &TableQuery) -> Result<u64, IdeError> {
+    let sql = query.count_sql(session.kind())?;
+    let count = match session.execute(&sql, &QueryOptions::default())? {
+        ExecResult::Rows { rows, .. } => rows.first().and_then(|row| row.first()).cloned(),
+        _ => None,
+    };
+    match count {
+        Some(Value::Int(count)) => Ok(count.max(0) as u64),
+        Some(Value::Decimal(text)) | Some(Value::Text(text)) => {
+            text.trim().parse().map_err(|_| count_error(&text))
+        }
+        other => Err(count_error(&format!("{other:?}"))),
+    }
+}
+
+fn count_error(got: &str) -> IdeError {
+    IdeError::new(
+        Component::Db,
+        "grid.count",
+        ErrorKind::Other,
+        format!("the server did not return a count: {got}"),
+        "reload the table",
+    )
+}
+
 fn filter_sql(
     kind: crate::contracts::DriverKind,
     filter: &crate::contracts::GridFilter,
@@ -225,20 +400,7 @@ pub fn export_sql(
         .map(|c| quote_ident(kind, c))
         .collect::<Vec<_>>()
         .join(", ");
-    let literal = |v: &Value| -> String {
-        match v {
-            Value::Null => "NULL".into(),
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Decimal(d) => d.clone(),
-            Value::Bytes(b) => {
-                let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
-                format!("X'{hex}'")
-            }
-            other => format!("'{}'", other.display().replace('\'', "''")),
-        }
-    };
+    let literal = |v: &Value| sql_literal(kind, v);
     rows.iter()
         .map(|row| {
             let vals = row.iter().map(literal).collect::<Vec<_>>().join(", ");
