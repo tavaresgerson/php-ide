@@ -576,6 +576,10 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             current_hunk_rows.insert(start);
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            // `show_rows` counts `item_spacing.y` between rows, but the rows
+            // are painted `row_height` apart: with the spacing, a band at the
+            // bottom of the diff stayed empty and the scroll ran past the end.
+            ui.spacing_mut().item_spacing.y = 0.0;
             scroll.show_rows(ui, row_height, shown.len(), |ui, range| {
                 // Highlight spans for the visible lines of each side.
                 let visible: Vec<Shown> = shown[range.clone()].to_vec();

@@ -114,6 +114,8 @@ Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
 
 ### Changed
 
+- README: rewritten, with screenshots the IDE renders itself from a demo
+  project (`cargo test -p phpide-ui readme_screenshots -- --ignored`).
 - HTTP Client: the response headers are shown in the data grid (select,
   copy as TSV, resize columns).
 - Flatpak: the Terminal opens the user's shell on the host through
@@ -147,6 +149,11 @@ Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
   CI's Flatpak job (tags only) could not build; the network for cargo is
   now a build-arg of the module in the manifest. A local build no longer
   copies `target/`.
+- Completion popup: the rows after the first were laid out to the right of
+  the first, outside the popup, and a list that opened on "Loading…" (and
+  the documentation beside it) stayed 64 px tall.
+- Side-by-side diff: a band at the bottom stayed empty and the scroll went
+  past the end of the file.
 
 ## [Unreleased] — 1.2
 

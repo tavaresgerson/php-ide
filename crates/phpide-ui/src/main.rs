@@ -822,4 +822,7 @@ mod gate_http_runner;
 mod gate_tests;
 
 #[cfg(test)]
+mod gate_readme;
+
+#[cfg(test)]
 mod editor_snapshots;

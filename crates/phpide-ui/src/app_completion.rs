@@ -202,36 +202,45 @@ impl PhpIdeApp {
                         .inner_margin(egui::Margin::same(4))
                         .show(ui, |ui| {
                             ui.set_width(LIST_WIDTH);
-                            if items.is_empty() {
-                                ui.horizontal(|ui| {
-                                    crate::design::components::Spinner::show(ui, 14.0);
-                                    ui.weak("Loading…");
-                                });
-                                return;
-                            }
-                            egui::ScrollArea::vertical()
-                                .id_salt("completion-list")
-                                .max_height(row * VISIBLE_ROWS)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    for (index, item) in items.iter().enumerate() {
-                                        let response =
-                                            completion_row(ui, item, index == selected, &p);
-                                        if index == selected && moved {
-                                            response.scroll_to_me(None);
+                            // The frame inherits `horizontal_top`: without
+                            // this, every row after the first went to its
+                            // right, out of the popup.
+                            ui.vertical(|ui| {
+                                if items.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        crate::design::components::Spinner::show(ui, 14.0);
+                                        ui.weak("Loading…");
+                                    });
+                                    return;
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("completion-list")
+                                    .max_height(row * VISIBLE_ROWS)
+                                    // The popup is as tall as it was last frame
+                                    // ("Loading…"); without a minimum the list
+                                    // never grew past egui's 64 px.
+                                    .min_scrolled_height(row * VISIBLE_ROWS)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (index, item) in items.iter().enumerate() {
+                                            let response =
+                                                completion_row(ui, item, index == selected, &p);
+                                            if index == selected && moved {
+                                                response.scroll_to_me(None);
+                                            }
+                                            if response.clicked() {
+                                                clicked = Some(index);
+                                            }
                                         }
-                                        if response.clicked() {
-                                            clicked = Some(index);
-                                        }
-                                    }
-                                });
-                            if self.completion.loading() {
-                                ui.horizontal(|ui| {
-                                    crate::design::components::Spinner::show(ui, 12.0);
-                                    ui.weak("Updating…");
-                                });
-                            }
+                                    });
+                                if self.completion.loading() {
+                                    ui.horizontal(|ui| {
+                                        crate::design::components::Spinner::show(ui, 12.0);
+                                        ui.weak("Updating…");
+                                    });
+                                }
+                            });
                         });
                     if let Some(item) = items.get(selected) {
                         let doc = item.documentation.clone();
@@ -258,6 +267,7 @@ impl PhpIdeApp {
                                             egui::ScrollArea::vertical()
                                                 .id_salt("completion-documentation")
                                                 .max_height(row * VISIBLE_ROWS)
+                                                .min_scrolled_height(row * VISIBLE_ROWS)
                                                 .show(ui, |ui| {
                                                     crate::markdown::show(ui, &doc, DOC_WIDTH);
                                                 });

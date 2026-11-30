@@ -31,6 +31,11 @@ writes the new image to `target/snapshots/` (set `UPDATE_SNAPSHOTS=1` when
 the change is intended). Review screenshots of each phase, in the three
 themes: `cargo test -p phpide-ui phase8_screenshots -- --ignored`.
 
+The README screenshots (`docs/screenshots/`) are rendered from a demo
+project by `cargo test -p phpide-ui readme_screenshots -- --ignored`. It
+needs PHP, Git and PHPantom; the database screenshot also needs the servers
+of `scripts/db-test-servers.sh` and is skipped without them.
+
 `scripts/baseline.sh` runs all of the above plus the release build and the
 benchmarks, keeps going when a step fails, and writes
 `target/baseline/<timestamp>/summary.md`. Use `--quick` to skip the build and
