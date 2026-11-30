@@ -292,20 +292,7 @@ impl Endpoint {
         params: &[(&str, String)],
         running: Option<&Mutex<Running>>,
     ) -> Result<Response, IdeError> {
-        let address = (self.connect_host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|cause| io_error("clickhouse.connect", cause))?
-            .next()
-            .ok_or_else(|| {
-                error(
-                    "clickhouse.connect",
-                    ErrorKind::Io,
-                    format!("{} has no address", self.connect_host),
-                    "check the host",
-                )
-            })?;
-        let socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-            .map_err(|cause| io_error("clickhouse.connect", cause))?;
+        let socket = self.open()?;
         let _ = socket.set_nodelay(true);
         if let Some(running) = running {
             if let Ok(mut running) = running.lock() {
@@ -434,6 +421,30 @@ impl Endpoint {
         } else {
             vec![("database", self.database.clone())]
         }
+    }
+
+    /// A socket to the server: each address of the name in turn (`localhost`
+    /// can be `::1` first while the server listens on 127.0.0.1 only).
+    fn open(&self) -> Result<TcpStream, IdeError> {
+        let addresses = (self.connect_host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|cause| io_error("clickhouse.connect", cause))?;
+        let mut failure = None;
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                Ok(socket) => return Ok(socket),
+                Err(cause) => failure = Some(cause),
+            }
+        }
+        Err(match failure {
+            Some(cause) => io_error("clickhouse.connect", cause),
+            None => error(
+                "clickhouse.connect",
+                ErrorKind::Io,
+                format!("{} has no address", self.connect_host),
+                "check the host",
+            ),
+        })
     }
 
     /// Runs a statement whose answer is small and returns it as text.

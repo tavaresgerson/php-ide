@@ -251,6 +251,7 @@ up() {
   # locks (as in Azure SQL): the gates read while a transaction is open.
   mssql -Q "ALTER DATABASE phpide SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE" >/dev/null
   wait_for phpide-clickhouse docker exec phpide-clickhouse clickhouse-client --password gate -q 'SELECT 1'
+  wait_for "ClickHouse's HTTPS port" bash -c 'exec 3<>/dev/tcp/127.0.0.1/58443'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
   tools
