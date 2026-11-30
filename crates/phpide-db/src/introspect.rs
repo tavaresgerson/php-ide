@@ -285,6 +285,7 @@ pub fn list_schemas(session: &mut dyn DbSession) -> Result<SchemaList, IdeError>
         DriverKind::PostgreSql => postgres::list(session),
         DriverKind::MySql => mysql::list(session),
         DriverKind::SqlServer => sqlserver::list(session),
+        DriverKind::ClickHouse => clickhouse::list(session),
         DriverKind::Fake => Ok(SchemaList {
             schemas: vec![SchemaEntry {
                 name: "main".into(),
@@ -292,10 +293,9 @@ pub fn list_schemas(session: &mut dyn DbSession) -> Result<SchemaList, IdeError>
             }],
             current: Some("main".into()),
         }),
-        kind @ (DriverKind::Redis
-        | DriverKind::MongoDb
-        | DriverKind::Oracle
-        | DriverKind::ClickHouse) => Err(unsupported("schemas", kind)),
+        kind @ (DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
+            Err(unsupported("schemas", kind))
+        }
     }
 }
 
@@ -321,11 +321,11 @@ fn read(session: &mut dyn DbSession, schema: &str, only: Option<&str>) -> Result
         DriverKind::PostgreSql => postgres::read(session, schema, only),
         DriverKind::MySql => mysql::read(session, schema, only),
         DriverKind::SqlServer => sqlserver::read(session, schema, only),
+        DriverKind::ClickHouse => clickhouse::read(session, schema, only),
         DriverKind::Fake => fake(session, schema, only),
-        kind @ (DriverKind::Redis
-        | DriverKind::MongoDb
-        | DriverKind::Oracle
-        | DriverKind::ClickHouse) => Err(unsupported("schemas", kind)),
+        kind @ (DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
+            Err(unsupported("schemas", kind))
+        }
     }
 }
 
@@ -340,11 +340,11 @@ pub fn ddl(
         DriverKind::PostgreSql => postgres::ddl(session, schema, object),
         DriverKind::MySql => mysql::ddl(session, schema, object),
         DriverKind::SqlServer => sqlserver::ddl(session, schema, object),
-        kind @ (DriverKind::Fake
-        | DriverKind::Redis
-        | DriverKind::MongoDb
-        | DriverKind::Oracle
-        | DriverKind::ClickHouse) => Err(unsupported("DDL", kind)),
+        DriverKind::ClickHouse => clickhouse::ddl(session, schema, object),
+        kind
+        @ (DriverKind::Fake | DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
+            Err(unsupported("DDL", kind))
+        }
     }
 }
 
@@ -526,6 +526,7 @@ fn fake(session: &mut dyn DbSession, schema: &str, only: Option<&str>) -> Result
 }
 
 // The Phase 21 dialects, each in its own file.
+mod clickhouse;
 mod sqlserver;
 
 // ---------------------------------------------------------------------------

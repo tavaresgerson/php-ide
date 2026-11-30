@@ -25,6 +25,7 @@ pub mod tunnel;
 pub mod value;
 
 pub mod drivers {
+    pub mod clickhouse;
     pub mod fake;
     pub mod mysql;
     pub(crate) mod net;

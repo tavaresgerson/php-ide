@@ -1,0 +1,1222 @@
+//! ClickHouse (Phase 21) over its HTTP interface: one HTTP/1.1 request per
+//! statement, on a socket of its own (plain, or rustls with the data
+//! source's TLS settings, [`crate::tls`]), read as it arrives.
+//!
+//! - URL: `clickhouse://user:password@host:8123/database`; `sslmode`
+//!   `require`, `verify-ca` and `verify-full` use HTTPS (port 8443 by
+//!   default), `disable` and `prefer` plain HTTP (HTTPS is another port, so
+//!   there is nothing to fall back from).
+//! - A server-side session (`session_id`) keeps `USE`, `SET` and temporary
+//!   tables between statements, as a connection would. An expired session
+//!   (an hour idle) is replaced by a new one.
+//! - Rows come as `TabSeparatedWithNamesAndTypes`, which keeps bytes and
+//!   gives each column's type; a statement with a `FORMAT` of its own shows
+//!   its output as text lines.
+//! - Cancel closes the socket and kills the query on the server
+//!   (`KILL QUERY`, by its `query_id`).
+//! - No transactions; rows are not edited in place (inserted only).
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use phpide_core::{Component, ErrorKind, IdeError};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
+
+use crate::contracts::*;
+use crate::datasource::percent_encode;
+use crate::drivers::net::NetUrl;
+use crate::tls::{TlsMode, TlsOptions};
+use crate::value::Value;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest the server keeps an idle session (its default limit).
+const SESSION_TIMEOUT: u32 = 3600;
+/// Tries (100 ms apart) while a stopped query still holds the session.
+const SESSION_WAITS: u32 = 100;
+
+pub struct ClickHouseDriver;
+
+impl ClickHouseDriver {
+    pub fn boxed() -> Box<dyn Driver> {
+        Box::new(Self)
+    }
+}
+
+/// Where and how to send requests.
+#[derive(Clone)]
+struct Endpoint {
+    /// The name for TLS.
+    host: String,
+    /// Where the socket goes (`hostaddr` through an SSH tunnel).
+    connect_host: String,
+    port: u16,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    user: String,
+    password: String,
+    database: String,
+}
+
+/// The socket of the request running now, to cancel it.
+#[derive(Default)]
+struct Running {
+    query_id: Option<String>,
+    socket: Option<TcpStream>,
+}
+
+pub struct ClickHouseSession {
+    endpoint: Endpoint,
+    session_id: String,
+    running: Arc<Mutex<Running>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn error(operation: &str, kind: ErrorKind, message: impl Into<String>, action: &str) -> IdeError {
+    IdeError::new(
+        Component::Db,
+        operation.to_string(),
+        kind,
+        message.into(),
+        action.to_string(),
+    )
+}
+
+fn io_error(operation: &str, cause: io::Error) -> IdeError {
+    error(
+        operation,
+        ErrorKind::Io,
+        "the connection to ClickHouse failed",
+        "check host, port and that ClickHouse's HTTP interface is on",
+    )
+    .with_detail(cause.to_string())
+}
+
+fn cancelled_error() -> IdeError {
+    error(
+        "clickhouse.cancel",
+        ErrorKind::Cancelled,
+        "query cancelled by the user",
+        "run the statement again if you still need its result",
+    )
+}
+
+/// `Code: 60. DB::Exception: Table x does not exist. (UNKNOWN_TABLE)`.
+fn server_error(body: &str) -> IdeError {
+    let text = body.trim();
+    let code: Option<u32> = text
+        .strip_prefix("Code: ")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|code| code.trim().parse().ok());
+    let message = text
+        .split_once("DB::Exception: ")
+        .map_or(text, |(_, message)| message);
+    // The first line; the server may add advice below it.
+    let message = message.lines().next().unwrap_or(message);
+    let message = message
+        .split(" (version ")
+        .next()
+        .unwrap_or(message)
+        .trim()
+        .to_string();
+    let kind = match code {
+        // Unknown user, wrong or missing password, failed authentication,
+        // not enough privileges.
+        Some(192 | 193 | 194 | 516 | 497) => ErrorKind::PermissionDenied,
+        _ => ErrorKind::Other,
+    };
+    let action = if kind == ErrorKind::PermissionDenied {
+        "check the data source user and password"
+    } else {
+        "check the SQL"
+    };
+    error("clickhouse.query", kind, message, action).with_detail(text.to_string())
+}
+
+/// The server's error name (`UNKNOWN_TABLE`) is in the error.
+fn has_code(error: &IdeError, name: &str) -> bool {
+    error
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains(&format!("({name})")))
+}
+
+fn next_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "phpide-{prefix}-{}-{nanos:x}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn endpoint(url: &str) -> Result<Endpoint, IdeError> {
+    let (url, tls) = TlsOptions::from_url(url)?;
+    let parts = NetUrl::parse(&url)?;
+    let https = !matches!(tls.mode, TlsMode::Disable | TlsMode::Prefer);
+    let tls = if https {
+        Some(Arc::new(tls.client_config()?))
+    } else {
+        None
+    };
+    Ok(Endpoint {
+        port: parts.port.unwrap_or(if https { 8443 } else { 8123 }),
+        connect_host: parts.connect_host().to_string(),
+        host: parts.host,
+        tls,
+        user: parts.user,
+        password: parts.password,
+        database: parts.database,
+    })
+}
+
+/// The socket of a request: plain or TLS.
+enum Wire {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Wire::Plain(socket) => socket.read(buf),
+            Wire::Tls(stream) => match stream.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+                other => other,
+            },
+        }
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Wire::Plain(socket) => socket.write(buf),
+            Wire::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Wire::Plain(socket) => socket.flush(),
+            Wire::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// The body of a response, undoing `Transfer-Encoding: chunked`.
+struct Body {
+    wire: BufReader<Wire>,
+    chunked: bool,
+    /// Bytes left in this chunk, or of the whole body with a length.
+    left: Option<u64>,
+    done: bool,
+}
+
+impl Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.chunked && self.left.is_none_or(|left| left == 0) {
+            if self.left == Some(0) {
+                // The CRLF after a chunk.
+                let mut end = String::new();
+                self.wire.read_line(&mut end)?;
+            }
+            let mut size = String::new();
+            self.wire.read_line(&mut size)?;
+            let size = u64::from_str_radix(size.trim().split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.left = Some(size);
+        }
+        let want = match self.left {
+            Some(left) => buf.len().min(left as usize),
+            None => buf.len(),
+        };
+        if want == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        let read = self.wire.read(&mut buf[..want])?;
+        if read == 0 {
+            self.done = true;
+        }
+        if let Some(left) = self.left.as_mut() {
+            *left -= read as u64;
+            if !self.chunked && *left == 0 {
+                self.done = true;
+            }
+        }
+        Ok(read)
+    }
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: BufReader<Body>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn text(mut self) -> String {
+        let mut text = String::new();
+        let _ = self.body.read_to_string(&mut text);
+        text
+    }
+}
+
+impl Endpoint {
+    /// Opens the socket (registered in `running` so a cancel can close it)
+    /// and sends `query` with `params`.
+    fn send(
+        &self,
+        query: &str,
+        params: &[(&str, String)],
+        running: Option<&Mutex<Running>>,
+    ) -> Result<Response, IdeError> {
+        let address = (self.connect_host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|cause| io_error("clickhouse.connect", cause))?
+            .next()
+            .ok_or_else(|| {
+                error(
+                    "clickhouse.connect",
+                    ErrorKind::Io,
+                    format!("{} has no address", self.connect_host),
+                    "check the host",
+                )
+            })?;
+        let socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+            .map_err(|cause| io_error("clickhouse.connect", cause))?;
+        let _ = socket.set_nodelay(true);
+        if let Some(running) = running {
+            if let Ok(mut running) = running.lock() {
+                running.socket = socket.try_clone().ok();
+            }
+        }
+        let mut wire = match &self.tls {
+            None => Wire::Plain(socket),
+            Some(config) => {
+                let name = ServerName::try_from(self.host.clone()).map_err(|cause| {
+                    error(
+                        "clickhouse.tls",
+                        ErrorKind::InvalidConfig,
+                        format!("{} is not a valid TLS server name", self.host),
+                        "check the host",
+                    )
+                    .with_detail(cause.to_string())
+                })?;
+                let client = ClientConnection::new(config.clone(), name).map_err(|cause| {
+                    error(
+                        "clickhouse.tls",
+                        ErrorKind::Other,
+                        "TLS setup failed",
+                        "check sslmode and the certificates",
+                    )
+                    .with_detail(cause.to_string())
+                })?;
+                let mut stream = StreamOwned::new(client, socket);
+                while stream.conn.is_handshaking() {
+                    stream.conn.complete_io(&mut stream.sock).map_err(|cause| {
+                        error(
+                            "clickhouse.tls",
+                            ErrorKind::PermissionDenied,
+                            "the TLS connection to ClickHouse failed",
+                            "check sslmode and the server's certificate (sslrootcert)",
+                        )
+                        .with_detail(cause.to_string())
+                    })?;
+                }
+                Wire::Tls(Box::new(stream))
+            }
+        };
+        let mut target = String::from("/?");
+        target.push_str(
+            &params
+                .iter()
+                .map(|(name, value)| format!("{name}={}", percent_encode(value)))
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
+        let host = if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        let head = format!(
+            "POST {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: PHP IDE\r\n\
+             X-ClickHouse-User: {}\r\nX-ClickHouse-Key: {}\r\n\
+             Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            header_safe(&self.user),
+            header_safe(&self.password),
+            query.len()
+        );
+        wire.write_all(head.as_bytes())
+            .and_then(|_| wire.write_all(query.as_bytes()))
+            .and_then(|_| wire.flush())
+            .map_err(|cause| io_error("clickhouse.send", cause))?;
+        let mut wire = BufReader::new(wire);
+        let mut status_line = String::new();
+        wire.read_line(&mut status_line)
+            .map_err(|cause| io_error("clickhouse.read", cause))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                error(
+                    "clickhouse.read",
+                    ErrorKind::InvalidInput,
+                    "the server did not answer in HTTP",
+                    "check that the port is ClickHouse's HTTP port (8123, or 8443 with TLS)",
+                )
+                .with_detail(status_line.clone())
+            })?;
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            let read = wire
+                .read_line(&mut line)
+                .map_err(|cause| io_error("clickhouse.read", cause))?;
+            let line = line.trim_end();
+            if read == 0 || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+        let find = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _): &&(String, String)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        let chunked = find("transfer-encoding").is_some_and(|value| value.contains("chunked"));
+        let length = find("content-length").and_then(|value| value.parse().ok());
+        let body = Body {
+            wire,
+            chunked,
+            left: if chunked { None } else { length },
+            done: !chunked && length == Some(0),
+        };
+        Ok(Response {
+            status,
+            headers,
+            body: BufReader::with_capacity(64 << 10, body),
+        })
+    }
+
+    /// The data source's database for one request (a session's default one
+    /// is set with `USE`).
+    fn database(&self) -> Vec<(&'static str, String)> {
+        if self.database.is_empty() {
+            Vec::new()
+        } else {
+            vec![("database", self.database.clone())]
+        }
+    }
+
+    /// Runs a statement whose answer is small and returns it as text.
+    fn text(&self, query: &str, params: &[(&str, String)]) -> Result<String, IdeError> {
+        let response = self.send(query, params, None)?;
+        let status = response.status;
+        let text = response.text();
+        if status != 200 {
+            return Err(server_error(&text));
+        }
+        Ok(text)
+    }
+}
+
+/// A header value without line breaks (they would end the header).
+fn header_safe(value: &str) -> String {
+    value.replace(['\r', '\n'], "")
+}
+
+impl Driver for ClickHouseDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::ClickHouse
+    }
+
+    fn test(&self, url: &str) -> Result<String, IdeError> {
+        crate::tls::install_provider();
+        let endpoint = endpoint(url)?;
+        let version = endpoint.text("SELECT version()", &endpoint.database())?;
+        Ok(format!("ClickHouse {}", version.trim()))
+    }
+
+    fn connect(&self, url: &str) -> Result<Box<dyn DbSession>, IdeError> {
+        crate::tls::install_provider();
+        let endpoint = endpoint(url)?;
+        let session = ClickHouseSession {
+            endpoint,
+            session_id: next_id("session"),
+            running: Arc::new(Mutex::new(Running::default())),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        session.start()?;
+        Ok(Box::new(session))
+    }
+}
+
+/// `Nullable(T)`, `LowCardinality(T)` → `T`.
+fn base_type(ty: &str) -> &str {
+    let mut ty = ty.trim();
+    loop {
+        let inner = ["Nullable(", "LowCardinality("]
+            .iter()
+            .find_map(|wrapper| ty.strip_prefix(wrapper))
+            .and_then(|rest| rest.strip_suffix(')'));
+        match inner {
+            Some(inner) => ty = inner.trim(),
+            None => return ty,
+        }
+    }
+}
+
+/// A TSV field without its escapes (`\N` is NULL, handled before).
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut bytes = field.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'r') => out.push(b'\r'),
+            Some(b'b') => out.push(0x08),
+            Some(b'f') => out.push(0x0c),
+            Some(b'0') => out.push(0),
+            Some(b'a') => out.push(0x07),
+            Some(b'v') => out.push(0x0b),
+            Some(other) => out.push(other),
+            None => out.push(b'\\'),
+        }
+    }
+    out
+}
+
+/// A field of a column of type `ty` as a [`Value`].
+fn value(field: &[u8], ty: &str) -> Value {
+    if field == b"\\N" {
+        return Value::Null;
+    }
+    let bytes = unescape(field);
+    let text = || String::from_utf8_lossy(&bytes).into_owned();
+    let base = base_type(ty);
+    let name = base.split('(').next().unwrap_or(base);
+    match name {
+        "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" => text()
+            .parse()
+            .map(Value::Int)
+            .unwrap_or_else(|_| Value::Text(text())),
+        "UInt64" | "Int128" | "UInt128" | "Int256" | "UInt256" => match text().parse::<i64>() {
+            Ok(number) => Value::Int(number),
+            Err(_) => Value::Decimal(text()),
+        },
+        "Float32" | "Float64" | "BFloat16" => match text().as_str() {
+            "nan" | "inf" | "-inf" => Value::Text(text()),
+            number => number
+                .parse()
+                .map(Value::Float)
+                .unwrap_or_else(|_| Value::Text(text())),
+        },
+        "Decimal" | "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" => {
+            Value::Decimal(text())
+        }
+        "Bool" => Value::Bool(bytes == b"true" || bytes == b"1"),
+        "Date" | "Date32" => Value::Date(text()),
+        "Time" | "Time64" => Value::Time(text()),
+        "DateTime" | "DateTime64" => Value::Timestamp(text()),
+        "JSON" | "Object" => Value::Json(text()),
+        "String" | "FixedString" => match String::from_utf8(bytes) {
+            Ok(text) => Value::Text(text),
+            Err(invalid) => Value::Bytes(invalid.into_bytes()),
+        },
+        _ => Value::Text(text()),
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Splits a TSV line (without its `\n`) into fields.
+fn fields(line: &[u8]) -> Vec<&[u8]> {
+    line.split(|byte| *byte == b'\t').collect()
+}
+
+fn names(line: &[u8]) -> Vec<String> {
+    fields(line)
+        .into_iter()
+        .map(|field| String::from_utf8_lossy(&unescape(field)).into_owned())
+        .collect()
+}
+
+/// What a statement answered.
+struct Ran {
+    has_rows: bool,
+    handed: u64,
+    /// Rows written (`INSERT`, from the summary header).
+    written: u64,
+    /// The rest was left unread.
+    stopped: bool,
+}
+
+impl ClickHouseSession {
+    fn params(&self, query_id: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut params = vec![
+            ("session_id", self.session_id.clone()),
+            ("session_timeout", SESSION_TIMEOUT.to_string()),
+            (
+                "default_format",
+                "TabSeparatedWithNamesAndTypes".to_string(),
+            ),
+        ];
+        if let Some(id) = query_id {
+            params.push(("query_id", id.to_string()));
+        }
+        params
+    }
+
+    /// Runs `sql`, handing the rows to `sink` a batch at a time.
+    fn run(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<Ran, IdeError> {
+        self.cancelled.store(false, Ordering::SeqCst);
+        let mut renewed = false;
+        let mut waits = 0;
+        loop {
+            match self.run_once(sql, batch, &mut *sink) {
+                // The session expired on the server: a new one, and again.
+                Err(error) if !renewed && has_code(&error, "SESSION_NOT_FOUND") => {
+                    renewed = true;
+                    self.session_id = next_id("session");
+                    self.start()?;
+                }
+                // A query stopped a moment ago still holds the session
+                // while the server winds it down.
+                Err(error) if waits < SESSION_WAITS && has_code(&error, "SESSION_IS_LOCKED") => {
+                    waits += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    if self.cancelled.swap(false, Ordering::SeqCst) {
+                        return Err(cancelled_error());
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Opens the session on the server, in the data source's database.
+    fn start(&self) -> Result<(), IdeError> {
+        let sql = if self.endpoint.database.is_empty() {
+            "SELECT 1".to_string()
+        } else {
+            format!(
+                "USE {}",
+                DriverKind::ClickHouse
+                    .dialect()
+                    .quote_ident(&self.endpoint.database)
+            )
+        };
+        self.endpoint.text(&sql, &self.params(None)).map(|_| ())
+    }
+
+    fn run_once(
+        &mut self,
+        sql: &str,
+        batch: usize,
+        sink: &mut RowSink<'_>,
+    ) -> Result<Ran, IdeError> {
+        let query_id = next_id("query");
+        if let Ok(mut running) = self.running.lock() {
+            running.query_id = Some(query_id.clone());
+        }
+        let result = self.read(sql, &query_id, batch, sink);
+        // Rows left unread: the query still runs on the server.
+        if matches!(&result, Ok(ran) if ran.stopped) {
+            stop(&self.endpoint, &self.running);
+        }
+        if let Ok(mut running) = self.running.lock() {
+            *running = Running::default();
+        }
+        if self.cancelled.swap(false, Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
+        result
+    }
+
+    fn read(
+        &self,
+        sql: &str,
+        query_id: &str,
+        batch: usize,
+        sink: &mut RowSink<'_>,
+    ) -> Result<Ran, IdeError> {
+        let response =
+            self.endpoint
+                .send(sql, &self.params(Some(query_id)), Some(&*self.running))?;
+        if response.status != 200 {
+            return Err(server_error(&response.text()));
+        }
+        let written = response
+            .header("X-ClickHouse-Summary")
+            .and_then(|summary| serde_json::from_str::<serde_json::Value>(summary).ok())
+            .and_then(|summary| {
+                summary
+                    .get("written_rows")
+                    .and_then(|rows| rows.as_str()?.parse().ok())
+            })
+            .unwrap_or(0);
+        let ours = response
+            .header("X-ClickHouse-Format")
+            .is_none_or(|format| format == "TabSeparatedWithNamesAndTypes");
+        let mut body = response.body;
+        let mut line = Vec::new();
+        let mut next_line = |line: &mut Vec<u8>| -> Result<bool, IdeError> {
+            line.clear();
+            let read = body
+                .read_until(b'\n', line)
+                .map_err(|cause| io_error("clickhouse.read", cause))?;
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            Ok(read > 0)
+        };
+        if !next_line(&mut line)? {
+            return Ok(Ran {
+                has_rows: false,
+                handed: 0,
+                written,
+                stopped: false,
+            });
+        }
+        let (columns, types) = if ours {
+            let columns = names(&line);
+            if !next_line(&mut line)? {
+                return Err(server_error("the server sent column names without types"));
+            }
+            (columns, names(&line))
+        } else {
+            (vec!["result".to_string()], vec!["String".to_string()])
+        };
+        let mut chunk: Vec<Vec<Value>> = Vec::new();
+        let mut handed = 0u64;
+        let mut first = !ours;
+        loop {
+            if first {
+                first = false;
+            } else if !next_line(&mut line)? {
+                break;
+            }
+            // An error in the middle of the rows ends the output with the
+            // server's message (newer servers put it between
+            // `__exception__` lines).
+            if line.starts_with(b"__exception__")
+                || (line.starts_with(b"Code: ") && contains(&line, b"DB::Exception"))
+            {
+                let mut message = String::from_utf8_lossy(&line).into_owned();
+                while next_line(&mut line)? {
+                    message.push('\n');
+                    message.push_str(&String::from_utf8_lossy(&line));
+                }
+                let start = message.find("Code: ").unwrap_or(0);
+                let end = message[start..]
+                    .find("__exception__")
+                    .map_or(message.len(), |end| start + end);
+                return Err(server_error(&message[start..end]));
+            }
+            let row = if ours {
+                fields(&line)
+                    .into_iter()
+                    .zip(types.iter())
+                    .map(|(field, ty)| value(field, ty))
+                    .collect()
+            } else {
+                vec![Value::Text(String::from_utf8_lossy(&line).into_owned())]
+            };
+            chunk.push(row);
+            if chunk.len() >= batch {
+                handed += chunk.len() as u64;
+                if !sink(&columns, std::mem::take(&mut chunk)) {
+                    return Ok(Ran {
+                        has_rows: true,
+                        handed,
+                        written,
+                        stopped: true,
+                    });
+                }
+            }
+        }
+        if !chunk.is_empty() || handed == 0 {
+            handed += chunk.len() as u64;
+            sink(&columns, chunk);
+        }
+        Ok(Ran {
+            has_rows: true,
+            handed,
+            written,
+            stopped: false,
+        })
+    }
+}
+
+/// Stops the query left running: the socket is closed and the server told
+/// to kill it (without the session, which the query holds).
+fn stop(endpoint: &Endpoint, running: &Mutex<Running>) {
+    let (query_id, socket) = match running.lock() {
+        Ok(mut running) => (running.query_id.clone(), running.socket.take()),
+        Err(_) => return,
+    };
+    if let Some(socket) = socket {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    if let Some(id) = query_id {
+        let _ = endpoint.text(
+            &format!(
+                "KILL QUERY WHERE query_id = '{}' ASYNC",
+                id.replace('\'', "")
+            ),
+            &[],
+        );
+    }
+}
+
+fn unsupported(what: &str) -> IdeError {
+    error(
+        "clickhouse.edit",
+        ErrorKind::InvalidInput,
+        format!("ClickHouse {what}"),
+        "change the rows with ALTER TABLE … UPDATE/DELETE in a console",
+    )
+}
+
+impl DbSession for ClickHouseSession {
+    fn kind(&self) -> DriverKind {
+        DriverKind::ClickHouse
+    }
+
+    fn schema(&mut self) -> Result<SchemaMeta, IdeError> {
+        let read = self.execute(
+            "SELECT table, name, type, is_in_primary_key FROM system.columns \
+             WHERE database = currentDatabase() ORDER BY table, position",
+            &QueryOptions::default(),
+        )?;
+        let ExecResult::Rows { rows, .. } = read else {
+            return Ok(SchemaMeta::default());
+        };
+        let mut tables: Vec<TableMeta> = Vec::new();
+        for row in rows {
+            let text = |index: usize| row.get(index).map(Value::display).unwrap_or_default();
+            if tables.last().is_none_or(|table| table.name != text(0)) {
+                tables.push(TableMeta {
+                    name: text(0),
+                    kind: "table".into(),
+                    columns: Vec::new(),
+                });
+            }
+            if let Some(table) = tables.last_mut() {
+                let ty = text(2);
+                table.columns.push(ColumnMeta {
+                    name: text(1),
+                    nullable: ty.starts_with("Nullable("),
+                    type_name: ty,
+                    primary_key: false,
+                });
+            }
+        }
+        Ok(SchemaMeta {
+            tables,
+            partial_errors: Vec::new(),
+        })
+    }
+
+    fn execute(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut columns: Vec<String> = Vec::new();
+        let mut complete = true;
+        let max = opts.max_rows;
+        let ran = {
+            let mut sink = |names: &[String], chunk: Vec<Vec<Value>>| {
+                if columns.is_empty() {
+                    columns = names.to_vec();
+                }
+                for row in chunk {
+                    if max.is_some_and(|max| rows.len() as u64 >= max) {
+                        complete = false;
+                        return false;
+                    }
+                    rows.push(row);
+                }
+                true
+            };
+            let batch = max.map_or(1000, |max| (max as usize).clamp(1, 1000));
+            self.run(sql, batch, &mut sink)?
+        };
+        if !ran.has_rows {
+            return Ok(ExecResult::Affected {
+                count: ran.written,
+                message: "ok".into(),
+            });
+        }
+        let total = (opts.limit.is_none() && complete).then_some(rows.len() as u64);
+        Ok(ExecResult::Rows {
+            columns,
+            rows,
+            total,
+        })
+    }
+
+    fn cancel(&self) {
+        if let Some(cancel) = self.cancellation_callback() {
+            cancel();
+        }
+    }
+
+    fn cancellation_callback(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let endpoint = self.endpoint.clone();
+        let running = self.running.clone();
+        let cancelled = self.cancelled.clone();
+        Some(Arc::new(move || {
+            cancelled.store(true, Ordering::SeqCst);
+            let endpoint = endpoint.clone();
+            let running = running.clone();
+            std::thread::spawn(move || stop(&endpoint, &running));
+        }))
+    }
+
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    fn begin(&mut self) -> Result<(), IdeError> {
+        Err(error(
+            "clickhouse.begin",
+            ErrorKind::InvalidInput,
+            "ClickHouse has no transactions",
+            "use auto-commit: each statement takes effect on its own",
+        ))
+    }
+
+    fn commit(&mut self) -> Result<(), IdeError> {
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), IdeError> {
+        Ok(())
+    }
+
+    fn update_row(&mut self, _: &RowUpdate) -> Result<u64, IdeError> {
+        Err(unsupported("rows are not updated one by one"))
+    }
+
+    fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
+        let table = crate::grid::qualified(self.kind(), insert.schema.as_deref(), &insert.table);
+        let columns = insert
+            .values
+            .iter()
+            .map(|(column, _)| crate::grid::quote_ident(self.kind(), column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let values = insert
+            .values
+            .iter()
+            .map(|(_, value)| crate::grid::sql_literal(self.kind(), value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.execute(
+            &format!("INSERT INTO {table} ({columns}) VALUES ({values})"),
+            &QueryOptions::default(),
+        )? {
+            ExecResult::Affected { count, .. } => Ok(count.max(1)),
+            ExecResult::Rows { .. } => Ok(1),
+        }
+    }
+
+    fn delete_row(&mut self, _: &RowDelete) -> Result<u64, IdeError> {
+        Err(unsupported("rows are not deleted one by one"))
+    }
+
+    fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
+        let ran = self.run(sql, batch.max(1), sink)?;
+        if !ran.has_rows {
+            return Err(not_a_query());
+        }
+        Ok(ran.handed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsv_fields_and_types() {
+        assert_eq!(value(b"\\N", "Nullable(String)"), Value::Null);
+        assert_eq!(
+            value(b"a\\tb\\nc\\\\", "String"),
+            Value::Text("a\tb\nc\\".into())
+        );
+        assert_eq!(value(b"\xff\\0", "String"), Value::Bytes(vec![0xff, 0]));
+        assert_eq!(
+            value(b"42", "LowCardinality(Nullable(Int32))"),
+            Value::Int(42)
+        );
+        assert_eq!(
+            value(b"18446744073709551615", "UInt64"),
+            Value::Decimal("18446744073709551615".into())
+        );
+        assert_eq!(
+            value(b"12.50", "Decimal(10, 2)"),
+            Value::Decimal("12.50".into())
+        );
+        assert_eq!(value(b"true", "Bool"), Value::Bool(true));
+        assert_eq!(value(b"1.5", "Float64"), Value::Float(1.5));
+        assert_eq!(value(b"nan", "Float64"), Value::Text("nan".into()));
+        assert_eq!(
+            value(b"2024-02-29", "Date32"),
+            Value::Date("2024-02-29".into())
+        );
+        assert_eq!(
+            value(b"2024-01-01 10:00:00.500", "DateTime64(3)"),
+            Value::Timestamp("2024-01-01 10:00:00.500".into())
+        );
+        assert_eq!(value(b"[1,2]", "Array(UInt8)"), Value::Text("[1,2]".into()));
+    }
+
+    #[test]
+    fn server_errors_are_read() {
+        let error = server_error(
+            "Code: 60. DB::Exception: Table phpide.nope does not exist. (UNKNOWN_TABLE) \
+             (version 25.8.1.1 (official build))\n",
+        );
+        assert_eq!(error.kind, ErrorKind::Other);
+        assert_eq!(
+            error.message,
+            "Table phpide.nope does not exist. (UNKNOWN_TABLE)"
+        );
+        let denied = server_error(
+            "Code: 194. DB::Exception: default: Authentication failed: password is incorrect, \
+             or there is no user with such name.\n\nIf you use ClickHouse Cloud, …\n",
+        );
+        assert_eq!(denied.kind, ErrorKind::PermissionDenied);
+        assert_eq!(
+            denied.message,
+            "default: Authentication failed: password is incorrect, or there is no user with such name."
+        );
+    }
+
+    #[test]
+    fn https_follows_sslmode() {
+        let plain = endpoint("clickhouse://u:p@h/db").unwrap();
+        assert!(plain.tls.is_none());
+        assert_eq!(plain.port, 8123);
+        let secure = endpoint("clickhouse://u:p@h/db?sslmode=require").unwrap();
+        assert!(secure.tls.is_some());
+        assert_eq!(secure.port, 8443);
+    }
+
+    fn server(what: &str) -> Option<String> {
+        match std::env::var("PHPIDE_TEST_CLICKHOUSE_URL") {
+            Ok(url) => Some(url),
+            Err(_) => {
+                eprintln!("BLOCKED: PHPIDE_TEST_CLICKHOUSE_URL missing; {what} not checked");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn real_clickhouse_tls_when_configured() {
+        let (Ok(url), Ok(ca)) = (
+            std::env::var("PHPIDE_TEST_CLICKHOUSE_TLS_URL"),
+            std::env::var("PHPIDE_TEST_TLS_CA"),
+        ) else {
+            eprintln!("BLOCKED: PHPIDE_TEST_CLICKHOUSE_TLS_URL missing; ClickHouse over HTTPS not checked");
+            return;
+        };
+        let driver = ClickHouseDriver;
+        let verified = format!("{url}?sslmode=verify-full&sslrootcert={ca}");
+        assert!(driver.test(&verified).unwrap().starts_with("ClickHouse "));
+        let mut s = driver.connect(&verified).unwrap();
+        let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT 'secure'") else {
+            panic!("rows")
+        };
+        assert_eq!(rows[0][0], Value::Text("secure".into()));
+        // The test CA is not among the system's: an unknown issuer.
+        let error = driver
+            .test(&format!("{url}?sslmode=verify-full"))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::PermissionDenied, "{error:?}");
+        assert!(driver.test(&format!("{url}?sslmode=require")).is_ok());
+        // Plain HTTP to the HTTPS port.
+        assert!(driver.test(&format!("{url}?sslmode=disable")).is_err());
+    }
+
+    fn run(session: &mut Box<dyn DbSession>, sql: &str) -> ExecResult {
+        session
+            .execute(sql, &QueryOptions::default())
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    }
+
+    #[test]
+    fn real_clickhouse_contract_when_configured() {
+        let Some(url) = server("the ClickHouse driver") else {
+            return;
+        };
+        let driver = ClickHouseDriver;
+        let wrong = url.replacen("default:gate@", "default:wrong@", 1);
+        assert_eq!(
+            driver.test(&wrong).unwrap_err().kind,
+            ErrorKind::PermissionDenied
+        );
+        let version = driver.test(&url).unwrap();
+        assert!(version.starts_with("ClickHouse 25."), "{version}");
+        let mut s = driver.connect(&url).unwrap();
+        run(&mut s, "DROP TABLE IF EXISTS phpide_gate");
+        run(
+            &mut s,
+            "CREATE TABLE phpide_gate (id UInt32, name Nullable(String), amount Decimal(20, 4), \
+             at DateTime64(3), day Date, ok Bool, tags Array(String), big UInt64) \
+             ENGINE = MergeTree ORDER BY id",
+        );
+        let ExecResult::Affected { count, .. } = run(
+            &mut s,
+            "INSERT INTO phpide_gate VALUES (1, 'ação\\ttab', 12.34, '2024-01-01 10:00:00.500', \
+             '2024-02-29', true, ['a', 'b'], 18446744073709551615), \
+             (2, NULL, 0, '2024-01-02 00:00:00', '2024-03-01', false, [], 1)",
+        ) else {
+            panic!("insert")
+        };
+        assert_eq!(count, 2);
+        let ExecResult::Rows {
+            columns,
+            rows,
+            total,
+        } = run(&mut s, "SELECT * FROM phpide_gate ORDER BY id")
+        else {
+            panic!("rows")
+        };
+        assert_eq!(
+            columns,
+            ["id", "name", "amount", "at", "day", "ok", "tags", "big"]
+        );
+        assert_eq!(total, Some(2));
+        assert_eq!(rows[0][0], Value::Int(1));
+        assert_eq!(rows[0][1], Value::Text("ação\ttab".into()));
+        assert_eq!(rows[0][2], Value::Decimal("12.34".into()));
+        assert_eq!(
+            rows[0][3],
+            Value::Timestamp("2024-01-01 10:00:00.500".into())
+        );
+        assert_eq!(rows[0][4], Value::Date("2024-02-29".into()));
+        assert_eq!(rows[0][5], Value::Bool(true));
+        assert_eq!(rows[0][6], Value::Text("['a','b']".into()));
+        assert_eq!(rows[0][7], Value::Decimal("18446744073709551615".into()));
+        assert_eq!(rows[1][1], Value::Null);
+
+        // The session keeps USE and SET, as a connection would.
+        run(&mut s, "CREATE DATABASE IF NOT EXISTS phpide_other");
+        run(&mut s, "USE phpide_other");
+        let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT currentDatabase()") else {
+            panic!("database")
+        };
+        assert_eq!(rows[0][0], Value::Text("phpide_other".into()));
+        run(&mut s, "USE phpide");
+        run(&mut s, "DROP DATABASE phpide_other");
+
+        // A statement with its own FORMAT shows its output as lines.
+        let ExecResult::Rows { columns, rows, .. } = run(
+            &mut s,
+            "SELECT id, name FROM phpide_gate ORDER BY id FORMAT CSV",
+        ) else {
+            panic!("csv")
+        };
+        assert_eq!(columns, ["result"]);
+        assert_eq!(rows[0][0], Value::Text("1,\"ação\ttab\"".into()));
+
+        // Inserts from the data editor; no transactions or in-place edits.
+        let insert = RowInsert {
+            schema: Some("phpide".into()),
+            table: "phpide_gate".into(),
+            values: vec![
+                ("id".into(), Value::Int(3)),
+                ("name".into(), Value::Text("it's".into())),
+                ("amount".into(), Value::Decimal("1.5".into())),
+            ],
+        };
+        assert_eq!(s.insert_row(&insert).unwrap(), 1);
+        assert!(s.begin().is_err());
+        assert!(!s.in_transaction());
+
+        // A result cut at max_rows; then cancel of a long query.
+        let big = "SELECT number FROM system.numbers LIMIT 10000000";
+        let ExecResult::Rows { rows, total, .. } = s
+            .execute(
+                big,
+                &QueryOptions {
+                    max_rows: Some(10),
+                    ..QueryOptions::default()
+                },
+            )
+            .unwrap()
+        else {
+            panic!("rows")
+        };
+        assert_eq!((rows.len(), total), (10, None));
+        let interrupt = s.cancellation_callback().unwrap();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                s.execute(
+                    "SELECT sleepEachRow(0.5) FROM numbers(60) SETTINGS max_block_size = 1",
+                    &QueryOptions::default(),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            interrupt();
+            worker.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT 1") else {
+            panic!("after cancel")
+        };
+        assert_eq!(rows[0][0], Value::Int(1));
+        let mut seen = 0;
+        let handed = s
+            .stream(big, 1000, &mut |_, chunk| {
+                seen += chunk.len();
+                seen < 3000
+            })
+            .unwrap();
+        assert_eq!((seen, handed), (3000, 3000));
+        let error = s
+            .execute("SELECT * FROM phpide_nope", &QueryOptions::default())
+            .unwrap_err();
+        assert!(error.message.contains("UNKNOWN_TABLE"), "{error:?}");
+        run(&mut s, "DROP TABLE phpide_gate");
+    }
+}

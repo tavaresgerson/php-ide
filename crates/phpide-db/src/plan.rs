@@ -708,7 +708,8 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
             Ok(plan)
         }
         DriverKind::SqlServer => sqlserver_plan(session, body, analyze),
-        DriverKind::Oracle | DriverKind::ClickHouse => Err(plan_error(
+        DriverKind::ClickHouse => clickhouse_plan(session, body, analyze),
+        DriverKind::Oracle => Err(plan_error(
             "plans are not read for this database yet".to_string(),
         )),
         DriverKind::Redis | DriverKind::MongoDb => {
@@ -734,8 +735,6 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
     }
 }
 
-/// The plan of `sql`. With `analyze` the statement runs, inside a
-/// transaction (or a savepoint) that is rolled back.
 // ---------------------------------------------------------------------------
 // SQL Server: the XML showplan.
 
@@ -941,10 +940,111 @@ pub fn parse_sqlserver(raw: &str) -> Result<Plan, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// ClickHouse: `EXPLAIN json = 1` gives the steps of the plan with the
+// indexes each read uses; no costs, and no times per step.
+
+fn clickhouse_node(node: &Json) -> PlanNode {
+    let mut operation = node["Node Type"].as_str().unwrap_or("?").to_string();
+    if let Some(description) = node["Description"].as_str().filter(|text| !text.is_empty()) {
+        operation.push_str(&format!(" ({description})"));
+    }
+    let details = node["Indexes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|index| {
+            let mut parts = Vec::new();
+            if let Some(name) = index["Name"].as_str() {
+                parts.push(name.to_string());
+            }
+            if let Some(keys) = text(&index["Keys"]) {
+                parts.push(format!("keys {keys}"));
+            }
+            if let Some(condition) = index["Condition"].as_str() {
+                parts.push(format!("condition {condition}"));
+            }
+            for (label, selected, initial) in [
+                ("parts", "Selected Parts", "Initial Parts"),
+                ("granules", "Selected Granules", "Initial Granules"),
+            ] {
+                if let (Some(selected), Some(initial)) =
+                    (number(&index[selected]), number(&index[initial]))
+                {
+                    parts.push(format!("{label} {selected}/{initial}"));
+                }
+            }
+            (
+                index["Type"].as_str().unwrap_or("Index").to_string(),
+                parts.join("; "),
+            )
+        })
+        .collect();
+    PlanNode {
+        operation,
+        details,
+        children: node["Plans"]
+            .as_array()
+            .map(|plans| plans.iter().map(clickhouse_node).collect())
+            .unwrap_or_default(),
+        ..PlanNode::default()
+    }
+}
+
+/// ClickHouse's `EXPLAIN json = 1` answer.
+pub fn parse_clickhouse(raw: &str) -> Result<Plan, String> {
+    let json: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let top = json.get(0).unwrap_or(&json);
+    let plan = top.get("Plan").ok_or("no plan in the answer")?;
+    Ok(Plan {
+        root: clickhouse_node(plan),
+        raw: raw.to_string(),
+        ..Plan::default()
+    })
+}
+
+/// With `analyze` a statement that only reads runs and is timed as a
+/// whole; anything else is not run, as there is no transaction to undo it.
+fn clickhouse_plan(
+    session: &mut dyn DbSession,
+    body: &str,
+    analyze: bool,
+) -> Result<Plan, IdeError> {
+    let raw = first_text(
+        session,
+        &format!("EXPLAIN json = 1, description = 1, indexes = 1 {body}"),
+    )?;
+    let mut plan = parse_clickhouse(&raw).map_err(plan_error)?;
+    if !analyze {
+        return Ok(plan);
+    }
+    if !phpide_sql::analysis::is_read_only(body, phpide_sql::Dialect::ClickHouse) {
+        plan.note = Some(
+            "ClickHouse has no transaction to undo this statement: estimated plan, nothing ran"
+                .into(),
+        );
+        return Ok(plan);
+    }
+    let started = std::time::Instant::now();
+    let result = session.execute(body, &QueryOptions::default())?;
+    plan.analyzed = true;
+    plan.execution_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+    plan.root.actual_rows = Some(match result {
+        ExecResult::Rows { rows, .. } => rows.len() as f64,
+        ExecResult::Affected { count, .. } => count as f64,
+    });
+    plan.note = Some("ClickHouse gives no times per step: the time is the whole query's".into());
+    Ok(plan)
+}
+
+/// The plan of `sql`. With `analyze` the statement runs, inside a
+/// transaction (or a savepoint) that is rolled back.
 pub fn explain(session: &mut dyn DbSession, sql: &str, analyze: bool) -> Result<Plan, IdeError> {
     let body = sql.trim().trim_end_matches(';').trim_end();
-    if !analyze {
-        return plan_for(session, body, false);
+    // ClickHouse has no transactions: it analyzes only what reads
+    // (clickhouse_plan).
+    if !analyze || session.kind() == DriverKind::ClickHouse {
+        return plan_for(session, body, analyze);
     }
     let own = !session.in_transaction();
     let kind = session.kind();
@@ -1008,6 +1108,47 @@ mod tests {
             {"Node Type": "Index Scan", "Index Name": "px_c_pkey", "Relation Name": "px_c", "Alias": "c",
              "Total Cost": 0.3, "Plan Rows": 1, "Actual Total Time": 0.001, "Actual Rows": 1, "Actual Loops": 490}]}]},
         "Planning Time": 1.012, "Execution Time": 0.7}]"#;
+
+    #[test]
+    fn clickhouse_plans_become_trees() {
+        let raw = r#"[{"Plan": {"Node Type": "Expression", "Description": "(Project names + Projection)",
+          "Plans": [{"Node Type": "Aggregating", "Plans": [{"Node Type": "ReadFromMergeTree",
+            "Description": "phpide.events", "Indexes": [
+              {"Type": "PrimaryKey", "Keys": ["toDate(at)", "id"], "Condition": "true",
+               "Initial Parts": 2, "Selected Parts": 2, "Initial Granules": 9, "Selected Granules": 4},
+              {"Type": "Skip", "Name": "kind_idx", "Description": "set GRANULARITY 4",
+               "Initial Parts": 2, "Selected Parts": 1, "Initial Granules": 4, "Selected Granules": 1}]}]}]}}]"#;
+        let plan = parse_clickhouse(raw).unwrap();
+        assert!(!plan.analyzed);
+        let nodes: Vec<(usize, &str)> = plan
+            .root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "Expression ((Project names + Projection))"),
+                (1, "Aggregating"),
+                (2, "ReadFromMergeTree (phpide.events)"),
+            ]
+        );
+        let read = &plan.root.children[0].children[0];
+        assert_eq!(
+            read.details,
+            [
+                (
+                    "PrimaryKey".to_string(),
+                    "keys toDate(at), id; condition true; parts 2/2; granules 4/9".to_string()
+                ),
+                (
+                    "Skip".to_string(),
+                    "kind_idx; parts 1/2; granules 1/4".to_string()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn postgres_plans_become_trees() {

@@ -20,7 +20,7 @@
 #                  (a client certificate is required)
 #   phpide-mssql   SQL Server 2022, sa/Gate-Pass1, the test certificate
 #                  (encryption optional)          127.0.0.1:51433
-#   phpide-clickhouse ClickHouse 25.8, default/gate 127.0.0.1:58123 (HTTP)
+#   phpide-clickhouse ClickHouse 25.8, default/gate 127.0.0.1:58123 (HTTP), localhost:58443 (HTTPS)
 #
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
@@ -61,6 +61,7 @@ export PHPIDE_TEST_MONGO_TLS_URL=mongodb://localhost:57018/phpide
 export PHPIDE_TEST_SQLSERVER_URL=sqlserver://sa:$MSSQL_PASSWORD@127.0.0.1:51433/phpide
 export PHPIDE_TEST_SQLSERVER_TLS_URL=sqlserver://sa:$MSSQL_PASSWORD@localhost:51433/phpide
 export PHPIDE_TEST_CLICKHOUSE_URL=clickhouse://default:gate@127.0.0.1:58123/phpide
+export PHPIDE_TEST_CLICKHOUSE_TLS_URL=clickhouse://default:gate@localhost:58443/phpide
 export PHPIDE_TEST_PG_TOOLS=$DIR/tools/postgresql
 export PHPIDE_TEST_MYSQL_TOOLS=$DIR/tools/mysql
 export PHPIDE_TEST_MARIADB_TOOLS=$DIR/tools/mariadb
@@ -141,6 +142,23 @@ mssql_files() {
     > "$DIR/mssql.conf"
 }
 
+# ClickHouse's HTTPS port, with the test certificate.
+clickhouse_files() {
+  cat > "$DIR/clickhouse-tls.xml" <<'XML'
+<clickhouse>
+  <https_port>8443</https_port>
+  <openSSL>
+    <server>
+      <certificateFile>/certs/server.crt</certificateFile>
+      <privateKeyFile>/certs/server.key</privateKeyFile>
+      <verificationMode>none</verificationMode>
+      <loadDefaultCAFile>false</loadDefaultCAFile>
+    </server>
+  </openSSL>
+</clickhouse>
+XML
+}
+
 mssql() {
   docker exec phpide-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_PASSWORD" -C "$@"
 }
@@ -195,9 +213,12 @@ up() {
   start phpide-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD" -e MSSQL_PID=Developer \
     -p 127.0.0.1:51433:1433 -v "$DIR:/certs:ro" -v "$DIR/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
     "$MSSQL_IMAGE"
+  clickhouse_files
   start phpide-clickhouse -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=gate \
     -e CLICKHOUSE_DB=phpide -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
-    --ulimit nofile=262144:262144 -p 127.0.0.1:58123:8123 "$CLICKHOUSE_IMAGE"
+    --ulimit nofile=262144:262144 -p 127.0.0.1:58123:8123 -p 127.0.0.1:58443:8443 \
+    -v "$DIR:/certs:ro" -v "$DIR/clickhouse-tls.xml:/etc/clickhouse-server/config.d/phpide-tls.xml:ro" \
+    "$CLICKHOUSE_IMAGE"
   wait_for phpide-pg docker exec phpide-pg pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-pg-tls docker exec phpide-pg-tls pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-mysql docker exec phpide-mysql mysql -uroot -h 127.0.0.1 -e 'SELECT 1'
