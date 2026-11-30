@@ -248,6 +248,8 @@ pub struct Trigger {
 pub enum RoutineKind {
     Function,
     Procedure,
+    /// An Oracle package (its specification and body).
+    Package,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +288,7 @@ pub fn list_schemas(session: &mut dyn DbSession) -> Result<SchemaList, IdeError>
         DriverKind::MySql => mysql::list(session),
         DriverKind::SqlServer => sqlserver::list(session),
         DriverKind::ClickHouse => clickhouse::list(session),
+        DriverKind::Oracle => oracle::list(session),
         DriverKind::Fake => Ok(SchemaList {
             schemas: vec![SchemaEntry {
                 name: "main".into(),
@@ -293,9 +296,7 @@ pub fn list_schemas(session: &mut dyn DbSession) -> Result<SchemaList, IdeError>
             }],
             current: Some("main".into()),
         }),
-        kind @ (DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
-            Err(unsupported("schemas", kind))
-        }
+        kind @ (DriverKind::Redis | DriverKind::MongoDb) => Err(unsupported("schemas", kind)),
     }
 }
 
@@ -322,10 +323,9 @@ fn read(session: &mut dyn DbSession, schema: &str, only: Option<&str>) -> Result
         DriverKind::MySql => mysql::read(session, schema, only),
         DriverKind::SqlServer => sqlserver::read(session, schema, only),
         DriverKind::ClickHouse => clickhouse::read(session, schema, only),
+        DriverKind::Oracle => oracle::read(session, schema, only),
         DriverKind::Fake => fake(session, schema, only),
-        kind @ (DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
-            Err(unsupported("schemas", kind))
-        }
+        kind @ (DriverKind::Redis | DriverKind::MongoDb) => Err(unsupported("schemas", kind)),
     }
 }
 
@@ -341,8 +341,8 @@ pub fn ddl(
         DriverKind::MySql => mysql::ddl(session, schema, object),
         DriverKind::SqlServer => sqlserver::ddl(session, schema, object),
         DriverKind::ClickHouse => clickhouse::ddl(session, schema, object),
-        kind
-        @ (DriverKind::Fake | DriverKind::Redis | DriverKind::MongoDb | DriverKind::Oracle) => {
+        DriverKind::Oracle => oracle::ddl(session, schema, object),
+        kind @ (DriverKind::Fake | DriverKind::Redis | DriverKind::MongoDb) => {
             Err(unsupported("DDL", kind))
         }
     }
@@ -527,6 +527,7 @@ fn fake(session: &mut dyn DbSession, schema: &str, only: Option<&str>) -> Result
 
 // The Phase 21 dialects, each in its own file.
 mod clickhouse;
+mod oracle;
 mod sqlserver;
 
 // ---------------------------------------------------------------------------
@@ -1862,6 +1863,7 @@ mod mysql {
                 let what = match kind {
                     RoutineKind::Function => "FUNCTION",
                     RoutineKind::Procedure => "PROCEDURE",
+                    RoutineKind::Package => return Err(unsupported("packages", KIND)),
                 };
                 show(session, schema, what, name, 2)
             }

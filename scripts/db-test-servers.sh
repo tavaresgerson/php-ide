@@ -4,6 +4,7 @@
 #   scripts/db-test-servers.sh up     # start (or reuse) them; prints the env
 #   scripts/db-test-servers.sh env    # print the env only
 #   scripts/db-test-servers.sh down   # remove the containers
+#   scripts/db-test-servers.sh oracle # Oracle, apart (a large image)
 #
 #   eval "$(scripts/db-test-servers.sh up)" && cargo test -p phpide-db
 #
@@ -21,6 +22,17 @@
 #   phpide-mssql   SQL Server 2022, sa/Gate-Pass1, the test certificate
 #                  (encryption optional)          127.0.0.1:51433
 #   phpide-clickhouse ClickHouse 25.8, default/gate 127.0.0.1:58123 (HTTP), localhost:58443 (HTTPS)
+#
+# and, with `oracle`, only:
+#   phpide-oracle  Oracle Database 23ai Free, phpide/gate in FREEPDB1
+#                                                  127.0.0.1:51521
+#   with the image phpide-oracle-client (Ubuntu with Oracle Instant Client)
+#   that scripts/oracle-test-runner.sh runs the tests in, so the client
+#   library is never installed on this machine:
+#
+#   eval "$(scripts/db-test-servers.sh oracle)"
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=scripts/oracle-test-runner.sh \
+#     cargo test -p phpide-db oracle
 #
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
@@ -45,6 +57,8 @@ MONGO_IMAGE=mongo:7
 MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2022-latest
 CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:25.8
 MSSQL_PASSWORD=Gate-Pass1
+ORACLE_IMAGE=gvenzl/oracle-free:23-slim-faststart
+ORACLE_CLIENT_IMAGE=ghcr.io/oracle/oraclelinux9-instantclient:23
 
 env_lines() {
   cat <<EOF
@@ -240,14 +254,39 @@ up() {
   env_lines
 }
 
+# The Oracle Client libraries from Oracle's image, on the Ubuntu the tests
+# are built on (scripts/oracle-test-runner.sh).
+oracle_client() {
+  docker build -q -t phpide-oracle-client - >/dev/null <<EOF
+FROM ubuntu:24.04
+COPY --from=$ORACLE_CLIENT_IMAGE /usr/lib/oracle/23/client64/lib /opt/oracle
+COPY --from=$ORACLE_CLIENT_IMAGE /usr/lib64/libaio.so.1.0.1 /opt/oracle/libaio.so.1
+ENV LD_LIBRARY_PATH=/opt/oracle
+EOF
+}
+
+oracle() {
+  start phpide-oracle -e ORACLE_PASSWORD=gate -e APP_USER=phpide -e APP_USER_PASSWORD=gate \
+    -p 127.0.0.1:51521:1521 "$ORACLE_IMAGE"
+  wait_for phpide-oracle docker exec phpide-oracle healthcheck.sh
+  # The V$ views for actual plans; materialized views.
+  docker exec -i phpide-oracle sqlplus -s -L system/gate@FREEPDB1 >/dev/null <<'SQL'
+GRANT SELECT_CATALOG_ROLE, CREATE MATERIALIZED VIEW TO phpide;
+EXIT
+SQL
+  oracle_client
+  echo "export PHPIDE_TEST_ORACLE_URL=oracle://phpide:gate@127.0.0.1:51521/FREEPDB1"
+}
+
 down() {
   docker rm -f phpide-pg phpide-pg-tls phpide-mysql phpide-mariadb phpide-redis phpide-mongo \
-    phpide-redis-tls phpide-mongo-tls phpide-mssql phpide-clickhouse >/dev/null 2>&1 || true
+    phpide-redis-tls phpide-mongo-tls phpide-mssql phpide-clickhouse phpide-oracle >/dev/null 2>&1 || true
 }
 
 case "${1:-up}" in
   up) up ;;
   env) mkdir -p "$DIR"; tools; env_lines ;;
   down) down ;;
-  *) echo "usage: $0 [up|env|down]" >&2; exit 2 ;;
+  oracle) oracle ;;
+  *) echo "usage: $0 [up|env|down|oracle]" >&2; exit 2 ;;
 esac

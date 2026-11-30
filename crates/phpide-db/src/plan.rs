@@ -709,9 +709,7 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
         }
         DriverKind::SqlServer => sqlserver_plan(session, body, analyze),
         DriverKind::ClickHouse => clickhouse_plan(session, body, analyze),
-        DriverKind::Oracle => Err(plan_error(
-            "plans are not read for this database yet".to_string(),
-        )),
+        DriverKind::Oracle => oracle_plan(session, body, analyze),
         DriverKind::Redis | DriverKind::MongoDb => {
             Err(plan_error("this database has no SQL plans".to_string()))
         }
@@ -1037,6 +1035,206 @@ fn clickhouse_plan(
     Ok(plan)
 }
 
+// ---------------------------------------------------------------------------
+// Oracle: EXPLAIN PLAN into PLAN_TABLE gives the estimated plan. Analyzed,
+// the statement runs with STATISTICS_LEVEL = ALL and the actual rows and
+// times of each step come from V$SQL_PLAN_STATISTICS_ALL, which needs read
+// access to the V$ views (SELECT_CATALOG_ROLE); without it, the whole
+// statement's time.
+
+/// The columns of a step, in PLAN_TABLE and V$SQL_PLAN_STATISTICS_ALL.
+const ORACLE_STEP: &str = "id, parent_id, operation, options, object_name, cost, cardinality, \
+                           bytes, access_predicates, filter_predicates";
+
+fn value_number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Int(number) => Some(*number as f64),
+        Value::Float(number) => Some(*number),
+        Value::Decimal(text) | Value::Text(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn value_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Null => None,
+        value => Some(value.display()).filter(|text| !text.trim().is_empty()),
+    }
+}
+
+/// The steps as a tree: `ORACLE_STEP`, then (analyzed) last_starts,
+/// last_output_rows and last_elapsed_time (µs).
+fn oracle_tree(rows: &[Vec<Value>], analyzed: bool) -> Option<PlanNode> {
+    let steps: Vec<(i64, Option<i64>, PlanNode)> = rows
+        .iter()
+        .map(|row| {
+            let text = |index: usize| value_text(row.get(index));
+            let mut operation = [text(2), text(3)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(object) = text(4) {
+                operation.push_str(&format!(" on {object}"));
+            }
+            let mut details: Vec<(String, String)> = [("Access", 8), ("Filter", 9)]
+                .into_iter()
+                .filter_map(|(label, index)| Some((label.to_string(), text(index)?)))
+                .collect();
+            if let Some(bytes) = value_number(row.get(7)) {
+                details.push(("Bytes".into(), bytes.to_string()));
+            }
+            let mut node = PlanNode {
+                operation,
+                details,
+                cost: value_number(row.get(5)),
+                rows: value_number(row.get(6)),
+                ..PlanNode::default()
+            };
+            if analyzed {
+                node.loops = value_number(row.get(10));
+                node.actual_rows = value_number(row.get(11));
+                node.time_ms = value_number(row.get(12)).map(|micros| micros / 1000.0);
+            }
+            let id = value_number(row.first()).unwrap_or(0.0) as i64;
+            (
+                id,
+                value_number(row.get(1)).map(|parent| parent as i64),
+                node,
+            )
+        })
+        .collect();
+    fn build(steps: &[(i64, Option<i64>, PlanNode)], at: usize) -> PlanNode {
+        let (id, _, node) = &steps[at];
+        let mut node = node.clone();
+        node.children = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, parent, _))| *parent == Some(*id))
+            .map(|(index, _)| build(steps, index))
+            .collect();
+        node
+    }
+    let root = steps.iter().position(|(_, parent, _)| parent.is_none())?;
+    Some(build(&steps, root))
+}
+
+/// The lines of a `DBMS_XPLAN` table function.
+fn xplan(session: &mut dyn DbSession, call: &str) -> Option<String> {
+    let (_, rows) = rows_of(
+        session,
+        &format!("SELECT plan_table_output FROM TABLE({call})"),
+    )
+    .ok()?;
+    Some(
+        rows.iter()
+            .filter_map(|row| row.first().map(Value::display))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn oracle_plan(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Plan, IdeError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = format!(
+        "phpide-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    session.execute(
+        &format!("EXPLAIN PLAN SET STATEMENT_ID = '{id}' FOR {body}"),
+        &QueryOptions::default(),
+    )?;
+    let steps = rows_of(
+        session,
+        &format!("SELECT {ORACLE_STEP} FROM plan_table WHERE statement_id = '{id}' ORDER BY id"),
+    );
+    let raw = xplan(
+        session,
+        &format!("DBMS_XPLAN.DISPLAY('PLAN_TABLE', '{id}', 'TYPICAL')"),
+    );
+    let _ = session.execute(
+        &format!("DELETE FROM plan_table WHERE statement_id = '{id}'"),
+        &QueryOptions::default(),
+    );
+    let (_, steps) = steps?;
+    let mut plan = Plan {
+        root: oracle_tree(&steps, false)
+            .ok_or_else(|| plan_error("the server answered without a plan"))?,
+        raw: raw.unwrap_or_default(),
+        ..Plan::default()
+    };
+    if !analyze {
+        return Ok(plan);
+    }
+    let _ = session.execute(
+        "ALTER SESSION SET STATISTICS_LEVEL = ALL",
+        &QueryOptions::default(),
+    );
+    let started = std::time::Instant::now();
+    let result = session.execute(body, &QueryOptions::default());
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    // The statement just run is the session's previous one.
+    let cursor = rows_of(
+        session,
+        "SELECT prev_sql_id, prev_child_number FROM v$session \
+         WHERE sid = SYS_CONTEXT('USERENV', 'SID')",
+    );
+    let _ = session.execute(
+        "ALTER SESSION SET STATISTICS_LEVEL = TYPICAL",
+        &QueryOptions::default(),
+    );
+    let result = result?;
+    plan.analyzed = true;
+    plan.execution_ms = Some(elapsed);
+    let actual = cursor
+        .ok()
+        .and_then(|(_, rows)| {
+            let row = rows.first()?;
+            Some((value_text(row.first())?, value_number(row.get(1))? as i64))
+        })
+        .and_then(|(sql_id, child)| {
+            let sql_id = sql_id.replace('\'', "");
+            let (_, steps) = rows_of(
+                session,
+                &format!(
+                    "SELECT {ORACLE_STEP}, last_starts, last_output_rows, last_elapsed_time \
+                     FROM v$sql_plan_statistics_all \
+                     WHERE sql_id = '{sql_id}' AND child_number = {child} ORDER BY id"
+                ),
+            )
+            .ok()?;
+            let root = oracle_tree(&steps, true)?;
+            let raw = xplan(
+                session,
+                &format!("DBMS_XPLAN.DISPLAY_CURSOR('{sql_id}', {child}, 'ALLSTATS LAST')"),
+            );
+            Some((root, raw))
+        });
+    match actual {
+        Some((root, raw)) => {
+            plan.root = root;
+            if let Some(raw) = raw {
+                plan.raw = raw;
+            }
+        }
+        None => {
+            plan.root.actual_rows = Some(match result {
+                ExecResult::Rows { rows, .. } => rows.len() as f64,
+                ExecResult::Affected { count, .. } => count as f64,
+            });
+            plan.note = Some(
+                "The rows and times of each step need read access to V$SESSION and \
+                 V$SQL_PLAN_STATISTICS_ALL (SELECT_CATALOG_ROLE): the time is the whole \
+                 statement's"
+                    .into(),
+            );
+        }
+    }
+    Ok(plan)
+}
+
 /// The plan of `sql`. With `analyze` the statement runs, inside a
 /// transaction (or a savepoint) that is rolled back.
 pub fn explain(session: &mut dyn DbSession, sql: &str, analyze: bool) -> Result<Plan, IdeError> {
@@ -1108,6 +1306,67 @@ mod tests {
             {"Node Type": "Index Scan", "Index Name": "px_c_pkey", "Relation Name": "px_c", "Alias": "c",
              "Total Cost": 0.3, "Plan Rows": 1, "Actual Total Time": 0.001, "Actual Rows": 1, "Actual Loops": 490}]}]},
         "Planning Time": 1.012, "Execution Time": 0.7}]"#;
+
+    #[test]
+    fn oracle_steps_become_trees() {
+        let int = |n: i64| Value::Int(n);
+        let text = |t: &str| Value::Text(t.into());
+        let step = |id: i64, parent: Option<i64>, operation: &str, options: &str, object: &str| {
+            vec![
+                int(id),
+                parent.map_or(Value::Null, int),
+                text(operation),
+                if options.is_empty() {
+                    Value::Null
+                } else {
+                    text(options)
+                },
+                if object.is_empty() {
+                    Value::Null
+                } else {
+                    text(object)
+                },
+                int(10 - id),
+                int(100),
+                int(4000),
+                if id == 2 {
+                    text("\"I\".\"ORDER_ID\"=\"O\".\"ID\"")
+                } else {
+                    Value::Null
+                },
+                Value::Null,
+                int(1),
+                int(50),
+                Value::Decimal(format!("{}", 1000 * (4 - id))),
+            ]
+        };
+        let rows = vec![
+            step(0, None, "SELECT STATEMENT", "", ""),
+            step(1, Some(0), "HASH", "GROUP BY", ""),
+            step(2, Some(1), "HASH JOIN", "", ""),
+            step(3, Some(2), "TABLE ACCESS", "FULL", "PX_ORDERS"),
+        ];
+        let root = oracle_tree(&rows, true).unwrap();
+        let nodes: Vec<(usize, &str)> = root
+            .walk()
+            .into_iter()
+            .map(|(depth, node)| (depth, node.operation.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                (0, "SELECT STATEMENT"),
+                (1, "HASH GROUP BY"),
+                (2, "HASH JOIN"),
+                (3, "TABLE ACCESS FULL on PX_ORDERS"),
+            ]
+        );
+        let join = &root.children[0].children[0];
+        assert_eq!(join.details[0].0, "Access");
+        assert_eq!((join.cost, join.rows), (Some(8.0), Some(100.0)));
+        assert_eq!(join.time_ms, Some(2.0));
+        assert_eq!(join.actual_rows, Some(50.0));
+    }
 
     #[test]
     fn clickhouse_plans_become_trees() {

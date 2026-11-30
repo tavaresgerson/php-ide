@@ -36,6 +36,9 @@ tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # SQL Server execution plans are XML.
 roxmltree = "0.20"
+# Oracle: ODPI-C (built from source, C) loads the Oracle Client library
+# (Instant Client) at run time; without it the driver says what is missing.
+oracle = "0.6.3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -57,6 +57,8 @@ pub(crate) enum ObjectKind {
     MaterializedView,
     Function,
     Procedure,
+    /// An Oracle package.
+    Package,
     Sequence,
 }
 
@@ -68,6 +70,7 @@ impl ObjectKind {
             ObjectKind::MaterializedView => "materialized view",
             ObjectKind::Function => "function",
             ObjectKind::Procedure => "procedure",
+            ObjectKind::Package => "package",
             ObjectKind::Sequence => "sequence",
         }
     }
@@ -476,11 +479,12 @@ fn schema_rows(out: &mut Vec<Row>, db: &DatabaseState, id: &str, schema: &Schema
                     let kind = match routine.kind {
                         RoutineKind::Function => ObjectKind::Function,
                         RoutineKind::Procedure => ObjectKind::Procedure,
+                        RoutineKind::Package => ObjectKind::Package,
                     };
                     let detail = routine
                         .returns
                         .clone()
-                        .unwrap_or_else(|| "procedure".to_string());
+                        .unwrap_or_else(|| kind.label().to_string());
                     members.push(object(
                         kind,
                         key.clone(),
@@ -758,7 +762,7 @@ pub(crate) fn object_ref(db: &DatabaseState, node: &Node) -> Option<(String, Str
         ObjectKind::View => ObjectRef::View(key.clone()),
         ObjectKind::MaterializedView => ObjectRef::MaterializedView(key.clone()),
         ObjectKind::Sequence => ObjectRef::Sequence(key.clone()),
-        ObjectKind::Function | ObjectKind::Procedure => {
+        ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Package => {
             let routine = db
                 .catalogs
                 .get(id)?
@@ -826,10 +830,10 @@ pub(crate) fn drop_request(db: &DatabaseState, node: &Node) -> Option<DropReques
             format!("DROP {what} {target}({arguments})")
         }
         (ObjectRef::Routine { kind, .. }, _) => {
-            let what = if *kind == RoutineKind::Procedure {
-                "PROCEDURE"
-            } else {
-                "FUNCTION"
+            let what = match kind {
+                RoutineKind::Function => "FUNCTION",
+                RoutineKind::Procedure => "PROCEDURE",
+                RoutineKind::Package => "PACKAGE",
             };
             format!("DROP {what} {target}")
         }

@@ -29,6 +29,7 @@ pub mod drivers {
     pub mod fake;
     pub mod mysql;
     pub(crate) mod net;
+    pub mod oracle;
     pub mod postgres;
     pub mod remote;
     pub mod sqlite;
