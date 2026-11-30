@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use phpide_core::{Component, ErrorKind, IdeError};
 
-use crate::contracts::{DbSession, DriverKind, QueryOptions};
+use crate::contracts::{DbSession, DriverKind, QueryOptions, Savepoint};
 use crate::formats::{Format, RowWriter, SqlTarget, TextOptions};
 use crate::grid::{qualified, quote_ident, sql_literal};
 use crate::value::Value;
@@ -1152,6 +1152,18 @@ pub struct ImportReport {
     pub created: bool,
 }
 
+fn point_set(point: &Option<Savepoint>) -> Option<&String> {
+    point.as_ref().map(|point| &point.set)
+}
+
+fn point_back(point: &Option<Savepoint>) -> Option<&String> {
+    point.as_ref().map(|point| &point.back)
+}
+
+fn point_release(point: &Option<Savepoint>) -> Option<&String> {
+    point.as_ref().and_then(|point| point.release.as_ref())
+}
+
 /// Imports the rows of `data` as `plan` says. `progress` gets the rows done
 /// after each batch and cancels the import (rolled back) when it returns
 /// false. A failure to talk to the server is an error; a bad row is in the
@@ -1184,22 +1196,31 @@ pub fn import(
         .map(|column| quote_ident(kind, &column.target))
         .collect::<Vec<_>>()
         .join(", ");
-    let tuple = |index: usize| {
-        let values = plan
-            .columns
+    let values = |index: usize| {
+        plan.columns
             .iter()
             .map(|column| {
                 let field = data.field(index, column.source);
                 sql_literal(kind, &to_value(field, column.ty, plan.null_text.as_deref()))
             })
             .collect::<Vec<_>>()
-            .join(", ");
-        format!("({values})")
+            .join(", ")
     };
+    let tuple = |index: usize| format!("({})", values(index));
     let insert = |rows: Range<usize>| {
+        if kind == DriverKind::Oracle {
+            // Oracle before 23ai takes one row per VALUES.
+            let selects = rows
+                .map(|index| format!("SELECT {} FROM dual", values(index)))
+                .collect::<Vec<_>>()
+                .join("\nUNION ALL ");
+            return format!("INSERT INTO {table} ({names})\n{selects}");
+        }
         let tuples = rows.map(tuple).collect::<Vec<_>>().join(",\n");
         format!("INSERT INTO {table} ({names}) VALUES\n{tuples}")
     };
+    // ClickHouse has no transactions: what was inserted stays.
+    let transactional = kind.has_transactions();
     let options = QueryOptions::default();
     let mut report = ImportReport::default();
     if let Some(create) = &plan.create {
@@ -1207,18 +1228,37 @@ pub fn import(
         report.created = true;
     }
     // Undoes everything: the transaction, then the table made for it.
+    // Without transactions the rows sent stay (unless the table goes).
     let undo = |session: &mut dyn DbSession, report: &mut ImportReport| {
-        let _ = session.rollback();
+        if transactional {
+            let _ = session.rollback();
+        }
         if report.created {
             let _ = session.execute(&format!("DROP TABLE {table}"), &QueryOptions::default());
+        } else if !transactional {
+            report.committed = report.inserted > 0;
         }
     };
-    if let Err(error) = session.begin() {
-        undo(session, &mut report);
-        return Err(error);
+    if transactional {
+        if let Err(error) = session.begin() {
+            undo(session, &mut report);
+            return Err(error);
+        }
     }
     let run = |session: &mut dyn DbSession, sql: &str| session.execute(sql, &options).map(|_| ());
-    let batch = plan.batch.clamp(1, 10_000);
+    let run_some = |session: &mut dyn DbSession, sql: Option<&String>| match sql {
+        Some(sql) => run(session, sql),
+        None => Ok(()),
+    };
+    let batch_point = kind.savepoint("phpide_batch");
+    let row_point = kind.savepoint("phpide_row");
+    // SQL Server takes up to 1000 rows in a VALUES list.
+    let most = if kind == DriverKind::SqlServer {
+        1000
+    } else {
+        10_000
+    };
+    let batch = plan.batch.clamp(1, most);
     let mut start = 0;
     while start < data.rows.len() {
         // A batch: up to `batch` rows, fewer when the statement grows large.
@@ -1232,25 +1272,25 @@ pub fn import(
             end += 1;
         }
         let step = (|| -> Result<(), IdeError> {
-            run(session, "SAVEPOINT phpide_batch")?;
+            run_some(session, point_set(&batch_point))?;
             if run(session, &insert(start..end)).is_ok() {
-                run(session, "RELEASE SAVEPOINT phpide_batch")?;
+                run_some(session, point_release(&batch_point))?;
                 report.inserted += (end - start) as u64;
                 return Ok(());
             }
-            run(session, "ROLLBACK TO SAVEPOINT phpide_batch")?;
-            run(session, "RELEASE SAVEPOINT phpide_batch")?;
+            run_some(session, point_back(&batch_point))?;
+            run_some(session, point_release(&batch_point))?;
             // Row by row: each bad row gets the server's own words.
             for index in start..end {
-                run(session, "SAVEPOINT phpide_row")?;
+                run_some(session, point_set(&row_point))?;
                 match run(session, &insert(index..index + 1)) {
                     Ok(()) => {
-                        run(session, "RELEASE SAVEPOINT phpide_row")?;
+                        run_some(session, point_release(&row_point))?;
                         report.inserted += 1;
                     }
                     Err(error) => {
-                        run(session, "ROLLBACK TO SAVEPOINT phpide_row")?;
-                        run(session, "RELEASE SAVEPOINT phpide_row")?;
+                        run_some(session, point_back(&row_point))?;
+                        run_some(session, point_release(&row_point))?;
                         report.failed.push(RowFailure {
                             row: index,
                             message: error_text(&error),
@@ -1278,9 +1318,11 @@ pub fn import(
             return Ok(report);
         }
     }
-    if let Err(error) = session.commit() {
-        undo(session, &mut report);
-        return Err(error);
+    if transactional {
+        if let Err(error) = session.commit() {
+            undo(session, &mut report);
+            return Err(error);
+        }
     }
     report.committed = true;
     Ok(report)

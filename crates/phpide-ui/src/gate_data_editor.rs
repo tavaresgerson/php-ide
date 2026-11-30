@@ -56,6 +56,12 @@ fn setup(url: &str, kind: DriverKind) {
             "CREATE TABLE gate_pets (id INTEGER PRIMARY KEY, owner_id INTEGER REFERENCES gate_people(id), \
              name VARCHAR(40))",
         ),
+        DriverKind::SqlServer => (
+            "CREATE TABLE gate_people (id INT IDENTITY PRIMARY KEY, name NVARCHAR(40) NOT NULL, \
+             city NVARCHAR(40), info NVARCHAR(MAX), photo VARBINARY(MAX))",
+            "CREATE TABLE gate_pets (id INT PRIMARY KEY, owner_id INT REFERENCES gate_people(id), \
+             name NVARCHAR(40))",
+        ),
         DriverKind::MySql => (
             "CREATE TABLE gate_people (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40) NOT NULL, \
              city VARCHAR(40), info JSON, photo BLOB)",
@@ -622,6 +628,17 @@ fn gate_data_editor_postgres() {
 fn gate_data_editor_mysql() {
     let Ok(url) = std::env::var("PHPIDE_TEST_MYSQL_URL") else {
         eprintln!("BLOCKED: PHPIDE_TEST_MYSQL_URL missing; the MySQL data editor gate did not run");
+        return;
+    };
+    data_gate(&url);
+}
+
+#[test]
+fn gate_data_editor_sqlserver() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_SQLSERVER_URL") else {
+        eprintln!(
+            "BLOCKED: PHPIDE_TEST_SQLSERVER_URL missing; the SQL Server data editor gate did not run"
+        );
         return;
     };
     data_gate(&url);

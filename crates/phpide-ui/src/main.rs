@@ -161,6 +161,9 @@ fn main() -> eframe::Result<()> {
     // Uso: phpide [projeto] [arquivos...]. Sem projeto, abre a Welcome Screen;
     // arquivos extras são abertos em abas (preview) após carregar o projeto.
     app_recovery::install_crash_hook();
+    // Two rustls back ends are built in (SQL Server's TDS brings
+    // aws-lc-rs): ring is the process default, before any TLS.
+    phpide_db::tls::install_provider();
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
         Some("--version" | "-V") => {

@@ -205,11 +205,16 @@ impl ConsoleSession {
         policy: ScriptPolicy,
     ) -> Result<ScriptReport, IdeError> {
         let statements = split_statements(sql, self.session.kind());
-        let transactional = policy.transactional && !statements.is_empty();
+        let kind = self.session.kind();
+        let transactional =
+            policy.transactional && !statements.is_empty() && kind.has_transactions();
         if transactional && !self.session.in_transaction() {
             self.session.begin()?;
         }
-        let implicit_commit_warning = match self.session.kind() {
+        let implicit_commit_warning = match kind {
+            crate::DriverKind::ClickHouse if policy.transactional => {
+                Some("ClickHouse has no transactions; each statement takes effect on its own")
+            }
             crate::DriverKind::MySql if transactional => {
                 Some("MySQL/MariaDB commits implicitly on DDL; those statements are not atomic")
             }

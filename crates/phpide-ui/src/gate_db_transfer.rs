@@ -50,6 +50,10 @@ fn setup(url: &str, kind: DriverKind) {
             "CREATE TABLE xfer_people (id INT PRIMARY KEY, name TEXT, price DECIMAL(10,2), \
              born DATE, info JSON)"
         }
+        DriverKind::SqlServer => {
+            "CREATE TABLE xfer_people (id INT PRIMARY KEY, name NVARCHAR(MAX), \
+             price DECIMAL(10,2), born DATE, info NVARCHAR(MAX))"
+        }
         _ => "CREATE TABLE xfer_people (id INTEGER PRIMARY KEY, name TEXT, price NUMERIC, born DATE, info TEXT)",
     };
     let name = phpide_db::grid::sql_literal(kind, &Value::Text("Ana, \"A\"\nsecond line".into()));
@@ -523,6 +527,17 @@ fn gate_db_transfer_mariadb() {
     let Ok(url) = std::env::var("PHPIDE_TEST_MARIADB_URL") else {
         eprintln!(
             "BLOCKED: PHPIDE_TEST_MARIADB_URL missing; the MariaDB transfer gate did not run"
+        );
+        return;
+    };
+    transfer_gate(&url);
+}
+
+#[test]
+fn gate_db_transfer_sqlserver() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_SQLSERVER_URL") else {
+        eprintln!(
+            "BLOCKED: PHPIDE_TEST_SQLSERVER_URL missing; the SQL Server transfer gate did not run"
         );
         return;
     };

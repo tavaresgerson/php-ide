@@ -871,6 +871,9 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             for driver in [
                 DriverKind::PostgreSql,
                 DriverKind::MySql,
+                DriverKind::SqlServer,
+                DriverKind::Oracle,
+                DriverKind::ClickHouse,
                 DriverKind::Sqlite,
                 DriverKind::Redis,
                 DriverKind::MongoDb,

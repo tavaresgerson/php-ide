@@ -916,11 +916,14 @@ mod tests {
         );
     }
 
+    /// Oracle runs apart (`scripts/db-test-servers.sh oracle`, the nightly
+    /// `oracle` workflow): without it the test is SKIPPED, not BLOCKED,
+    /// which the `database` job of the CI refuses.
     fn server(what: &str) -> Option<String> {
         match std::env::var("PHPIDE_TEST_ORACLE_URL") {
             Ok(url) => Some(url),
             Err(_) => {
-                eprintln!("BLOCKED: PHPIDE_TEST_ORACLE_URL missing; {what} not checked");
+                eprintln!("SKIPPED: PHPIDE_TEST_ORACLE_URL missing; {what} not checked");
                 None
             }
         }

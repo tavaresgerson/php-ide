@@ -505,8 +505,9 @@ mod tests {
 
     #[test]
     fn real_oracle_catalog_ddl_and_plans_when_configured() {
+        // Apart, as in drivers/oracle.rs: SKIPPED, not BLOCKED.
         let Ok(url) = std::env::var("PHPIDE_TEST_ORACLE_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_ORACLE_URL missing; the Oracle catalog not checked");
+            eprintln!("SKIPPED: PHPIDE_TEST_ORACLE_URL missing; the Oracle catalog not checked");
             return;
         };
         let mut session = crate::drivers::remote::connect(&url).unwrap();

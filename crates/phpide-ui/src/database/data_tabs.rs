@@ -697,6 +697,8 @@ fn table_info(app: &mut PhpIdeApp, index: usize) -> TableInfo {
     let meta = app.db.table_meta(index);
     let key = if read_only {
         Err("the data source is read-only".to_string())
+    } else if kind == DriverKind::ClickHouse {
+        Err("ClickHouse changes rows with ALTER TABLE … UPDATE or DELETE, not one at a time".into())
     } else if tab.data.is_none() {
         Err("loading".to_string())
     } else {

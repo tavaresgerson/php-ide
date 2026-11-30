@@ -247,6 +247,9 @@ up() {
     --eval 'db.runCommand({ ping: 1 }).ok'
   wait_for phpide-mssql mssql -Q 'SELECT 1'
   mssql -Q "IF DB_ID('phpide') IS NULL CREATE DATABASE phpide" >/dev/null
+  # Readers see the last committed rows instead of waiting for a writer's
+  # locks (as in Azure SQL): the gates read while a transaction is open.
+  mssql -Q "ALTER DATABASE phpide SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE" >/dev/null
   wait_for phpide-clickhouse docker exec phpide-clickhouse clickhouse-client --password gate -q 'SELECT 1'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null

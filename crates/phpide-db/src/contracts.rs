@@ -76,6 +76,49 @@ impl DriverKind {
     pub const fn is_sql(self) -> bool {
         !matches!(self, DriverKind::Redis | DriverKind::MongoDb)
     }
+
+    /// Has transactions ([`DbSession::begin`]); ClickHouse has none.
+    pub const fn has_transactions(self) -> bool {
+        !matches!(
+            self,
+            DriverKind::ClickHouse | DriverKind::Redis | DriverKind::MongoDb
+        )
+    }
+
+    /// The statements of a savepoint called `name` inside a transaction;
+    /// `None` without transactions. SQL Server names them with
+    /// `SAVE TRANSACTION`; SQL Server and Oracle release none.
+    pub fn savepoint(self, name: &str) -> Option<Savepoint> {
+        if !self.has_transactions() {
+            return None;
+        }
+        Some(match self {
+            DriverKind::SqlServer => Savepoint {
+                set: format!("SAVE TRANSACTION {name}"),
+                back: format!("ROLLBACK TRANSACTION {name}"),
+                release: None,
+            },
+            DriverKind::Oracle => Savepoint {
+                set: format!("SAVEPOINT {name}"),
+                back: format!("ROLLBACK TO SAVEPOINT {name}"),
+                release: None,
+            },
+            _ => Savepoint {
+                set: format!("SAVEPOINT {name}"),
+                back: format!("ROLLBACK TO SAVEPOINT {name}"),
+                release: Some(format!("RELEASE SAVEPOINT {name}")),
+            },
+        })
+    }
+}
+
+/// The statements of a savepoint ([`DriverKind::savepoint`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Savepoint {
+    pub set: String,
+    /// Back to the savepoint (the transaction stays open).
+    pub back: String,
+    pub release: Option<String>,
 }
 
 /// Coluna de uma tabela (introspection).

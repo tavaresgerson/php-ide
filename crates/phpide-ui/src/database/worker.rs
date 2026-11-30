@@ -284,6 +284,7 @@ impl Worker {
                                 }
                                 let started = Instant::now();
                                 let needs_transaction = manual
+                                    && session.kind().has_transactions()
                                     && !session.in_transaction()
                                     && phpide_sql::analysis::transaction_effect(sql, dialect)
                                         .is_none();

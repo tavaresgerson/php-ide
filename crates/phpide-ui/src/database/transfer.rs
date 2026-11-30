@@ -1378,7 +1378,12 @@ fn import_dialog(
 }
 
 fn report_view(ui: &mut egui::Ui, report: &ImportReport) {
-    let summary = if report.cancelled {
+    let summary = if report.cancelled && report.committed {
+        format!(
+            "Cancelled: the {} row(s) already sent stay (no transactions)",
+            report.inserted
+        )
+    } else if report.cancelled {
         "Cancelled: nothing was imported".to_string()
     } else if report.committed && report.failed.is_empty() {
         format!("{} row(s) imported", report.inserted)

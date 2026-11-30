@@ -13,12 +13,26 @@ use crate::design::components::{Button, ButtonKind, Checkbox, Dialog, Select, Sp
 use crate::design::tokens::{space, typography};
 use crate::PhpIdeApp;
 
-const DRIVERS: [DriverKind; 5] = [
+const DRIVERS: [DriverKind; 8] = [
     DriverKind::PostgreSql,
     DriverKind::MySql,
+    DriverKind::SqlServer,
+    DriverKind::Oracle,
+    DriverKind::ClickHouse,
     DriverKind::Sqlite,
     DriverKind::Redis,
     DriverKind::MongoDb,
+];
+/// Oracle's connection roles (`privilege=` in the URL).
+const ORACLE_ROLES: [&str; 8] = [
+    "Normal",
+    "SYSDBA",
+    "SYSOPER",
+    "SYSASM",
+    "SYSBACKUP",
+    "SYSDG",
+    "SYSKM",
+    "SYSRAC",
 ];
 const LABEL_WIDTH: f32 = 112.0;
 
@@ -281,12 +295,16 @@ fn body(
                 .show(ui);
             changed |= response.changed();
         });
-        let database_hint = match dialog.source.driver {
-            DriverKind::Redis => "0",
-            DriverKind::MongoDb => "admin",
-            _ => "",
+        let (database_label, database_hint) = match dialog.source.driver {
+            DriverKind::Redis => ("Database", "0"),
+            DriverKind::MongoDb => ("Database", "admin"),
+            DriverKind::SqlServer => ("Database", "master"),
+            // Easy Connect's service name (the PDB).
+            DriverKind::Oracle => ("Service", "FREEPDB1"),
+            DriverKind::ClickHouse => ("Database", "default"),
+            _ => ("Database", ""),
         };
-        field(ui, "Database", |ui| {
+        field(ui, database_label, |ui| {
             text(
                 ui,
                 "File",
@@ -296,6 +314,55 @@ fn body(
                 &mut changed,
             )
         });
+        match dialog.source.driver {
+            DriverKind::SqlServer => field(ui, "Instance", |ui| {
+                let mut instance = dialog
+                    .source
+                    .options
+                    .get("instance")
+                    .cloned()
+                    .unwrap_or_default();
+                let response = TextInput::new(&mut instance)
+                    .label("Instance")
+                    .hint("Named instance (optional)")
+                    .id_salt(("db-dialog", "instance"))
+                    .show(ui);
+                if response.changed() {
+                    if instance.trim().is_empty() {
+                        dialog.source.options.remove("instance");
+                    } else {
+                        dialog.source.options.insert("instance".into(), instance);
+                    }
+                    changed = true;
+                }
+            }),
+            DriverKind::Oracle => field(ui, "Role", |ui| {
+                let current = dialog
+                    .source
+                    .options
+                    .get("privilege")
+                    .map(|role| role.to_ascii_uppercase());
+                let mut index = current
+                    .and_then(|role| ORACLE_ROLES.iter().position(|known| *known == role))
+                    .unwrap_or(0);
+                if Select::new(("db-dialog", "privilege"), &mut index, &ORACLE_ROLES)
+                    .width(140.0)
+                    .show(ui)
+                    .changed()
+                {
+                    if index == 0 {
+                        dialog.source.options.remove("privilege");
+                    } else {
+                        dialog
+                            .source
+                            .options
+                            .insert("privilege".into(), ORACLE_ROLES[index].to_ascii_lowercase());
+                    }
+                    changed = true;
+                }
+            }),
+            _ => {}
+        }
         field(ui, "User", |ui| {
             text(
                 ui,
@@ -395,16 +462,26 @@ fn body(
                 changed = true;
             }
         });
+        // Oracle's certificates are in a wallet folder.
+        let oracle = dialog.source.driver == DriverKind::Oracle;
         for (label, value, salt) in [
             ("CA file", &mut dialog.source.tls.ca, "ca"),
             ("Client certificate", &mut dialog.source.tls.cert, "cert"),
             ("Client key", &mut dialog.source.tls.key, "key"),
         ] {
+            if oracle && salt != "ca" {
+                continue;
+            }
+            let (label, hint) = if oracle {
+                ("Wallet", "Oracle wallet folder (optional)")
+            } else {
+                (label, "PEM file (optional)")
+            };
             field(ui, label, |ui| {
                 let mut path = value.clone().unwrap_or_default();
                 let response = TextInput::new(&mut path)
                     .label(label)
-                    .hint("PEM file (optional)")
+                    .hint(hint)
                     .id_salt(("db-dialog", salt))
                     .show(ui);
                 if response.changed() {

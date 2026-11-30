@@ -1245,26 +1245,14 @@ pub fn explain(session: &mut dyn DbSession, sql: &str, analyze: bool) -> Result<
         return plan_for(session, body, analyze);
     }
     let own = !session.in_transaction();
-    let kind = session.kind();
-    // SQL Server names savepoints with SAVE TRANSACTION and has no RELEASE;
-    // Oracle has no RELEASE either.
-    let (save, back, release) = match kind {
-        DriverKind::SqlServer => (
-            "SAVE TRANSACTION phpide_explain",
-            "ROLLBACK TRANSACTION phpide_explain",
-            None,
-        ),
-        DriverKind::Oracle => (
-            "SAVEPOINT phpide_explain",
-            "ROLLBACK TO SAVEPOINT phpide_explain",
-            None,
-        ),
-        _ => (
-            "SAVEPOINT phpide_explain",
-            "ROLLBACK TO SAVEPOINT phpide_explain",
-            Some("RELEASE SAVEPOINT phpide_explain"),
-        ),
+    let Some(savepoint) = session.kind().savepoint("phpide_explain") else {
+        return plan_for(session, body, analyze);
     };
+    let (save, back, release) = (
+        savepoint.set.as_str(),
+        savepoint.back.as_str(),
+        savepoint.release.as_deref(),
+    );
     if own {
         session.begin()?;
     } else {

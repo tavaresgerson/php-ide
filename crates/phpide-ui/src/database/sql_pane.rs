@@ -434,6 +434,11 @@ impl PhpIdeApp {
                     .collect()
             })
             .unwrap_or_default();
+        // ClickHouse has no transactions: Auto-commit only.
+        let transactions = binding
+            .as_ref()
+            .and_then(|binding| self.db.source(&binding.source))
+            .is_none_or(|source| source.driver.has_transactions());
         let (running, progress, link, manual, in_transaction, panel_open) =
             match self.db.sql.files.get(path) {
                 Some(file) => (
@@ -484,13 +489,15 @@ impl PhpIdeApp {
                 }
             });
             ui.add_space(space::S3);
-            let mut mode = usize::from(manual);
+            let mut mode = usize::from(manual && transactions);
             let modes = ["Auto-commit", "Manual commit"];
             let changed = Select::new(("sql-tx-mode", path), &mut mode, &modes)
                 .width(128.0)
-                .enabled(!in_transaction && !running)
+                .enabled(!in_transaction && !running && transactions)
                 .show(ui)
-                .on_hover_text(if in_transaction {
+                .on_hover_text(if !transactions {
+                    "ClickHouse has no transactions: each statement takes effect on its own"
+                } else if in_transaction {
                     "Commit or roll back the open transaction first"
                 } else {
                     "Manual commit keeps a transaction open until Commit or Rollback"

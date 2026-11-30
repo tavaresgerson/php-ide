@@ -997,6 +997,156 @@ fn gate_sql_console_mysql() {
 }
 
 #[test]
+fn gate_sql_console_sqlserver() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_SQLSERVER_URL") else {
+        eprintln!(
+            "BLOCKED: PHPIDE_TEST_SQLSERVER_URL missing; the SQL Server console gate did not run"
+        );
+        return;
+    };
+    console_gate(&url, "WAITFOR DELAY '00:00:30'");
+}
+
+/// ClickHouse (Phase 21) through the window: a console with completion,
+/// Execute, Explain Plan and Cancel; Auto-commit only (no transactions);
+/// and its tables read in the data editor, which does not change rows in
+/// place there.
+#[test]
+fn gate_sql_console_clickhouse() {
+    let Ok(url) = std::env::var("PHPIDE_TEST_CLICKHOUSE_URL") else {
+        eprintln!(
+            "BLOCKED: PHPIDE_TEST_CLICKHOUSE_URL missing; the ClickHouse console gate did not run"
+        );
+        return;
+    };
+    setup(
+        &url,
+        &[
+            "DROP TABLE IF EXISTS gate_events",
+            "CREATE TABLE gate_events (id UInt32, kind LowCardinality(String), \
+             amount Decimal(10, 2)) ENGINE = MergeTree ORDER BY id",
+            "INSERT INTO gate_events SELECT number, ['a', 'b', 'c'][number % 3 + 1], number / 4 \
+             FROM numbers(1, 30)",
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let mut h = harness(&root, Vec::new());
+    let (id, path) = console(&mut h, &root, &url, "clickhouse gate", None, "");
+    step_until(&mut h, "the catalog", |h| {
+        h.state()
+            .db
+            .catalogs
+            .get(&id)
+            .is_some_and(|c| c.schemas.values().any(|s| s.table("gate_events").is_some()))
+    });
+
+    // Completion of the table, then of its columns through an alias.
+    set_text(&mut h, &path, "|");
+    type_text(&mut h, "SELECT e.amount FROM gate_e");
+    assert_eq!(offered(&h).first().map(String::as_str), Some("gate_events"));
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Enter);
+    type_text(&mut h, " e WHERE e.");
+    assert_eq!(offered(&h), ["id", "kind", "amount"]);
+    keys(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+
+    // Execute.
+    set_text(
+        &mut h,
+        &path,
+        "SELECT kind, count() AS n FROM gate_events GROUP BY kind ORDER BY kind|",
+    );
+    h.state_mut().editors.request_focus();
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_run(&mut h, &path);
+    {
+        let file = console_file(&h, &path);
+        assert_eq!(file.results.len(), 1, "{:?}", file.log.last());
+        let rows = &file.results[0].rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0].display(), "a");
+        assert_eq!(rows[0][1].display(), "10");
+    }
+
+    // Explain Plan: the steps, with the table read.
+    click(&mut h, "Explain Plan");
+    click(&mut h, "Explain Plan");
+    wait_plan(&mut h, &path);
+    {
+        let file = console_file(&h, &path);
+        let crate::database::ResultView::Result(shown) = file.view else {
+            panic!("the plan is not shown");
+        };
+        let plan = file.result(shown).unwrap().plan.as_ref().unwrap();
+        assert!(
+            plan.root
+                .walk()
+                .iter()
+                .any(|(_, node)| node.operation.contains("gate_events")),
+            "{plan:?}"
+        );
+    }
+
+    // Cancel (Ctrl+F2) of a long query: the server stops it.
+    set_text(
+        &mut h,
+        &path,
+        "SELECT sleepEachRow(0.5) FROM numbers(60) SETTINGS max_block_size = 1|",
+    );
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::Enter);
+    step_until(&mut h, "the long query", |h| {
+        h.state().db.sql.files[&path].is_running()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    keys(&mut h, egui::Modifiers::CTRL, egui::Key::F2);
+    wait_run(&mut h, &path);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(last_log(&h, &path), "Cancelled");
+
+    // Auto-commit only: the mode cannot be changed.
+    h.get_by_label("Auto-commit").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Manual commit").is_none(),
+        "no menu opened"
+    );
+    assert!(!console_file(&h, &path).manual);
+
+    // The data editor reads the table and says why it edits nothing.
+    let schema = h.state().db.catalogs[&id]
+        .list
+        .as_ref()
+        .and_then(|list| list.current.clone())
+        .expect("the default database");
+    // Over the console, as the explorer opens it.
+    let console = h.state().ws.active_buffer().map(|buffer| buffer.id);
+    h.state_mut()
+        .db
+        .open_data(&id, &schema, "gate_events", console);
+    step_until(&mut h, "the data", |h| {
+        h.state()
+            .db
+            .tabs
+            .active_tab()
+            .is_some_and(|tab| tab.error.is_some() || (!tab.loading && tab.data.is_some()))
+    });
+    assert_eq!(h.state().db.tabs.active_tab().unwrap().error, None);
+    h.run_steps(3);
+    assert_eq!(h.state().db.tabs.active_tab().unwrap().page_rows(), 30);
+    assert!(
+        h.query_by_label_contains("Read-only: ClickHouse changes rows")
+            .is_some(),
+        "the reason is shown"
+    );
+    let unnamed = crate::gate_a11y::unnamed(&h);
+    assert!(unnamed.is_empty(), "unnamed controls: {unnamed:?}");
+    h.state_mut().db.shutdown();
+    setup(&url, &["DROP TABLE gate_events"]);
+}
+
+#[test]
 fn gate_sql_console_mariadb() {
     let Ok(url) = std::env::var("PHPIDE_TEST_MARIADB_URL") else {
         eprintln!("BLOCKED: PHPIDE_TEST_MARIADB_URL missing; the MariaDB console gate did not run");
