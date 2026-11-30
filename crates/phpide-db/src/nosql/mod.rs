@@ -898,7 +898,9 @@ mod server_tests {
             .unwrap()
             .docs
             .remove(0);
-        let text = mongo::doc_text(&original).replace("31", "32");
+        // The age only: the generated _id can have "31" in it too.
+        let text = mongo::doc_text(&original).replace("\"age\": 31", "\"age\": 32");
+        assert!(text.contains("\"age\": 32"), "{text}");
         let edited = mongo::parse_doc(&text).unwrap();
         let edited =
             mongo::restore_types(&Bson::Document(original.clone()), Bson::Document(edited));
