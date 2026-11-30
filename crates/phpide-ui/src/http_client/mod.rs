@@ -7,6 +7,7 @@
 //! runs in the Run tool window (Phase 20).
 
 pub(crate) mod dialogs;
+mod graphql_editor;
 mod panel;
 pub(crate) mod request_view;
 mod response_view;
@@ -560,6 +561,14 @@ pub(crate) fn send_tab(app: &mut PhpIdeApp, index: usize) {
                 "The request is no longer in a collection".into(),
             ));
         }
+    }
+}
+
+/// Reads the GraphQL schema of a tab's endpoint (Fetch Schema).
+pub(crate) fn fetch_schema(app: &mut PhpIdeApp, index: usize) {
+    let setup = setup(app, index);
+    if let (Some(setup), Some(tab)) = (setup, app.http.tabs.tabs.get_mut(index)) {
+        tabs::fetch_schema(tab, setup);
     }
 }
 

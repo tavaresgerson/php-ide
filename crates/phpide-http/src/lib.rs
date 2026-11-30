@@ -14,6 +14,7 @@
 //!   precedence, secret values kept out of Git, and a request turned into
 //!   the bytes to send; [`oauth2`] gets the tokens.
 //! - [`client`], [`cookies`] and [`digest`]: the HTTP transport.
+//! - [`graphql`]: the schema by introspection and completion from it.
 //! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in;
 //!   [`json`] formats responses.
 //! - [`script`] and [`exec`]: Bruno's scripts, assertions and tests in
@@ -29,6 +30,7 @@ pub mod convert;
 pub mod cookies;
 pub mod digest;
 pub mod exec;
+pub mod graphql;
 pub mod json;
 pub mod model;
 pub mod oauth2;

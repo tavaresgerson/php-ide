@@ -300,9 +300,12 @@ fn scripts_node(old: Option<&Node>, req: &str, res: &str, tests: &str) -> Option
 
 fn read_body(node: Option<&Node>, graphql: bool) -> Body {
     let mut body = Body::default();
-    let Some(node) = node else { return body };
+    // A GraphQL request's body is its query, even before it has one.
     if graphql {
         body.mode = BodyMode::GraphQl;
+    }
+    let Some(node) = node else { return body };
+    if graphql {
         body.graphql_query = text(node.get("query"));
         body.graphql_variables = text(node.get("variables"));
         return body;

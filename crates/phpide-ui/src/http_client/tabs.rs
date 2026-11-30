@@ -225,6 +225,9 @@ pub(crate) struct RequestTab {
     pub expanded: HashSet<String>,
     /// The response's headers in the data grid.
     pub headers_grid: crate::design::components::DataGridState,
+    /// The GraphQL schema read by introspection (or why not).
+    pub schema: Option<Result<Arc<phpide_http::graphql::Schema>, String>>,
+    pub schema_job: Option<mpsc::Receiver<Result<phpide_http::graphql::Schema, String>>>,
     /// Save errors and other notes.
     pub status: String,
     /// What the request inherits, read again now and then.
@@ -329,6 +332,8 @@ impl RequestTabs {
             search: String::new(),
             expanded: HashSet::new(),
             headers_grid: crate::design::components::DataGridState::new(),
+            schema: None,
+            schema_job: None,
             status: String::new(),
             context: None,
         });
@@ -440,6 +445,19 @@ impl RequestTabs {
     pub fn poll(&mut self) -> bool {
         let mut running = false;
         for tab in &mut self.tabs {
+            if let Some(rx) = &tab.schema_job {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        tab.schema = Some(result.map(Arc::new));
+                        tab.schema_job = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => running = true,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        tab.schema = Some(Err("The introspection stopped".into()));
+                        tab.schema_job = None;
+                    }
+                }
+            }
             let Some(job) = &tab.running else { continue };
             match job.rx.try_recv() {
                 Ok(result) => {
@@ -575,6 +593,59 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
         }
         Err(e) => tab.outcome = Some(Outcome::Failed(format!("Could not start the request: {e}"))),
     }
+}
+
+/// Reads the GraphQL schema of the tab's endpoint by introspection: the
+/// request as it would be sent (URL, headers, auth), with the
+/// introspection query as its body.
+pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
+    if tab.schema_job.is_some() {
+        return;
+    }
+    let (prepared, _) = match prepare_tab(tab, &setup) {
+        Ok(p) => p,
+        Err(e) => {
+            tab.schema = Some(Err(e));
+            return;
+        }
+    };
+    let mut wire = prepared.wire;
+    wire.method = "POST".into();
+    wire.set_header("Content-Type", "application/json");
+    wire.body = serde_json::json!({ "query": phpide_http::graphql::INTROSPECTION_QUERY })
+        .to_string()
+        .into_bytes();
+    if let Some(cfg) = &prepared.oauth2 {
+        let key = oauth2::cache_key(&setup.collection.root, cfg);
+        let token = setup
+            .session
+            .lock()
+            .ok()
+            .and_then(|s| s.tokens.get(&key).cloned());
+        if let Some(token) = token {
+            oauth2::apply(&token, cfg, &mut wire);
+        }
+    }
+    let options = Options {
+        timeout: Some(Duration::from_secs(60)),
+        ..options(setup.verify_tls)
+    };
+    let (tx, rx) = mpsc::channel();
+    let jar = setup.cookies;
+    std::thread::spawn(move || {
+        let result = client::send(&wire, &options, Some(jar.as_ref()), &CancelToken::new())
+            .map_err(|e| e.to_string())
+            .and_then(|r| {
+                if r.status >= 400 {
+                    Err(format!("The server answered {} {}", r.status, r.reason))
+                } else {
+                    phpide_http::graphql::Schema::from_introspection(&r.body)
+                }
+            });
+        let _ = tx.send(result);
+    });
+    tab.schema = None;
+    tab.schema_job = Some(rx);
 }
 
 /// The transport's options for the IDE's requests: the system proxy,

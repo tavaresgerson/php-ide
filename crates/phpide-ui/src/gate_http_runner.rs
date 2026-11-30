@@ -4,8 +4,9 @@
 //! after it send (the collection's Bearer `{{token}}`), assertions and
 //! tests in the request tab and its response, a collection run in the Run
 //! tool window with one failing assertion, Rerun Failed, and the failed
-//! check opening its request; a request moved by drag and drop and the
-//! collection's settings.
+//! check opening its request; a request moved by drag and drop, the
+//! collection's settings, and a GraphQL query completed from the schema
+//! read by introspection.
 
 use std::path::{Path, PathBuf};
 
@@ -394,5 +395,61 @@ fn gate_http_runner_scripts_checks_and_runs() {
     assert_eq!(
         h.state().http.tabs.active_tab().map(|t| t.path.clone()),
         Some(broken)
+    );
+
+    // GraphQL: the schema by introspection, then completion from it.
+    let c = Collection::load(&root).unwrap();
+    let mut query = Request::new("Users query", "POST", "{{base}}/graphql");
+    query.auth.mode = AuthMode::None;
+    query.kind = "graphql".into();
+    query.body.mode = BodyMode::GraphQl;
+    let query = ops::create_request(&c, &root, query).unwrap();
+    assert!(crate::http_client::open_request(h.state_mut(), &query));
+    h.run_steps(3);
+    section(&mut h, "Body");
+    button(&mut h, "Fetch Schema");
+    step_until(&mut h, "the schema", |h| {
+        h.state()
+            .http
+            .tabs
+            .active_tab()
+            .is_some_and(|t| t.schema.is_some())
+    });
+    h.run_steps(3);
+    {
+        let tab = h.state().http.tabs.active_tab().unwrap();
+        assert!(
+            matches!(&tab.schema, Some(Ok(_))),
+            "{:?}",
+            tab.schema.as_ref().map(|s| s.as_ref().err())
+        );
+    }
+    click(&mut h, "GraphQL query");
+    for c in "{ us".chars() {
+        h.event(egui::Event::Text(c.to_string()));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(h.query_by_label("users: [User!]!").is_some());
+    assert!(h.query_by_label("user(id: ID!): User").is_some());
+    no_unnamed_controls(&h, "the GraphQL completion");
+    h.key_press(egui::Key::ArrowDown);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        h.state()
+            .http
+            .tabs
+            .active_tab()
+            .unwrap()
+            .file
+            .value
+            .body
+            .graphql_query,
+        "{ users"
+    );
+    assert!(
+        h.query_by_label("users: [User!]!").is_none(),
+        "the list closes"
     );
 }

@@ -381,6 +381,22 @@ fn api(request: &TestRequest) -> Reply {
                     .header("WWW-Authenticate", "Bearer")
             }
         }
+        ("POST", "/graphql") => {
+            let query: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            if query["query"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("__schema")
+            {
+                Reply::json(200, &graphql_introspection_json())
+            } else {
+                Reply::json(
+                    200,
+                    &json!({"data": {"users": [{"id": "1", "name": "Ana"}]}}),
+                )
+            }
+        }
         (_, "/digest") => {
             // Digest (MD5, qop=auth) for ana / pw.
             match request.header("authorization") {
@@ -419,4 +435,52 @@ fn api(request: &TestRequest) -> Reply {
         }
         _ => Reply::json(404, &json!({"error": "not found"})),
     }
+}
+
+/// The introspection answer of the test API's GraphQL schema:
+/// `Query { user(id: ID!): User, users: [User!]! }`,
+/// `Mutation { createUser(name: String!): User }`,
+/// `User { id, name, email, posts: [Post!]! }`, `Post { id, title }`.
+pub fn graphql_introspection_json() -> serde_json::Value {
+    use serde_json::json;
+    let named = |kind: &str, name: &str| json!({"kind": kind, "name": name, "ofType": null});
+    let non_null =
+        |inner: serde_json::Value| json!({"kind": "NON_NULL", "name": null, "ofType": inner});
+    let list = |inner: serde_json::Value| json!({"kind": "LIST", "name": null, "ofType": inner});
+    let field = |name: &str, ty: serde_json::Value, args: Vec<serde_json::Value>| json!({"name": name, "description": null, "args": args, "type": ty});
+    let arg = |name: &str, ty: serde_json::Value| json!({"name": name, "type": ty});
+    let object = |name: &str, fields: Vec<serde_json::Value>| json!({"kind": "OBJECT", "name": name, "description": null, "fields": fields, "inputFields": null, "enumValues": null});
+    let scalar = |name: &str| json!({"kind": "SCALAR", "name": name, "description": null, "fields": null, "inputFields": null, "enumValues": null});
+    json!({"data": {"__schema": {
+        "queryType": {"name": "Query"},
+        "mutationType": {"name": "Mutation"},
+        "subscriptionType": null,
+        "types": [
+            object("Query", vec![
+                field("user", named("OBJECT", "User"), vec![arg("id", non_null(named("SCALAR", "ID")))]),
+                field("users", non_null(list(non_null(named("OBJECT", "User")))), vec![]),
+            ]),
+            object("Mutation", vec![
+                field("createUser", named("OBJECT", "User"), vec![arg("name", non_null(named("SCALAR", "String")))]),
+            ]),
+            object("User", vec![
+                field("id", non_null(named("SCALAR", "ID")), vec![]),
+                field("name", named("SCALAR", "String"), vec![]),
+                field("email", named("SCALAR", "String"), vec![]),
+                field("posts", non_null(list(non_null(named("OBJECT", "Post")))), vec![]),
+            ]),
+            object("Post", vec![
+                field("id", non_null(named("SCALAR", "ID")), vec![]),
+                field("title", named("SCALAR", "String"), vec![]),
+            ]),
+            scalar("ID"),
+            scalar("String"),
+        ],
+    }}})
+}
+
+/// [`graphql_introspection_json`] read as a schema.
+pub fn graphql_introspection() -> crate::graphql::Schema {
+    crate::graphql::Schema::from_introspection(graphql_introspection_json().to_string().as_bytes())
+        .expect("the test schema reads")
 }

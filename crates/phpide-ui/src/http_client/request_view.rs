@@ -33,6 +33,7 @@ pub(crate) enum ViewAction {
     SaveResponse,
     ClearCookies,
     ClearRuntime,
+    FetchSchema,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,7 +631,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match tab.section {
                     Section::Params => params(ui, tab),
-                    Section::Body => body(ui, tab),
+                    Section::Body => body(ui, tab, &mut actions),
                     Section::Headers => {
                         kv_table(
                             ui,
@@ -703,9 +704,11 @@ fn params(ui: &mut egui::Ui, tab: &mut RequestTab) {
     }
 }
 
-fn body(ui: &mut egui::Ui, tab: &mut RequestTab) {
+fn body(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) {
     let id = tab.id;
     let p = crate::design::current(ui.ctx()).palette;
+    let fetching = tab.schema_job.is_some();
+    let schema = tab.schema.clone();
     let body = &mut tab.file.value.body;
     ui.horizontal(|ui| {
         let unknown = format!("Other ({})", body.mode.bru_name());
@@ -755,13 +758,48 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab) {
         }
         BodyMode::MultipartForm => multipart(ui, id, &mut body.multipart),
         BodyMode::GraphQl => {
-            label(ui, "Query");
-            code_area(
+            ui.horizontal(|ui| {
+                label(ui, "Query");
+                ui.add_space(space::S4);
+                if fetching {
+                    let _ = Spinner::show(ui, 14.0);
+                } else if Button::new("Fetch Schema")
+                    .icon(IconId::Refresh)
+                    .kind(ButtonKind::Ghost)
+                    .show(ui)
+                    .clicked()
+                {
+                    actions.push(ViewAction::FetchSchema);
+                }
+                match &schema {
+                    Some(Ok(s)) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Schema: {} types · Ctrl+Space completes",
+                                s.types.len()
+                            ))
+                            .size(typography::SMALL)
+                            .color(p.text_muted),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        ui.label(
+                            egui::RichText::new(e)
+                                .size(typography::SMALL)
+                                .color(p.error),
+                        );
+                    }
+                    None => {}
+                }
+            });
+            super::graphql_editor::show(
                 ui,
                 &mut body.graphql_query,
-                ("http-gql", id),
-                "GraphQL query",
-                12,
+                egui::Id::new(("http-gql", id)),
+                schema
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .map(|s| s.as_ref()),
             );
             ui.add_space(space::S3);
             label(ui, "Variables (JSON)");
@@ -1503,6 +1541,7 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
                 jar.clear();
             }
         }
+        ViewAction::FetchSchema => super::fetch_schema(app, index),
         ViewAction::ClearRuntime => {
             let root = app
                 .http
