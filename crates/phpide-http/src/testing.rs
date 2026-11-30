@@ -381,6 +381,18 @@ fn api(request: &TestRequest) -> Reply {
                     .header("WWW-Authenticate", "Bearer")
             }
         }
+        (_, "/digest") => {
+            // Digest (MD5, qop=auth) for ana / pw.
+            match request.header("authorization") {
+                Some(auth) if crate::digest::verify(auth, "pw", &request.method) => {
+                    Reply::json(200, &json!({"user": "ana"}))
+                }
+                _ => Reply::json(401, &json!({"error": "unauthorized"})).header(
+                    "WWW-Authenticate",
+                    r#"Digest realm="ide", qop="auth", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41", algorithm=MD5"#,
+                ),
+            }
+        }
         (_, "/redirect") => Reply::text(302, "").header("Location", "/echo?from=redirect"),
         (_, "/cookie/set") => {
             Reply::text(200, "set").header("Set-Cookie", "session=abc123; Path=/; HttpOnly")

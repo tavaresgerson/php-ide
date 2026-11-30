@@ -93,6 +93,8 @@ pub(crate) enum Action {
     CurlRequest(PathBuf),
     /// Runs a collection or a folder (Run tool window).
     Run(PathBuf),
+    /// The settings of a collection or a folder.
+    Settings(PathBuf),
 }
 
 fn push(ui: &mut egui::Ui, actions: &mut Vec<Action>, action: Action) {
@@ -286,6 +288,16 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
             }
         }
     }
+    if matches!(row.kind, Kind::Collection | Kind::Folder) {
+        let settings = if row.kind == Kind::Collection {
+            "Collection Settings…"
+        } else {
+            "Folder Settings…"
+        };
+        if menu_item(ui, Some(IconId::Settings), settings, "", true).clicked() {
+            push(ui, actions, Action::Settings(path.clone()));
+        }
+    }
     if row.kind == Kind::Collection
         && menu_item(ui, Some(IconId::Settings), "Environments…", "", true).clicked()
     {
@@ -346,6 +358,7 @@ fn keyboard(app: &PhpIdeApp, ctx: &egui::Context, rows: &[Row], actions: &mut Ve
         || app.http.env_dialog.is_some()
         || app.http.import_dialog.is_some()
         || app.http.save_dialog.is_some()
+        || app.http.settings_dialog.is_some()
     {
         return;
     }
@@ -936,6 +949,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             ));
         }
         Action::Run(path) => super::run::run_path(app, &path),
+        Action::Settings(path) => super::settings::open(app, &path),
         Action::CurlRequest(parent) => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
                 super::dialogs::ImportKind::Curl(parent),

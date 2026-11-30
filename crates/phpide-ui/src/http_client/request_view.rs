@@ -63,11 +63,12 @@ const BODY_MODES: [(&str, BodyMode); 8] = [
     ("File", BodyMode::File),
 ];
 
-const AUTH_MODES: [(&str, AuthMode); 6] = [
+const AUTH_MODES: [(&str, AuthMode); 7] = [
     ("Inherit", AuthMode::Inherit),
     ("No Auth", AuthMode::None),
     ("Basic Auth", AuthMode::Basic),
     ("Bearer Token", AuthMode::Bearer),
+    ("Digest Auth", AuthMode::Digest),
     ("API Key", AuthMode::ApiKey),
     ("OAuth 2.0", AuthMode::OAuth2),
 ];
@@ -111,7 +112,7 @@ pub(crate) fn code_area(
     response.changed()
 }
 
-fn label(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn label(ui: &mut egui::Ui, text: &str) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.label(
         egui::RichText::new(text)
@@ -639,15 +640,18 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             false,
                         );
                     }
-                    Section::Auth => auth(
-                        ui,
-                        tab,
-                        &vars,
-                        root.as_deref(),
-                        &tokens,
-                        fetching_token,
-                        &mut actions,
-                    ),
+                    Section::Auth => {
+                        let place = AuthPlace {
+                            id: tab.id,
+                            vars: &vars,
+                            root: root.as_deref(),
+                            tokens: &tokens,
+                            fetching: fetching_token,
+                            token_actions: true,
+                            inherit: true,
+                        };
+                        auth_editor(ui, &mut tab.file.value.auth, &place, &mut actions);
+                    }
                     Section::Vars => variables(ui, tab, &vars, &mut actions),
                     Section::Script => scripts(ui, tab),
                     Section::Assert => assertions(ui, tab),
@@ -884,31 +888,55 @@ fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
     });
 }
 
-fn auth(
+/// Where an auth editor is and what it offers.
+pub(crate) struct AuthPlace<'a> {
+    pub id: u64,
+    pub vars: &'a Vars,
+    pub root: Option<&'a std::path::Path>,
+    pub tokens: &'a std::collections::HashMap<String, phpide_http::oauth2::Token>,
+    pub fetching: bool,
+    /// Get Token / Clear Token (a request tab's).
+    pub token_actions: bool,
+    /// Inherit is offered (a request's or a folder's auth).
+    pub inherit: bool,
+}
+
+/// The auth of a request, a folder or the collection.
+pub(crate) fn auth_editor(
     ui: &mut egui::Ui,
-    tab: &mut RequestTab,
-    vars: &Vars,
-    root: Option<&std::path::Path>,
-    tokens: &std::collections::HashMap<String, phpide_http::oauth2::Token>,
-    fetching: bool,
+    auth: &mut Auth,
+    place: &AuthPlace,
     actions: &mut Vec<ViewAction>,
 ) {
-    let id = tab.id;
+    let (id, vars, root, tokens, fetching) = (
+        place.id,
+        place.vars,
+        place.root,
+        place.tokens,
+        place.fetching,
+    );
     let p = crate::design::current(ui.ctx()).palette;
-    let auth = &mut tab.file.value.auth;
+    let modes: Vec<(&str, AuthMode)> = AUTH_MODES
+        .iter()
+        .filter(|(_, m)| place.inherit || *m != AuthMode::Inherit)
+        .cloned()
+        .collect();
     field(ui, "Type", |ui| {
         let unknown = format!("{} (not editable)", auth.mode.bru_name());
         if select_by(
             ui,
             ("http-auth-mode", id),
             &mut auth.mode,
-            &AUTH_MODES,
+            &modes,
             200.0,
             &unknown,
         ) {
             match auth.mode {
                 AuthMode::Basic if auth.basic.is_none() => {
                     auth.basic = Some(Credentials::default())
+                }
+                AuthMode::Digest if auth.digest.is_none() => {
+                    auth.digest = Some(Credentials::default())
                 }
                 AuthMode::Bearer if auth.bearer.is_none() => auth.bearer = Some(String::new()),
                 AuthMode::ApiKey if auth.apikey.is_none() => {
@@ -948,6 +976,11 @@ fn auth(
         AuthMode::Bearer => {
             let t = auth.bearer.get_or_insert_with(String::new);
             text_field(ui, "Token", t, "{{token}}", (id, "bearer"));
+        }
+        AuthMode::Digest => {
+            let c = auth.digest.get_or_insert_with(Credentials::default);
+            text_field(ui, "Username", &mut c.username, "", (id, "digest-user"));
+            text_field(ui, "Password", &mut c.password, "", (id, "digest-password"));
         }
         AuthMode::ApiKey => {
             let k = auth.apikey.get_or_insert_with(ApiKey::default);
@@ -1080,7 +1113,12 @@ fn auth(
                 .cloned();
             ui.horizontal(|ui| {
                 ui.add_space(150.0);
-                if fetching {
+                if !place.token_actions {
+                    ui.label(
+                        egui::RichText::new("Requests get the token when they are sent.")
+                            .color(p.text_muted),
+                    );
+                } else if fetching {
                     let _ = Spinner::show(ui, 14.0);
                     ui.label("Getting a token…");
                 } else if Button::new("Get Token")
@@ -1090,7 +1128,8 @@ fn auth(
                 {
                     actions.push(ViewAction::GetToken);
                 }
-                if current.is_some()
+                if place.token_actions
+                    && current.is_some()
                     && Button::new("Clear Token")
                         .kind(ButtonKind::Ghost)
                         .show(ui)
@@ -1121,7 +1160,7 @@ fn auth(
                 }
             }
         }
-        AuthMode::Digest | AuthMode::Other(_) => {
+        AuthMode::Other(_) => {
             ui.label(
                 egui::RichText::new("This auth is kept in the file but not sent by the IDE yet.")
                     .color(p.warning),
@@ -1131,7 +1170,7 @@ fn auth(
 }
 
 /// A table of `vars` (name, value, enabled) edited as key/value rows.
-fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Variable>, what: &str) {
+pub(crate) fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Variable>, what: &str) {
     let mut rows: Vec<KeyValue> = vars
         .iter()
         .map(|v| KeyValue {
@@ -1158,7 +1197,7 @@ fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Variable>, what:
 }
 
 /// What scripts can use, under the script editors.
-fn script_help(ui: &mut egui::Ui) {
+pub(crate) fn script_help(ui: &mut egui::Ui) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.add_space(space::S2);
     ui.label(

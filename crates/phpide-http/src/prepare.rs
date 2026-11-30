@@ -156,6 +156,8 @@ pub struct Prepared {
     pub options: Options,
     /// OAuth 2 needs a token first (the configuration, interpolated).
     pub oauth2: Option<OAuth2>,
+    /// Digest: user and password, for the server's challenge.
+    pub digest: Option<(String, String)>,
     /// What the IDE could not do (an auth or body it does not support).
     pub warnings: Vec<String>,
 }
@@ -455,9 +457,10 @@ pub fn prepare(request: &Request, ctx: &Context, vars: &Vars) -> Result<Prepared
                 vars,
             ));
         }
-        AuthMode::Digest => prepared
-            .warnings
-            .push("Digest authentication is not supported yet: the request goes without it".into()),
+        AuthMode::Digest => {
+            let c = auth.digest.clone().unwrap_or_default();
+            prepared.digest = Some((vars.interpolate(&c.username), vars.interpolate(&c.password)));
+        }
         AuthMode::Other(mode) => prepared.warnings.push(format!(
             "The auth mode \"{mode}\" is not supported: the request goes without it"
         )),
@@ -692,6 +695,14 @@ mod tests {
         let p = prepare(&r, &Context::default(), &vars).unwrap();
         assert_eq!(p.oauth2.unwrap().client_id, "ana");
         r.auth.mode = AuthMode::Digest;
+        r.auth.digest = Some(Credentials {
+            username: "{{u}}".into(),
+            password: "pw".into(),
+        });
+        let p = prepare(&r, &Context::default(), &vars).unwrap();
+        assert!(p.warnings.is_empty());
+        assert_eq!(p.digest, Some(("ana".into(), "pw".into())));
+        r.auth.mode = AuthMode::Other("awsv4".into());
         assert_eq!(
             prepare(&r, &Context::default(), &vars)
                 .unwrap()

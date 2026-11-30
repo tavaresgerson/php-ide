@@ -13,7 +13,7 @@
 //! - [`vars`], [`secrets`] and [`prepare`]: variables by Bruno's
 //!   precedence, secret values kept out of Git, and a request turned into
 //!   the bytes to send; [`oauth2`] gets the tokens.
-//! - [`client`] and [`cookies`]: the HTTP transport.
+//! - [`client`], [`cookies`] and [`digest`]: the HTTP transport.
 //! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in;
 //!   [`json`] formats responses.
 //! - [`script`] and [`exec`]: Bruno's scripts, assertions and tests in
@@ -27,6 +27,7 @@ pub mod client;
 pub mod collection;
 pub mod convert;
 pub mod cookies;
+pub mod digest;
 pub mod exec;
 pub mod json;
 pub mod model;

@@ -974,4 +974,5 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     environments(app, ctx);
     import(app, ctx);
     save_response(app, ctx);
+    super::settings::show(app, ctx);
 }

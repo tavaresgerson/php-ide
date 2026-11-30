@@ -11,6 +11,7 @@ mod panel;
 pub(crate) mod request_view;
 mod response_view;
 pub(crate) mod run;
+pub(crate) mod settings;
 pub(crate) mod tabs;
 
 pub(crate) use panel::show;
@@ -108,6 +109,7 @@ pub(crate) struct HttpState {
     pub env_dialog: Option<dialogs::EnvDialog>,
     pub import_dialog: Option<dialogs::ImportDialog>,
     pub save_dialog: Option<dialogs::SaveDialog>,
+    pub settings_dialog: Option<settings::SettingsDialog>,
 }
 
 impl HttpState {
@@ -135,6 +137,7 @@ impl HttpState {
             env_dialog: None,
             import_dialog: None,
             save_dialog: None,
+            settings_dialog: None,
         };
         if scan {
             state.start_scan();

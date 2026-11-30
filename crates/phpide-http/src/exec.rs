@@ -189,6 +189,8 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
         input["scripts"] = Value::Array(scripts.pre.iter().map(Source::to_json).collect());
         let out = script::run(&input, script::TIMEOUT);
         absorb(&mut exec, &out, setup, &root, &env_name, &env);
+        // test() in a pre-request script counts too.
+        exec.tests.extend(out.tests.iter().cloned());
         if out.ran {
             runtime = out.runtime.clone();
             changes = lock(setup.session).env_changes(&root, &env_name);
@@ -265,7 +267,34 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
         };
         oauth2::apply(&token, cfg, &mut wire);
     }
-    let sent = client::send(&wire, &options, Some(setup.jar), setup.cancel);
+    let mut sent = client::send(&wire, &options, Some(setup.jar), setup.cancel);
+    // Digest: answer the server's challenge once.
+    if let (Some((user, password)), Ok(response)) = (&prepared.digest, &sent) {
+        let challenge = (response.status == 401)
+            .then(|| response.header("www-authenticate"))
+            .flatten()
+            .and_then(crate::digest::parse_challenge);
+        if let Some(challenge) = challenge {
+            let uri = url::Url::parse(&wire.url)
+                .map(|u| match u.query() {
+                    Some(q) => format!("{}?{q}", u.path()),
+                    None => u.path().to_string(),
+                })
+                .unwrap_or_else(|_| "/".into());
+            let cnonce = crate::vars::random_string(16, true);
+            let value = crate::digest::authorization(
+                &challenge,
+                user,
+                password,
+                &wire.method,
+                &uri,
+                &cnonce,
+                1,
+            );
+            wire.set_header("Authorization", value);
+            sent = client::send(&wire, &options, Some(setup.jar), setup.cancel);
+        }
+    }
     exec.sent = Some(wire);
     let mut response = match sent {
         Ok(response) => response,
@@ -302,7 +331,7 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
         let out = script::run(&input, script::TIMEOUT);
         absorb(&mut exec, &out, setup, &root, &env_name, &env);
         exec.asserts = out.asserts;
-        exec.tests = out.tests;
+        exec.tests.extend(out.tests);
         if let Some(body) = out.response_body {
             response.body = match body {
                 Value::String(s) => s.into_bytes(),
@@ -964,6 +993,41 @@ mod tests {
             assert_eq!(ctx.environment.unwrap().vars[0].value, "200");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn digest_answers_the_challenge() {
+        let server = TestServer::api();
+        let dir = temp("digest");
+        let root = dir.join("api");
+        let mut bench = Bench::new(&root, Format::Bru);
+        let mut r = Request::new("Digest", "GET", server.url("/digest?x=1"));
+        r.auth = Auth {
+            mode: AuthMode::Digest,
+            digest: Some(Credentials {
+                username: "ana".into(),
+                password: "{{pw}}".into(),
+            }),
+            ..Auth::default()
+        };
+        r.vars_req.push(Variable::new("pw", "pw"));
+        r.assertions.push(Assertion {
+            expression: "res.body.user".into(),
+            value: "eq ana".into(),
+            enabled: true,
+            ..Assertion::default()
+        });
+        let path = ops::create_request(&bench.collection, &root, r).unwrap();
+        bench.reload();
+        let exec = bench.run(&path, None);
+        assert_eq!(
+            exec.response.as_ref().map(|r| r.status),
+            Some(200),
+            "{exec:#?}"
+        );
+        assert!(exec.passed(), "{exec:#?}");
+        assert!(exec.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
