@@ -508,6 +508,13 @@ impl PhpIdeApp {
     /// na troca de projeto e quando o watcher detecta mudança no
     /// composer.json. `from_watcher` evita mensagens no startup silencioso.
     pub fn refresh_composer(&mut self, from_watcher: bool) {
+        // The watcher compares composer.json's time with this one. Without it
+        // the first change to any file after opening the project announced
+        // "composer.json updated" (or the missing vendor/) and replaced
+        // whatever the status line said.
+        self.composer_mtime = std::fs::metadata(self.ws.root.join("composer.json"))
+            .and_then(|m| m.modified())
+            .ok();
         match phpide_php::composer::discover(&self.ws.root) {
             Ok(info) => {
                 let had_vendor = self.composer.as_ref().map(|c| c.vendor_present);
@@ -894,13 +901,16 @@ pub(crate) fn start_watcher(
         if let Ok(event) = res {
             // Reading a file is not a change (and the IDE's own reads would
             // otherwise trigger endless reloads); Git's metadata is not
-            // project content.
+            // project content. composer.json counts: a change to it alone
+            // has to reach the Composer discovery.
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
             }
             let relevant = event.paths.iter().any(|p| {
                 !p.components().any(|c| c.as_os_str() == ".git")
-                    && (p.is_dir() || phpide_php::Php::is_php_file(p))
+                    && (p.is_dir()
+                        || phpide_php::Php::is_php_file(p)
+                        || p.file_name().is_some_and(|n| n == "composer.json"))
             });
             if relevant {
                 let _ = tx.send(());

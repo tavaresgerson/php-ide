@@ -57,6 +57,41 @@ pub(crate) fn step_until(
 }
 
 #[test]
+fn composer_json_is_announced_only_when_it_changes() {
+    let (_dir, root) = project();
+    let mut harness = harness(&root, vec![]);
+    harness.run_steps(2);
+    // Steps until the watcher has seen a change and the IDE handled it.
+    let settle = |h: &mut Harness<'static, PhpIdeApp>| {
+        step_until(h, "the change", |h| {
+            h.state().change_pending_since.is_some()
+        });
+        step_until(h, "the refresh", |h| {
+            h.state().change_pending_since.is_none()
+        });
+    };
+
+    // Another file changes: the status line keeps what it said.
+    harness.state_mut().ws.message = "Reformatted App.php".into();
+    std::fs::write(root.join("src/Other.php"), "<?php\n").unwrap();
+    settle(&mut harness);
+    assert_eq!(harness.state().ws.message, "Reformatted App.php");
+
+    // composer.json itself changes: it is read again and announced.
+    std::fs::write(root.join("composer.json"), r#"{"name": "acme/app"}"#).unwrap();
+    settle(&mut harness);
+    assert!(
+        harness
+            .state()
+            .ws
+            .message
+            .starts_with("composer.json updated: acme/app"),
+        "{}",
+        harness.state().ws.message
+    );
+}
+
+#[test]
 fn project_tree_expands_folders_and_opens_files_on_click() {
     let (_dir, root) = project();
     let mut harness = harness(&root, Vec::new());

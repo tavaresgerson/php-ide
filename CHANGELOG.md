@@ -154,6 +154,9 @@ Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
   the documentation beside it) stayed 64 px tall.
 - Side-by-side diff: a band at the bottom stayed empty and the scroll went
   past the end of the file.
+- The first change to any file after opening a project announced
+  "composer.json updated" (or the missing `vendor/`) and replaced the status
+  line's message; and a change to `composer.json` alone was not noticed.
 
 ## [Unreleased] — 1.2
 
