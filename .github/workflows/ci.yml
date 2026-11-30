@@ -58,9 +58,11 @@ jobs:
         run: |
           cargo test -p phpide-ui --locked --features experimental 2>&1 | tee test-experimental.log \
             || { bash scripts/ci-test-failures.sh test-experimental.log; exit 1; }
-      # Bruno runs the collections the IDE writes (Phase 19 gate). The CLI
-      # is pinned: a new Bruno is a deliberate update.
-      - name: Bruno CLI against collections written by the IDE
+      # Bruno runs the collections the IDE writes (Phase 19 gate), and a
+      # collection with scripts, assertions and tests gives the same results
+      # in Bruno and in the IDE's runner (Phase 20 gate). The CLI is pinned:
+      # a new Bruno is a deliberate update.
+      - name: Bruno CLI against the IDE's collections and runner
         shell: bash
         run: |
           npm install --global @usebruno/cli@4.4.0

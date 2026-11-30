@@ -667,7 +667,8 @@ CI run.
     `.phpide/datasources.local.json` (plain text, out of Git, the same on
     every system), database, SSL/TLS, SSH tunnel),
     test connection, drivers for MySQL/MariaDB, PostgreSQL, SQLite,
-    Oracle, Redis, Databricks, MongoDB, SQL Server and ClickHouse first.
+    Oracle, Redis, MongoDB, SQL Server and ClickHouse first (Databricks
+    left the plan on 2026-11-29).
   - Database Explorer tool window: schemas, tables, views, columns,
     keys, indexes, routines, triggers; filter, refresh, DDL of an object.
   - Query console and SQL files attached to a data source: SQL
@@ -685,7 +686,7 @@ CI run.
     containers (CI) connects and browses the explorer, runs queries with
     completion, edits data in the grid and exports/imports a table, and
     the additional drivers have their own gates.
-- [ ] **HTTP client like Bruno** (<https://www.usebruno.com>): collections
+- [x] **HTTP client like Bruno** (<https://www.usebruno.com>): collections
       stored as plain-text files in the repository (Bruno's `.bru` and
       OpenCollection YAML, so collections open in both tools), folders
       and requests in tabs, environments with variables and `.env`
@@ -704,6 +705,18 @@ CI run.
     `gate_http_client` against a local API, and CI runs the collections
     the IDE writes with the Bruno CLI. Assertions, scripts and running a
     folder are Phase 20.
+  - **Phase 20 done (2026-11-29):** Bruno's scripts (pre-request,
+    post-response, tests) in an embedded QuickJS with `req`, `res`,
+    `bru`, `test`, `expect`/`assert` and `console`, in the collection's
+    script flow; `vars:post-response` and the declarative assertions;
+    collection and folder runs in the Run tool window's test tree (HTTP
+    Collection run configurations, Rerun Failed, `setNextRequest`, skip,
+    stop, delay, bail). Gate `gate_http_runner`, and CI runs the same
+    collection with the Bruno CLI and compares the results. Also:
+    collection and folder settings, Digest auth, drag and drop in the
+    tree, attached projects' collections, response headers in the data
+    grid and GraphQL completion from the schema. WebSocket and gRPC are
+    Phase 23 (2.3).
 
 #### 3.x
 
@@ -747,8 +760,6 @@ On top of the 1.x/2.x/3.x list above:
 - Git: line-by-line staging inside a hunk; editing the right side of a
   diff; a three-way merge tool; interactive rebase; stash; cherry-pick and
   checkout of a revision from the log; credential prompts inside the IDE.
-- Database (part of the 2.x item): an explicit row count in the grid
-  (Phase 17). TLS and SSH tunnels are done (Phase 14).
 - Optional / after-v1.0 requirements: RF-PRJ-09, RF-PRJ-15, RF-NAV-03,
   RF-NAV-09, RF-NAV-23, RF-NAV-27, RF-SEL-06, RF-TAB-12 (analysis colors),
   RF-TAB-13, RF-TAB-18, RF-HL-13, RF-HL-15.

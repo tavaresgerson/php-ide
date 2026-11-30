@@ -453,3 +453,70 @@ fn gate_http_runner_scripts_checks_and_runs() {
         "the list closes"
     );
 }
+
+/// Review images (not a test of behaviour): the collection run in the Run
+/// tool window, the request's Tests and Script sections, the Collection
+/// Settings dialog and the GraphQL completion.
+#[test]
+#[ignore = "writes review images"]
+fn http_runner_screenshots() {
+    use crate::design::{install, snapshot, Density, Theme, ThemeId};
+    let server = TestServer::api();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("index.php"), "<?php\n").unwrap();
+    let (root, [login, secure, _broken]) = collection(&project, &server.url(""));
+    let mut h = harness(&project, Vec::new());
+    h.state_mut().tw.set_visible(ToolWindow::Project, false);
+    h.state_mut().tw.set_visible(ToolWindow::HttpClient, true);
+    step_until(&mut h, "the scan", |h| {
+        h.state().http.scanned && !h.state().http.collections.is_empty()
+    });
+    h.state_mut().http.tree.expanded.insert(root.clone());
+    send(&mut h, &login);
+    send(&mut h, &secure);
+    crate::http_client::run::run_path(h.state_mut(), &root);
+    wait_run(&mut h);
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let shot = |h: &mut H, name: &str| {
+        let ctx = h.ctx.clone();
+        h.run_steps(3);
+        let image = snapshot::render(&ctx, egui::vec2(1440.0, 900.0), 8, |ui| {
+            h.state_mut().frame_ui(ui)
+        });
+        image.write_png(&out.join(format!("{name}.png")));
+    };
+    for (theme, label) in [
+        (ThemeId::Dark, "dark"),
+        (ThemeId::Light, "light"),
+        (ThemeId::HighContrast, "high-contrast"),
+    ] {
+        install(&h.ctx.clone(), Theme::new(theme, Density::Comfortable));
+        shot(&mut h, &format!("http-run-{label}"));
+    }
+    install(
+        &h.ctx.clone(),
+        Theme::new(ThemeId::Dark, Density::Comfortable),
+    );
+    // Secure again: an assertion fails (no token after Clear).
+    h.state_mut()
+        .http
+        .session
+        .lock()
+        .unwrap()
+        .clear_runtime(&root);
+    send(&mut h, &secure);
+    shot(&mut h, "http-request-tests-dark");
+    section(&mut h, "Assert");
+    shot(&mut h, "http-request-assert-dark");
+    assert!(crate::http_client::open_request(h.state_mut(), &login));
+    h.run_steps(3);
+    section(&mut h, "Script");
+    shot(&mut h, "http-request-script-dark");
+    crate::http_client::settings::open(h.state_mut(), &root);
+    h.run_steps(5);
+    section(&mut h, "Auth");
+    shot(&mut h, "http-collection-settings-dark");
+}

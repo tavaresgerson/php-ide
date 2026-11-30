@@ -4,7 +4,7 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased] — 2.x
 
-Phases 17, 18, 19 and 22, and the Flatpak terminal (2026-11-29).
+Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
 
 ### Added
 
@@ -76,9 +76,46 @@ Phases 17, 18, 19 and 22, and the Flatpak terminal (2026-11-29).
   command (also by pasting it into the URL field); Copy as cURL, PHP
   (Guzzle) and PHP (ext-curl). CI runs the collections the IDE writes
   with the Bruno CLI.
+- Scripts, assertions and tests (Phase 20), as Bruno runs them: the
+  pre-request and post-response scripts and the tests of the collection,
+  its folders and the request run in an embedded JavaScript engine
+  (QuickJS, nothing to install), in the collection's script flow
+  (sandwich or sequential), with Bruno's `req` (URL, method, headers,
+  body, timeout — before the variables are replaced), `res`, `bru`
+  (runtime and environment variables, `setNextRequest`, the runner's skip
+  and stop, `sleep`, `interpolate`…), `test`, Chai-style `expect` and
+  `assert`, `console`, timers and `btoa`/`atob`; Node modules
+  (`require`) are refused with a clear message. `vars:post-response` and
+  the declarative assertions (`eq`, `in`, `contains`, `matches`,
+  `between`, `isJson`… — all of Bruno's operators) run after the
+  response. A script is stopped after 30 s, and an error names the script
+  and its line. Variables set by scripts live for the session (Clear
+  Runtime Variables) and appear among the variables in force.
+- The request tab has Script, Assert and Tests sections, and post-response
+  variables under Vars; the response's Tests section lists the
+  assertions and tests that passed or failed, the scripts' errors and the
+  console. Collection Settings and Folder Settings edit what their
+  requests inherit: headers, auth, variables, scripts, tests and docs.
+- Collection and folder runs (Phase 20): Run Collection / Run Folder in
+  the HTTP Client, or an HTTP Collection run configuration (environment,
+  folder, delay, stop at the first failure), run in the Run tool window's
+  test tree — a suite per folder and request, a test per assertion and
+  `test()` — with the run's log and a summary; Rerun, Stop and Rerun
+  Failed Tests (only the requests that failed); a failed check opens its
+  request. CI runs a collection with scripts, assertions and tests in the
+  Bruno CLI and in the IDE and compares the results.
+- Digest authentication (MD5 and SHA-256, `-sess`, `qop=auth`).
+- The HTTP Client tree moves requests and folders by drag and drop (into
+  a folder, or before a sibling) and also lists the collections of
+  attached projects.
+- GraphQL: Fetch Schema reads the endpoint's schema by introspection, and
+  the query editor completes the fields of the type at the cursor (typing
+  or Ctrl+Space), with their arguments and types.
 
 ### Changed
 
+- HTTP Client: the response headers are shown in the data grid (select,
+  copy as TSV, resize columns).
 - Flatpak: the Terminal opens the user's shell on the host through
   `host-spawn` (bundled), with job control, Ctrl+C/Ctrl+Z, resize, the
   working folder followed and no process left behind.
