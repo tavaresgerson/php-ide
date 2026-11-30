@@ -234,6 +234,7 @@ pub struct Dialog {
     id: egui::Id,
     title: String,
     width: f32,
+    closable: bool,
 }
 
 impl Dialog {
@@ -242,11 +243,19 @@ impl Dialog {
             id: egui::Id::new(id_salt),
             title: title.into(),
             width: 440.0,
+            closable: true,
         }
     }
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
+        self
+    }
+
+    /// Without the close button, and Escape or a click outside do nothing:
+    /// for a question that must be answered with one of its buttons.
+    pub fn closable(mut self, closable: bool) -> Self {
+        self.closable = closable;
         self
     }
 
@@ -270,6 +279,7 @@ impl Dialog {
     ) -> DialogResponse<R> {
         let theme = crate::design::current(ctx);
         let backdrop = theme.palette.shadow;
+        let self_closable = self.closable;
         let mut close = false;
         let modal = egui::Modal::new(self.id)
             .backdrop_color(backdrop)
@@ -279,7 +289,7 @@ impl Dialog {
                     .show(ui, |ui| self.contents(ui, &mut close, body, footer))
                     .inner
             });
-        let dismissed = close || modal.should_close();
+        let dismissed = self_closable && (close || modal.should_close());
         DialogResponse {
             inner: modal.inner,
             dismissed,
@@ -318,11 +328,13 @@ impl Dialog {
                     .font(title_font())
                     .color(p.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if IconButton::new(IconId::Close, "Close").show(ui).clicked() {
-                    *close = true;
-                }
-            });
+            if self.closable {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if IconButton::new(IconId::Close, "Close").show(ui).clicked() {
+                        *close = true;
+                    }
+                });
+            }
         });
         ui.add_space(space::S5);
         let inner = body(ui);
@@ -338,6 +350,301 @@ impl Dialog {
         );
         inner
     }
+}
+
+/// In a dialog's footer (laid out right to left), puts `add` at the left
+/// end, away from the confirming buttons: Delete, Don't Save, Reset.
+pub fn footer_left<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        add(ui)
+    })
+    .inner
+}
+
+/// The body of a confirmation: the icon of what it asks (in a soft disc
+/// of its color) and `add` to its right — the question, details, a list
+/// of files, a checkbox. [`Confirm`] uses it; dialogs that confirm with
+/// more than text (Delete Branch, Rollback) use it directly.
+pub fn confirm_body<R>(
+    ui: &mut egui::Ui,
+    kind: ConfirmKind,
+    icon: Option<IconId>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let p = theme(ui).palette;
+    let color = kind.color(&p);
+    let icon = icon.unwrap_or(kind.icon());
+    ui.horizontal_top(|ui| {
+        let side = 40.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), side / 2.0, color.gamma_multiply(0.16));
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(22.0, 22.0)),
+            icon,
+            color,
+        );
+        ui.add_space(space::S5);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            // Level with the icon's middle when the text is one line.
+            ui.add_space(space::S2);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// What a confirmation asks: it sets the icon and its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmKind {
+    /// A choice (save before closing?).
+    Question,
+    /// Something to look at before going on (no WHERE, an open transaction).
+    Warning,
+    /// Destroys something (delete, drop, discard).
+    Danger,
+    Info,
+}
+
+impl ConfirmKind {
+    fn icon(self) -> IconId {
+        match self {
+            ConfirmKind::Question => IconId::Help,
+            ConfirmKind::Warning | ConfirmKind::Danger => IconId::Warning,
+            ConfirmKind::Info => IconId::Info,
+        }
+    }
+
+    fn color(self, p: &crate::design::tokens::Palette) -> egui::Color32 {
+        match self {
+            ConfirmKind::Question => p.accent,
+            ConfirmKind::Warning => p.warning,
+            ConfirmKind::Danger => p.error,
+            ConfirmKind::Info => p.info,
+        }
+    }
+}
+
+pub struct ConfirmResponse {
+    /// Index of the button clicked (in the order they were added), or of
+    /// the default one when Enter was pressed.
+    pub chosen: Option<usize>,
+    /// The close button, Escape or a click outside.
+    pub dismissed: bool,
+}
+
+/// The one confirmation dialog of the IDE (save, delete, discard, run
+/// anyway…): an icon for what it asks, the question, an optional detail,
+/// and the choices as buttons — the first one added is the default
+/// (rightmost, Enter); [`Confirm::button_left`] puts a choice at the
+/// left end (Don't Save).
+pub struct Confirm {
+    id: egui::Id,
+    title: String,
+    message: String,
+    detail: Option<String>,
+    /// Code shown in inset boxes under the text (the SQL that runs), each
+    /// with an optional caption.
+    code: Vec<(Option<String>, String)>,
+    kind: ConfirmKind,
+    icon: Option<IconId>,
+    width: f32,
+    /// (label, kind, at the left end).
+    buttons: Vec<(String, super::ButtonKind, bool)>,
+}
+
+impl Confirm {
+    pub fn new(id_salt: impl std::hash::Hash + std::fmt::Debug, title: impl Into<String>) -> Self {
+        Confirm {
+            id: egui::Id::new(id_salt),
+            title: title.into(),
+            message: String::new(),
+            detail: None,
+            code: Vec::new(),
+            kind: ConfirmKind::Question,
+            icon: None,
+            width: 460.0,
+            buttons: Vec::new(),
+        }
+    }
+
+    pub fn message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        self.detail = (!detail.is_empty()).then_some(detail);
+        self
+    }
+
+    pub fn kind(mut self, kind: ConfirmKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn code(mut self, code: impl Into<String>) -> Self {
+        self.code.push((None, code.into()));
+        self
+    }
+
+    /// Code with a caption above it ("Above", "Below").
+    pub fn code_captioned(mut self, caption: impl Into<String>, code: impl Into<String>) -> Self {
+        self.code.push((Some(caption.into()), code.into()));
+        self
+    }
+
+    /// Another icon than the kind's (a trash can for Delete).
+    pub fn icon(mut self, icon: IconId) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// A choice on the right, after (to the left of) the ones added before.
+    pub fn button(mut self, label: impl Into<String>, kind: super::ButtonKind) -> Self {
+        self.buttons.push((label.into(), kind, false));
+        self
+    }
+
+    /// A choice at the left end of the footer.
+    pub fn button_left(mut self, label: impl Into<String>, kind: super::ButtonKind) -> Self {
+        self.buttons.push((label.into(), kind, true));
+        self
+    }
+
+    /// Shows the confirmation as a modal over the whole window.
+    pub fn show(self, ctx: &egui::Context) -> ConfirmResponse {
+        let mut chosen = None;
+        let (id, title, width) = (self.id, self.title.clone(), self.width);
+        let enter =
+            ctx.input(|i| i.key_pressed(egui::Key::Enter)) && ctx.memory(|m| m.focused().is_none());
+        let shown = Dialog::new(id, title).width(width).show(
+            ctx,
+            |ui| self.body(ui),
+            |ui| chosen = self.footer(ui),
+        );
+        if chosen.is_none() && enter && !shown.dismissed {
+            chosen = self.default_choice();
+        }
+        ConfirmResponse {
+            chosen,
+            dismissed: shown.dismissed && chosen.is_none(),
+        }
+    }
+
+    /// Draws the confirmation inside `ui` (gallery and snapshots).
+    pub fn show_inline(self, ui: &mut egui::Ui) -> ConfirmResponse {
+        let mut chosen = None;
+        let shown = Dialog::new(self.id, self.title.clone())
+            .width(self.width)
+            .show_inline(ui, |ui| self.body(ui), |ui| chosen = self.footer(ui));
+        ConfirmResponse {
+            chosen,
+            dismissed: shown.dismissed,
+        }
+    }
+
+    fn default_choice(&self) -> Option<usize> {
+        self.buttons.iter().position(|(_, _, left)| !left)
+    }
+
+    fn body(&self, ui: &mut egui::Ui) {
+        let p = theme(ui).palette;
+        confirm_body(ui, self.kind, self.icon, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&self.message)
+                        .font(body_font())
+                        .color(p.text_primary),
+                )
+                .wrap(),
+            );
+            if let Some(detail) = &self.detail {
+                ui.add_space(space::S2);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(detail)
+                            .font(small_font())
+                            .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+            }
+            for (caption, code) in &self.code {
+                ui.add_space(space::S3);
+                if let Some(caption) = caption {
+                    ui.label(
+                        egui::RichText::new(caption)
+                            .font(small_font())
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(space::S1);
+                }
+                egui::Frame::new()
+                    .fill(p.bg_inset)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(radius::CONTROL))
+                    .inner_margin(egui::Margin::same(space::S4 as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(code).monospace().color(p.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+        });
+    }
+
+    /// The buttons (the footer is laid out right to left).
+    fn footer(&self, ui: &mut egui::Ui) -> Option<usize> {
+        let mut chosen = None;
+        #[cfg(test)]
+        CONFIRM_BUTTONS.with(|b| b.borrow_mut().clear());
+        let mut button = |ui: &mut egui::Ui, index: usize, label: &str, kind| {
+            let response = Button::new(label).kind(kind).show(ui);
+            #[cfg(test)]
+            CONFIRM_BUTTONS.with(|b| b.borrow_mut().push((label.to_string(), response.rect)));
+            if response.clicked() {
+                chosen = Some(index);
+            }
+        };
+        for (index, (label, kind, left)) in self.buttons.iter().enumerate() {
+            if !left {
+                button(ui, index, label, *kind);
+            }
+        }
+        if self.buttons.iter().any(|(_, _, left)| *left) {
+            footer_left(ui, |ui| {
+                for (index, (label, kind, left)) in self.buttons.iter().enumerate() {
+                    if *left {
+                        button(ui, index, label, *kind);
+                    }
+                }
+            });
+        }
+        chosen
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The buttons of the last confirmation drawn, by label (tests that
+    /// click through raw frames).
+    pub(crate) static CONFIRM_BUTTONS: std::cell::RefCell<Vec<(String, egui::Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Centered placeholder for an empty view, with an optional action.

@@ -23,12 +23,14 @@
 //! - [`testing`]: an HTTP server for tests.
 
 pub mod bru;
+pub mod bru_example;
 pub mod bru_map;
 pub mod client;
 pub mod collection;
 pub mod convert;
 pub mod cookies;
 pub mod digest;
+pub mod docs;
 pub mod exec;
 pub mod graphql;
 pub mod json;

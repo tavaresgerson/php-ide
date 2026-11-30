@@ -8,6 +8,7 @@
 
 pub(crate) mod dialogs;
 mod graphql_editor;
+pub(crate) mod highlight;
 mod panel;
 pub(crate) mod request_view;
 mod response_view;
@@ -115,6 +116,8 @@ pub(crate) struct HttpState {
     pub env_dialog: Option<dialogs::EnvDialog>,
     pub import_dialog: Option<dialogs::ImportDialog>,
     pub save_dialog: Option<dialogs::SaveDialog>,
+    /// Export Documentation of a collection or folder.
+    pub export_dialog: Option<dialogs::ExportDocsDialog>,
     pub settings_dialog: Option<settings::SettingsDialog>,
 }
 
@@ -145,6 +148,7 @@ impl HttpState {
             env_dialog: None,
             import_dialog: None,
             save_dialog: None,
+            export_dialog: None,
             settings_dialog: None,
         };
         if scan {
@@ -607,6 +611,120 @@ pub(crate) fn save_tab(app: &mut PhpIdeApp, index: usize) {
     }
 }
 
+/// The name of a new example: the status, numbered when it is taken.
+fn example_name(taken: &[phpide_http::model::Example], status: u16, reason: &str) -> String {
+    let base = format!("{status} {reason}").trim().to_string();
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.iter().any(|e| e.name == name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    name
+}
+
+/// Save as Example: the response of the tab, with the request as it is in
+/// the tab, written into the request file (the request's other edits stay
+/// unsaved). Bruno shows it under the request too.
+pub(crate) fn save_example(app: &mut PhpIdeApp, index: usize) {
+    use phpide_http::model::{Example, ExampleRequest, ExampleResponse};
+    let Some(tab) = app.http.tabs.tabs.get_mut(index) else {
+        return;
+    };
+    let Some(tabs::Outcome::Done(exchange)) = &tab.outcome else {
+        tab.status = "Send the request first: there is no response to save".into();
+        return;
+    };
+    let response = &exchange.response;
+    let (body_type, body) = match exchange.kind {
+        tabs::BodyKind::Json => ("json", exchange.pretty.clone()),
+        tabs::BodyKind::Xml => ("xml", exchange.pretty.clone()),
+        tabs::BodyKind::Html => ("html", exchange.raw.clone()),
+        tabs::BodyKind::Text => ("text", exchange.raw.clone()),
+        tabs::BodyKind::Empty => ("", String::new()),
+        // Images and other bytes stay out of the request file.
+        tabs::BodyKind::Image | tabs::BodyKind::Binary => (
+            "text",
+            format!(
+                "({} of {})",
+                response_view::human_size(response.body.len()),
+                response.content_type()
+            ),
+        ),
+    };
+    let request = &tab.file.value;
+    let example = Example {
+        name: example_name(&request.examples, response.status, &response.reason),
+        description: String::new(),
+        request: ExampleRequest {
+            url: request.url.clone(),
+            method: request.method.clone(),
+            query: request.query.clone(),
+            path: request.path.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+        },
+        response: ExampleResponse {
+            status: Some(response.status),
+            status_text: response.reason.clone(),
+            headers: response.headers.clone(),
+            body_type: body_type.into(),
+            body,
+        },
+        source: None,
+    };
+    let name = example.name.clone();
+    let mut examples = request.examples.clone();
+    examples.push(example);
+    let count = examples.len();
+    match tab.save_examples(examples) {
+        Ok(()) => {
+            tab.example = Some(count - 1);
+            tab.status = format!("Saved as example \"{name}\" (Examples)");
+        }
+        Err(e) => tab.status = e,
+    }
+}
+
+/// Asks before an example is deleted; deletes it from the request file.
+pub(crate) fn confirm_delete_example(app: &mut PhpIdeApp, ctx: &egui::Context) {
+    use crate::design::components::{ButtonKind, Confirm, ConfirmKind};
+    let Some(tab) = app
+        .http
+        .tabs
+        .tabs
+        .iter_mut()
+        .find(|t| t.confirm_delete_example.is_some())
+    else {
+        return;
+    };
+    let at = tab.confirm_delete_example.unwrap_or_default();
+    let Some(name) = tab.file.value.examples.get(at).map(|e| e.name.clone()) else {
+        tab.confirm_delete_example = None;
+        return;
+    };
+    let shown = Confirm::new(("http-delete-example", tab.id), "Delete Example")
+        .kind(ConfirmKind::Danger)
+        .icon(IconId::Trash)
+        .message(format!("Delete the example \"{name}\"?"))
+        .detail("It is removed from the request file.")
+        .button("Delete", ButtonKind::Danger)
+        .button("Cancel", ButtonKind::Secondary)
+        .show(ctx);
+    if shown.chosen == Some(0) {
+        let mut examples = tab.file.value.examples.clone();
+        examples.remove(at);
+        match tab.save_examples(examples) {
+            Ok(()) => tab.status = format!("Example \"{name}\" deleted"),
+            Err(e) => tab.status = e,
+        }
+        tab.example = tab.example.map(|i| i.saturating_sub(usize::from(i >= at)));
+    }
+    if shown.chosen.is_some() || shown.dismissed {
+        tab.confirm_delete_example = None;
+    }
+}
+
 /// The request of a tab as cURL or PHP code, as it would be sent.
 pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result<String, String> {
     let setup = setup(app, index).ok_or("The request is no longer in a collection")?;
@@ -665,6 +783,8 @@ pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result
         CopyAs::Curl => convert::to_curl(&wire, form.as_deref()),
         CopyAs::Guzzle => convert::to_guzzle(&wire, form.as_deref()),
         CopyAs::PhpCurl => convert::to_php_curl(&wire, form.as_deref()),
+        CopyAs::Fetch => convert::to_fetch(&wire, form.as_deref()),
+        CopyAs::Python => convert::to_python(&wire, form.as_deref()),
     })
 }
 
@@ -787,6 +907,8 @@ pub(crate) fn owns_shortcut(shortcut: &egui::KeyboardShortcut) -> bool {
         (alt_shift, Key::ArrowDown),
         (Modifiers::NONE, Key::F2),
         (Modifiers::SHIFT, Key::F6),
+        // Duplicate the request (in the editor: duplicate the line).
+        (Modifiers::COMMAND, Key::D),
     ]
     .iter()
     .any(|(modifiers, key)| {

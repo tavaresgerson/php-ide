@@ -135,6 +135,32 @@ pub fn create_request(
     Ok(path)
 }
 
+/// A copy of the request at `path` in the same folder, named `… copy`
+/// (`… copy 2` when taken), with everything in it — examples too. Bruno's
+/// Clone. Returns the new file.
+pub fn duplicate_request(c: &Collection, path: &Path) -> Result<PathBuf, String> {
+    let mut request = File::<Request>::open(c.format, path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?
+        .value;
+    let parent = path.parent().ok_or("The request has no folder")?;
+    let base = format!("{} copy", request.name.trim());
+    let mut name = base.clone();
+    let mut n = 2;
+    while parent
+        .join(format!("{}.{}", file_name_for(&name), c.format.ext()))
+        .exists()
+    {
+        name = format!("{base} {n}");
+        n += 1;
+    }
+    request.name = name;
+    // Saved again as Bruno writes them.
+    for example in &mut request.examples {
+        example.source = None;
+    }
+    create_request(c, parent, request)
+}
+
 /// Renames the request at `path`: its name and its file. Returns the file.
 pub fn rename_request(c: &Collection, path: &Path, name: &str) -> Result<PathBuf, String> {
     let name = checked(name)?;
@@ -524,6 +550,44 @@ mod tests {
         assert_eq!(find_collections(&own), std::slice::from_ref(&own));
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&own).unwrap();
+    }
+
+    #[test]
+    fn requests_are_duplicated_with_their_examples() {
+        use crate::model::{Example, ExampleResponse, KeyValue};
+        for format in [Format::Yaml, Format::Bru] {
+            let root = temp(&format!("duplicate-{format:?}"));
+            let c = create_collection(&root, "Shop", format).unwrap();
+            let mut request = Request::new("Users", "get", "/users");
+            request
+                .headers
+                .push(KeyValue::new("Accept", "application/json"));
+            request.examples.push(Example {
+                name: "200 OK".into(),
+                response: ExampleResponse {
+                    status: Some(200),
+                    status_text: "OK".into(),
+                    body_type: "json".into(),
+                    body: "[]".into(),
+                    ..ExampleResponse::default()
+                },
+                ..Example::default()
+            });
+            let original = create_request(&c, &root, request).unwrap();
+            let c = Collection::load(&root).unwrap();
+            let copy = duplicate_request(&c, &original).unwrap();
+            let c = Collection::load(&root).unwrap();
+            let again = duplicate_request(&c, &original).unwrap();
+            let read = |p: &Path| File::<Request>::open(format, p).unwrap().value;
+            let (a, b, d) = (read(&original), read(&copy), read(&again));
+            assert_eq!(b.name, "Users copy");
+            assert_eq!(d.name, "Users copy 2");
+            assert_eq!(b.headers, a.headers);
+            assert_eq!(b.examples.len(), 1);
+            assert_eq!(b.examples[0].content(), a.examples[0].content());
+            assert!(b.seq > a.seq);
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]

@@ -26,6 +26,21 @@ mod transfer;
 mod worker;
 
 pub(crate) use console::GuardedClose;
+
+/// The New Data Source dialog for `driver` (tests).
+#[cfg(test)]
+pub(crate) fn dialog_new_for_tests(driver: phpide_db::DriverKind) -> dialog::SourceDialog {
+    dialog::SourceDialog::new_source(driver)
+}
+
+/// A data source's color in `theme` (tests).
+#[cfg(test)]
+pub(crate) fn source_color_for_tests(
+    theme: &crate::design::Theme,
+    color: phpide_db::datasource::SourceColor,
+) -> eframe::egui::Color32 {
+    explorer::source_color(theme, color)
+}
 #[cfg(test)]
 pub(crate) use console::{ResultView, SqlFile as SqlFileView, SqlPrompt};
 #[cfg(test)]

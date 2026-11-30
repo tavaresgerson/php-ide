@@ -429,12 +429,20 @@ fn body(
     field(ui, "Color", |ui| {
         let mut labels = vec!["None"];
         labels.extend(SourceColor::ALL.iter().map(|color| color.label()));
+        let theme = crate::design::current(ui.ctx());
+        let mut swatches = vec![None];
+        swatches.extend(
+            SourceColor::ALL
+                .iter()
+                .map(|color| Some(super::explorer::source_color(&theme, *color))),
+        );
         let mut index = dialog
             .source
             .color
             .and_then(|color| SourceColor::ALL.iter().position(|c| *c == color))
             .map_or(0, |index| index + 1);
         if Select::new(("db-dialog", "color"), &mut index, &labels)
+            .swatches(&swatches)
             .width(140.0)
             .show(ui)
             .changed()

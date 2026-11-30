@@ -360,6 +360,61 @@ pub struct Request {
     pub tests: String,
     pub docs: String,
     pub settings: Settings,
+    /// Saved responses ("Save as Example" in Bruno), with the request that
+    /// got them.
+    pub examples: Vec<Example>,
+}
+
+/// A response saved with its request: Bruno's response examples, written
+/// in the request file (`example { … }` blocks in `.bru`, `examples:` in
+/// YAML).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Example {
+    pub name: String,
+    pub description: String,
+    pub request: ExampleRequest,
+    pub response: ExampleResponse,
+    /// The example as it was read (its `.bru` block or YAML node), written
+    /// back as it was; whoever changes the example clears it.
+    pub source: Option<ExampleSource>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExampleSource {
+    Bru(String),
+    Yaml(crate::yaml::Node),
+}
+
+/// The request of an example, as it was sent.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExampleRequest {
+    pub url: String,
+    /// Upper case.
+    pub method: String,
+    pub query: Vec<KeyValue>,
+    pub path: Vec<KeyValue>,
+    pub headers: Vec<KeyValue>,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExampleResponse {
+    pub status: Option<u16>,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    /// `json`, `xml`, `html`, `text`…
+    pub body_type: String,
+    pub body: String,
+}
+
+impl Example {
+    /// The example without its source (to compare what it says).
+    pub fn content(&self) -> Example {
+        Example {
+            source: None,
+            ..self.clone()
+        }
+    }
 }
 
 impl Request {

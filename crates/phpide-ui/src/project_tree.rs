@@ -1782,35 +1782,30 @@ fn dialogs(app: &mut PhpIdeApp, ctx: &egui::Context) {
             } else {
                 "Delete Items"
             };
-            let shown = Dialog::new("tree-delete", title).width(420.0).show(
-                ctx,
-                |ui| {
-                    let what = if paths.len() == 1 {
-                        format!(
-                            "Delete \"{}\"?",
-                            paths[0]
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        )
-                    } else {
-                        format!("Delete {} items?", paths.len())
-                    };
-                    ui.label(what);
-                    ui.label(
-                        egui::RichText::new("Items go to the Trash when the desktop has one.")
-                            .weak(),
-                    );
-                },
-                |ui| {
-                    if Button::primary("Delete").show(ui).clicked() {
-                        confirm = true;
-                    }
-                    if Button::new("Cancel").show(ui).clicked() {
-                        keep = false;
-                    }
-                },
-            );
+            let what = if paths.len() == 1 {
+                format!(
+                    "Delete \"{}\"?",
+                    paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            } else {
+                format!("Delete {} items?", paths.len())
+            };
+            let shown = crate::design::components::Confirm::new("tree-delete", title)
+                .kind(crate::design::components::ConfirmKind::Danger)
+                .icon(IconId::Trash)
+                .message(what)
+                .detail("Items go to the Trash when the desktop has one.")
+                .button("Delete", crate::design::components::ButtonKind::Danger)
+                .button("Cancel", crate::design::components::ButtonKind::Secondary)
+                .show(ctx);
+            match shown.chosen {
+                Some(0) => confirm = true,
+                Some(_) => keep = false,
+                None => {}
+            }
             if shown.dismissed {
                 keep = false;
             }

@@ -5,8 +5,12 @@
 
 use eframe::egui;
 
+/// Where the lens preview goes: left of the pointer on the scrollbar (it
+/// never covers the scrollbar itself), below it and inside the viewport.
 pub fn popup_position(pointer: egui::Pos2, viewport: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
-    let x = (viewport.right() - size.x - 12.0).max(viewport.left());
+    let x = (pointer.x - size.x - 16.0)
+        .min(viewport.right() - size.x)
+        .max(viewport.left());
     let max_y = (viewport.bottom() - size.y).max(viewport.top());
     let y = (pointer.y + 12.0).clamp(viewport.top(), max_y);
     egui::pos2(x, y)
@@ -66,6 +70,14 @@ mod tests {
         assert_eq!(
             popup_position(egui::pos2(490.0, 0.0), viewport, size).y,
             20.0
+        );
+        // Left of the pointer, never over it; clamped to the viewport.
+        let at = popup_position(egui::pos2(490.0, 50.0), viewport, size);
+        assert_eq!(at.x, 174.0);
+        assert!(at.x + size.x < 490.0);
+        assert_eq!(
+            popup_position(egui::pos2(100.0, 50.0), viewport, size).x,
+            10.0
         );
         assert!(markers_are_current(4, 4, false));
         assert!(!markers_are_current(4, 5, false));

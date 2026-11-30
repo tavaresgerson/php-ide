@@ -15,8 +15,8 @@ use phpide_icons::IconId;
 use super::dialog::SourceDialog;
 use super::{DatabaseState, DropRequest, Link};
 use crate::design::components::{
-    menu_check_item, menu_item, menu_separator, menu_submenu, Button, ButtonKind, Dialog,
-    EmptyState, IconButton, Spinner, TextInput, TreeRow,
+    menu_check_item, menu_item, menu_separator, menu_submenu, Button, ButtonKind, EmptyState,
+    IconButton, Spinner, TextInput, TreeRow,
 };
 use crate::design::tokens::{space, typography};
 use crate::PhpIdeApp;
@@ -251,17 +251,22 @@ impl Row {
     }
 }
 
-/// A data source's color in the current theme.
+/// A data source's color in the current theme (`tokens::source_colors`).
 pub(crate) fn source_color(theme: &crate::design::Theme, color: SourceColor) -> Color32 {
-    let p = &theme.palette;
-    match color {
-        SourceColor::Red => p.error,
-        SourceColor::Orange => p.warning,
-        SourceColor::Yellow => p.git_modified,
-        SourceColor::Green => p.success,
-        SourceColor::Blue => p.info,
-        SourceColor::Violet => theme.syntax.keyword,
-        SourceColor::Gray => p.text_muted,
+    use crate::design::tokens::source_colors as c;
+    let (dark, light) = match color {
+        SourceColor::Red => c::RED,
+        SourceColor::Orange => c::ORANGE,
+        SourceColor::Yellow => c::YELLOW,
+        SourceColor::Green => c::GREEN,
+        SourceColor::Blue => c::BLUE,
+        SourceColor::Violet => c::VIOLET,
+        SourceColor::Gray => c::GRAY,
+    };
+    if theme.id.is_dark() {
+        dark
+    } else {
+        light
     }
 }
 
@@ -1463,41 +1468,21 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
 }
 
 fn confirmations(app: &mut PhpIdeApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
-    let p = crate::design::current(ctx).palette;
+    use crate::design::components::{Confirm, ConfirmKind};
     if let Some(request) = app.db.confirm_drop.clone() {
-        let mut close = false;
-        let response = Dialog::new("db-confirm-drop", format!("Drop {}?", request.label)).show(
-            ctx,
-            |ui| {
-                ui.label("This cannot be undone. PHP IDE will run:");
-                ui.add_space(space::S3);
-                egui::Frame::new()
-                    .fill(p.bg_inset)
-                    .inner_margin(egui::Margin::same(space::S4 as i8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(&request.sql)
-                                .monospace()
-                                .color(p.text_primary),
-                        );
-                    });
-            },
-            |ui| {
-                if Button::new("Drop")
-                    .kind(ButtonKind::Danger)
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(Action::Drop(request.clone()));
-                    close = true;
-                }
-                if Button::new("Cancel").show(ui).clicked() {
-                    close = true;
-                }
-            },
-        );
-        if close || response.dismissed {
+        let shown = Confirm::new("db-confirm-drop", format!("Drop {}?", request.label))
+            .kind(ConfirmKind::Danger)
+            .icon(IconId::Trash)
+            .message("This cannot be undone. PHP IDE will run:")
+            .code(&request.sql)
+            .width(520.0)
+            .button("Drop", ButtonKind::Danger)
+            .button("Cancel", ButtonKind::Secondary)
+            .show(ctx);
+        if shown.chosen == Some(0) {
+            actions.push(Action::Drop(request.clone()));
+        }
+        if shown.chosen.is_some() || shown.dismissed {
             app.db.confirm_drop = None;
         }
     }
@@ -1507,34 +1492,21 @@ fn confirmations(app: &mut PhpIdeApp, ctx: &egui::Context, actions: &mut Vec<Act
             .source(&id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let mut close = false;
-        let response = Dialog::new(
-            "db-confirm-remove",
-            format!("Remove data source \"{name}\"?"),
-        )
-        .show(
-            ctx,
-            |ui| {
-                ui.label(
-                    "The data source and its saved password are removed from this project. \
-                     The database itself is not changed.",
-                );
-            },
-            |ui| {
-                if Button::new("Remove")
-                    .kind(ButtonKind::Danger)
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(Action::Remove(id.clone()));
-                    close = true;
-                }
-                if Button::new("Cancel").show(ui).clicked() {
-                    close = true;
-                }
-            },
-        );
-        if close || response.dismissed {
+        let shown = Confirm::new("db-confirm-remove", "Remove Data Source")
+            .kind(ConfirmKind::Danger)
+            .icon(IconId::Trash)
+            .message(format!("Remove data source \"{name}\"?"))
+            .detail(
+                "The data source and its saved password are removed from this project. \
+                 The database itself is not changed.",
+            )
+            .button("Remove", ButtonKind::Danger)
+            .button("Cancel", ButtonKind::Secondary)
+            .show(ctx);
+        if shown.chosen == Some(0) {
+            actions.push(Action::Remove(id.clone()));
+        }
+        if shown.chosen.is_some() || shown.dismissed {
             app.db.confirm_remove = None;
         }
     }

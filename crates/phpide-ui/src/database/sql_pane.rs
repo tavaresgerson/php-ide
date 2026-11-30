@@ -17,8 +17,8 @@ use super::console::{
 };
 use super::Link;
 use crate::design::components::{
-    paint_icon, splitter, Button, ButtonKind, DataGrid, Dialog, GridCell, GridSource, IconButton,
-    ListRow, Select, Spinner, SplitAxis, Tab, TextInput,
+    paint_icon, splitter, Button, ButtonKind, Confirm, ConfirmKind, DataGrid, Dialog, GridCell,
+    GridSource, IconButton, ListRow, Select, Spinner, SplitAxis, Tab, TextInput,
 };
 use crate::design::tokens::{space, typography};
 use crate::editor_area::Pane;
@@ -851,124 +851,90 @@ impl PhpIdeApp {
             return;
         };
         let p = crate::design::current(ctx).palette;
-        let code = |ui: &mut egui::Ui, sql: &str| {
-            egui::Frame::new()
-                .fill(p.bg_inset)
-                .inner_margin(egui::Margin::same(space::S4 as i8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(first_line(sql, 200))
-                            .monospace()
-                            .color(p.text_primary),
-                    );
-                });
-        };
         let mut close = false;
         let mut run: Option<PendingRun> = None;
         let mut prompt_after = prompt.clone();
         match &prompt {
             SqlPrompt::Choose { before, after, all } => {
-                let response = Dialog::new("sql-choose", "Execute which statement?")
-                    .width(520.0)
-                    .show(
-                        ctx,
-                        |ui| {
-                            ui.label("The caret is between statements.");
-                            for (label, sql) in [("Above", before), ("Below", after)] {
-                                if let Some(sql) = sql {
-                                    ui.add_space(space::S3);
-                                    ui.label(
-                                        egui::RichText::new(label)
-                                            .size(typography::SMALL)
-                                            .color(p.text_secondary),
-                                    );
-                                    code(ui, sql);
-                                }
-                            }
-                        },
-                        |ui| {
-                            if Button::new("Cancel").show(ui).clicked() {
-                                close = true;
-                            }
-                            if Button::new(format!("Whole File ({})", all.len()))
-                                .show(ui)
-                                .clicked()
-                            {
-                                run = Some(PendingRun::new(all.clone()));
-                            }
-                            if let Some(sql) = after {
-                                if Button::new("Statement Below").show(ui).clicked() {
-                                    run = Some(PendingRun::new(vec![sql.clone()]));
-                                }
-                            }
-                            if let Some(sql) = before {
-                                if Button::primary("Statement Above").show(ui).clicked() {
-                                    run = Some(PendingRun::new(vec![sql.clone()]));
-                                }
-                            }
-                        },
-                    );
-                close |= response.dismissed;
+                let mut confirm = Confirm::new("sql-choose", "Execute Which Statement?")
+                    .width(560.0)
+                    .message("The caret is between statements.");
+                // The choices, in the order of the buttons.
+                let mut choices: Vec<Option<Vec<String>>> = Vec::new();
+                for (caption, sql) in [("Above", before), ("Below", after)] {
+                    if let Some(sql) = sql {
+                        confirm = confirm.code_captioned(caption, first_line(sql, 200));
+                    }
+                }
+                if let Some(sql) = before {
+                    confirm = confirm.button("Statement Above", ButtonKind::Primary);
+                    choices.push(Some(vec![sql.clone()]));
+                }
+                if let Some(sql) = after {
+                    confirm = confirm.button("Statement Below", ButtonKind::Secondary);
+                    choices.push(Some(vec![sql.clone()]));
+                }
+                confirm =
+                    confirm.button(format!("Whole File ({})", all.len()), ButtonKind::Secondary);
+                choices.push(Some(all.clone()));
+                confirm = confirm.button("Cancel", ButtonKind::Secondary);
+                choices.push(None);
+                let shown = confirm.show(ctx);
+                match shown.chosen.and_then(|index| choices.get(index).cloned()) {
+                    Some(Some(statements)) => run = Some(PendingRun::new(statements)),
+                    Some(None) => close = true,
+                    None => {}
+                }
+                close |= shown.dismissed;
             }
             SqlPrompt::Analyze { pending } => {
                 let statement = pending.statements.first().cloned().unwrap_or_default();
-                let response = Dialog::new("sql-analyze", "Run EXPLAIN ANALYZE?")
-                    .width(520.0)
-                    .show(
-                        ctx,
-                        |ui| {
-                            ui.label(
-                                "EXPLAIN ANALYZE runs the statement to measure it. It runs in a \
-                                 transaction that is rolled back, so no data changes, but it \
-                                 takes as long as the statement itself.",
-                            );
-                            ui.add_space(space::S3);
-                            code(ui, &statement);
-                        },
-                        |ui| {
-                            if Button::new("Cancel").show(ui).clicked() {
-                                close = true;
-                            }
-                            if Button::primary("Run and Explain").show(ui).clicked() {
-                                let mut confirmed = pending.clone();
-                                confirmed.confirmed = true;
-                                run = Some(confirmed);
-                            }
-                        },
-                    );
-                close |= response.dismissed;
+                let shown = Confirm::new("sql-analyze", "Run EXPLAIN ANALYZE?")
+                    .kind(ConfirmKind::Warning)
+                    .width(560.0)
+                    .message(
+                        "EXPLAIN ANALYZE runs the statement to measure it. It runs in a \
+                         transaction that is rolled back, so no data changes, but it \
+                         takes as long as the statement itself.",
+                    )
+                    .code(first_line(&statement, 200))
+                    .button("Run and Explain", ButtonKind::Primary)
+                    .button("Cancel", ButtonKind::Secondary)
+                    .show(ctx);
+                match shown.chosen {
+                    Some(0) => {
+                        let mut confirmed = pending.clone();
+                        confirmed.confirmed = true;
+                        run = Some(confirmed);
+                    }
+                    Some(_) => close = true,
+                    None => {}
+                }
+                close |= shown.dismissed;
             }
             SqlPrompt::Unbounded {
                 verb,
                 statement,
                 pending,
             } => {
-                let response = Dialog::new("sql-unbounded", format!("{verb} without WHERE?"))
-                    .width(520.0)
-                    .show(
-                        ctx,
-                        |ui| {
-                            ui.label("This statement changes every row of the table:");
-                            ui.add_space(space::S3);
-                            code(ui, statement);
-                        },
-                        |ui| {
-                            if Button::new("Execute")
-                                .kind(ButtonKind::Danger)
-                                .show(ui)
-                                .clicked()
-                            {
-                                let mut confirmed = pending.clone();
-                                confirmed.confirmed = true;
-                                run = Some(confirmed);
-                            }
-                            if Button::new("Cancel").show(ui).clicked() {
-                                close = true;
-                            }
-                        },
-                    );
-                close |= response.dismissed;
+                let shown = Confirm::new("sql-unbounded", format!("{verb} without WHERE?"))
+                    .kind(ConfirmKind::Danger)
+                    .width(560.0)
+                    .message("This statement changes every row of the table:")
+                    .code(first_line(statement, 200))
+                    .button("Execute", ButtonKind::Danger)
+                    .button("Cancel", ButtonKind::Secondary)
+                    .show(ctx);
+                match shown.chosen {
+                    Some(0) => {
+                        let mut confirmed = pending.clone();
+                        confirmed.confirmed = true;
+                        run = Some(confirmed);
+                    }
+                    Some(_) => close = true,
+                    None => {}
+                }
+                close |= shown.dismissed;
             }
             SqlPrompt::Parameters {
                 keys,
@@ -1285,33 +1251,20 @@ impl PhpIdeApp {
             )
         };
         let all = if names.len() > 1 { " All" } else { "" };
-        let mut choice: Option<Option<bool>> = None;
-        let response = Dialog::new("sql-close-transaction", "Transaction open")
-            .width(480.0)
-            .show(
-                ctx,
-                |ui| {
-                    ui.label(text);
-                },
-                |ui| {
-                    if Button::new("Cancel").show(ui).clicked() {
-                        choice = Some(None);
-                    }
-                    if Button::new(format!("Rollback{all}"))
-                        .kind(ButtonKind::Danger)
-                        .show(ui)
-                        .clicked()
-                    {
-                        choice = Some(Some(false));
-                    }
-                    if Button::primary(format!("Commit{all}")).show(ui).clicked() {
-                        choice = Some(Some(true));
-                    }
-                },
-            );
-        if response.dismissed {
-            choice = Some(None);
-        }
+        let shown = Confirm::new("sql-close-transaction", "Transaction Open")
+            .kind(ConfirmKind::Warning)
+            .width(500.0)
+            .message(text)
+            .button("Cancel", ButtonKind::Secondary)
+            .button(format!("Rollback{all}"), ButtonKind::Danger)
+            .button(format!("Commit{all}"), ButtonKind::Primary)
+            .show(ctx);
+        let choice: Option<Option<bool>> = match shown.chosen {
+            Some(1) => Some(Some(false)),
+            Some(2) => Some(Some(true)),
+            Some(_) => Some(None),
+            None => shown.dismissed.then_some(None),
+        };
         let Some(choice) = choice else {
             return;
         };

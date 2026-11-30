@@ -10,6 +10,7 @@ use phpide_http::model::*;
 use phpide_http::vars::{references, Vars};
 use phpide_icons::IconId;
 
+pub(crate) use super::highlight::Language;
 use super::tabs::{RequestTab, Section};
 use super::METHODS;
 use crate::design::components::{
@@ -31,6 +32,10 @@ pub(crate) enum ViewAction {
     ClearToken,
     Reveal,
     SaveResponse,
+    /// Saves the response in the request ("Save as Example").
+    SaveExample,
+    RenameExample(usize, String),
+    DeleteExample(usize),
     ClearCookies,
     ClearRuntime,
     FetchSchema,
@@ -41,6 +46,8 @@ pub(crate) enum CopyAs {
     Curl,
     Guzzle,
     PhpCurl,
+    Fetch,
+    Python,
 }
 
 impl CopyAs {
@@ -49,6 +56,8 @@ impl CopyAs {
             CopyAs::Curl => "Copy as cURL",
             CopyAs::Guzzle => "Copy as PHP (Guzzle)",
             CopyAs::PhpCurl => "Copy as PHP (ext-curl)",
+            CopyAs::Fetch => "Copy as JavaScript (fetch)",
+            CopyAs::Python => "Copy as Python (requests)",
         }
     }
 }
@@ -94,20 +103,29 @@ pub(crate) fn tick(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
     response.changed()
 }
 
+/// A code text area colored as `language`, with `{{variables}}` green or
+/// red by whether `vars` has them (when given).
 pub(crate) fn code_area(
     ui: &mut egui::Ui,
     text: &mut String,
     id: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     rows: usize,
+    language: Language,
+    vars: Option<&Vars>,
 ) -> bool {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let colors = super::highlight::Palette::of(ui.ctx(), font);
+    let marks = super::highlight::Marks { vars, found: &[] };
+    let mut layouter = super::highlight::layouter(language, marks, &colors, true);
     let response = ui.add(
         egui::TextEdit::multiline(text)
             .id_salt(id)
             .code_editor()
             .desired_rows(rows)
             .desired_width(f32::INFINITY)
-            .lock_focus(true),
+            .lock_focus(true)
+            .layouter(&mut layouter),
     );
     name(ui, &response, label);
     response.changed()
@@ -170,6 +188,82 @@ pub(crate) fn row_ids(
     (table.with(("name", row)), table.with(("value", row)))
 }
 
+/// Gap between the cells of a table row.
+const CELL_GAP: f32 = space::S3;
+/// Width of the enable column (a checkbox without text).
+const CHECK_COLUMN: f32 = 16.0 + space::S3;
+
+/// The columns of the editable tables (query and path parameters, headers,
+/// form fields, variables, environments, assertions): an enable check, a
+/// name, an optional fixed middle column (a type, an operator), a value
+/// and icon buttons — the same widths and gaps in every row, the header
+/// and the row that adds one.
+#[derive(Clone, Copy)]
+pub(crate) struct Columns {
+    pub name: f32,
+    pub middle: f32,
+    pub value: f32,
+}
+
+impl Columns {
+    /// Columns for the width left in `ui`; `actions` icon buttons per row.
+    pub(crate) fn new(ui: &egui::Ui, name_max: f32, middle: f32, actions: usize) -> Columns {
+        let m = crate::design::current(ui.ctx()).metrics;
+        let width = ui.available_width();
+        let actions_w = actions as f32 * (m.icon_button + CELL_GAP);
+        let middle_w = if middle > 0.0 { middle + CELL_GAP } else { 0.0 };
+        let name = (width * 0.34).clamp(110.0, name_max);
+        let value =
+            (width - CHECK_COLUMN - CELL_GAP - name - CELL_GAP - middle_w - actions_w).max(100.0);
+        Columns {
+            name,
+            middle,
+            value,
+        }
+    }
+
+    /// A row: cells laid out left to right with the table's gap.
+    pub(crate) fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CELL_GAP;
+            add(ui)
+        })
+        .inner
+    }
+
+    /// The empty enable cell of the header and of the row that adds one.
+    pub(crate) fn blank_check(ui: &mut egui::Ui) {
+        let height = crate::design::current(ui.ctx()).metrics.min_target;
+        ui.allocate_exact_size(egui::vec2(CHECK_COLUMN, height), egui::Sense::hover());
+    }
+
+    /// Column titles over the rows: name, middle (when there is one) and
+    /// value.
+    pub(crate) fn header(&self, ui: &mut egui::Ui, name: &str, middle: &str, value: &str) {
+        let p = crate::design::current(ui.ctx()).palette;
+        let title = |ui: &mut egui::Ui, text: &str, width: f32| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+            ui.painter().text(
+                rect.left_center() + egui::vec2(space::S4, 0.0),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::proportional(typography::SMALL),
+                p.text_secondary,
+            );
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CELL_GAP;
+            ui.allocate_exact_size(egui::vec2(CHECK_COLUMN, 18.0), egui::Sense::hover());
+            title(ui, name, self.name);
+            if self.middle > 0.0 {
+                title(ui, middle, self.middle);
+            }
+            title(ui, value, self.value);
+        });
+        ui.add_space(space::S1);
+    }
+}
+
 /// Enabled / name / value rows, a delete button each, and an empty row
 /// that adds one. Returns whether anything changed.
 pub(crate) fn kv_table(
@@ -181,28 +275,42 @@ pub(crate) fn kv_table(
 ) -> bool {
     let mut changed = false;
     let mut remove = None;
-    let width = ui.available_width();
-    let name_w = (width * 0.35).clamp(120.0, 320.0);
-    let value_w = (width - name_w - 90.0).max(120.0);
+    let columns = Columns::new(ui, 320.0, 0.0, usize::from(!fixed_names));
+    let ids = |i| row_ids(("http-kv", id.0, id.1), i);
+    columns.header(ui, "Name", "", "Value");
     for (i, row) in rows.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        Columns::row(ui, |ui| {
             changed |= tick(ui, &mut row.enabled, &format!("Enable {what} {}", i + 1));
             if fixed_names {
-                ui.add_sized([name_w, 20.0], egui::Label::new(&row.name).truncate());
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(
+                        columns.name,
+                        crate::design::current(ui.ctx()).metrics.control,
+                    ),
+                    egui::Sense::hover(),
+                );
+                let p = crate::design::current(ui.ctx()).palette;
+                ui.painter().text(
+                    rect.left_center() + egui::vec2(space::S4, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    &row.name,
+                    egui::FontId::monospace(typography::BODY),
+                    p.text_primary,
+                );
             } else {
                 let response = TextInput::new(&mut row.name)
                     .label(format!("{what} {} name", i + 1))
                     .hint("Name")
-                    .id(row_ids(("http-kv", id.0, id.1), i).0)
-                    .width(name_w)
+                    .id(ids(i).0)
+                    .width(columns.name)
                     .show(ui);
                 changed |= response.changed();
             }
             let response = TextInput::new(&mut row.value)
                 .label(format!("{what} {} value", i + 1))
                 .hint("Value")
-                .id(row_ids(("http-kv", id.0, id.1), i).1)
-                .width(value_w)
+                .id(ids(i).1)
+                .width(columns.value)
                 .show(ui);
             changed |= response.changed();
             if !fixed_names
@@ -222,19 +330,19 @@ pub(crate) fn kv_table(
         // The empty row: typing in it adds one.
         let mut name = String::new();
         let mut value = String::new();
-        ui.horizontal(|ui| {
-            ui.add_space(16.0 + space::S3);
+        Columns::row(ui, |ui| {
+            Columns::blank_check(ui);
             let n = TextInput::new(&mut name)
                 .label(format!("New {what} name"))
                 .hint(format!("Add {what}"))
-                .id(row_ids(("http-kv", id.0, id.1), rows.len()).0)
-                .width(name_w)
+                .id(ids(rows.len()).0)
+                .width(columns.name)
                 .show(ui);
             let v = TextInput::new(&mut value)
                 .label(format!("New {what} value"))
                 .hint("Value")
-                .id(row_ids(("http-kv", id.0, id.1), rows.len()).1)
-                .width(value_w)
+                .id(ids(rows.len()).1)
+                .width(columns.value)
                 .show(ui);
             if n.changed() || v.changed() {
                 rows.push(KeyValue::new(name.clone(), value.clone()));
@@ -498,7 +606,13 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 ui.close();
             }
             menu_separator(ui);
-            for copy in [CopyAs::Curl, CopyAs::Guzzle, CopyAs::PhpCurl] {
+            for copy in [
+                CopyAs::Curl,
+                CopyAs::Guzzle,
+                CopyAs::PhpCurl,
+                CopyAs::Fetch,
+                CopyAs::Python,
+            ] {
                 if menu_item(ui, Some(IconId::Copy), copy.label(), "", true).clicked() {
                     actions.push(ViewAction::Copy(copy));
                     ui.close();
@@ -586,7 +700,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 .inner_margin(egui::Margin::symmetric(space::S5 as i8, space::S3 as i8)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wraps when the request pane is narrow: every section stays
+            // in reach.
+            ui.horizontal_wrapped(|ui| {
                 for section in Section::ALL {
                     let count = match section {
                         Section::Params => {
@@ -613,6 +729,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             .filter(|a| a.enabled)
                             .count(),
                         Section::Tests => tab.file.value.tests.matches("test(").count(),
+                        Section::Examples => tab.file.value.examples.len(),
                         _ => 0,
                     };
                     let text = if count > 0 {
@@ -631,7 +748,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match tab.section {
                     Section::Params => params(ui, tab),
-                    Section::Body => body(ui, tab, &mut actions),
+                    Section::Body => body(ui, tab, &vars, &mut actions),
                     Section::Headers => {
                         kv_table(
                             ui,
@@ -658,6 +775,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     Section::Assert => assertions(ui, tab),
                     Section::Tests => tests(ui, tab),
                     Section::Settings => settings(ui, tab, verify_tls),
+                    Section::Examples => examples(ui, tab, &mut actions),
                     Section::Docs => {
                         label(ui, "Documentation (Markdown) kept in the request file");
                         code_area(
@@ -666,6 +784,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             ("http-docs", tab.id),
                             "Docs",
                             16,
+                            Language::Markdown,
+                            None,
                         );
                     }
                 });
@@ -704,7 +824,7 @@ fn params(ui: &mut egui::Ui, tab: &mut RequestTab) {
     }
 }
 
-fn body(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) {
+fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<ViewAction>) {
     let id = tab.id;
     let p = crate::design::current(ui.ctx()).palette;
     let fetching = tab.schema_job.is_some();
@@ -742,16 +862,48 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) 
             ui.label(egui::RichText::new("This request has no body.").color(p.text_muted));
         }
         BodyMode::Json => {
-            code_area(ui, &mut body.json, ("http-json", id), "JSON body", 18);
+            code_area(
+                ui,
+                &mut body.json,
+                ("http-json", id),
+                "JSON body",
+                18,
+                Language::Json,
+                Some(vars),
+            );
         }
         BodyMode::Text => {
-            code_area(ui, &mut body.text, ("http-text", id), "Text body", 18);
+            code_area(
+                ui,
+                &mut body.text,
+                ("http-text", id),
+                "Text body",
+                18,
+                Language::Plain,
+                Some(vars),
+            );
         }
         BodyMode::Xml => {
-            code_area(ui, &mut body.xml, ("http-xml", id), "XML body", 18);
+            code_area(
+                ui,
+                &mut body.xml,
+                ("http-xml", id),
+                "XML body",
+                18,
+                Language::Xml,
+                Some(vars),
+            );
         }
         BodyMode::Sparql => {
-            code_area(ui, &mut body.sparql, ("http-sparql", id), "SPARQL body", 18);
+            code_area(
+                ui,
+                &mut body.sparql,
+                ("http-sparql", id),
+                "SPARQL body",
+                18,
+                Language::Plain,
+                Some(vars),
+            );
         }
         BodyMode::FormUrlEncoded => {
             kv_table(ui, (id, "form"), &mut body.form_urlencoded, "field", false);
@@ -809,6 +961,8 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) 
                 ("http-gql-vars", id),
                 "GraphQL variables",
                 6,
+                Language::Json,
+                Some(vars),
             );
         }
         BodyMode::File => {
@@ -847,22 +1001,23 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) 
 }
 
 fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
-    let width = ui.available_width();
-    let name_w = (width * 0.28).clamp(110.0, 260.0);
-    let value_w = (width - name_w - 210.0).max(120.0);
+    let columns = Columns::new(ui, 260.0, 80.0, 1);
     let mut remove = None;
+    if !fields.is_empty() {
+        columns.header(ui, "Name", "Type", "Value");
+    }
     for (i, field) in fields.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        Columns::row(ui, |ui| {
             tick(ui, &mut field.enabled, &format!("Enable field {}", i + 1));
             TextInput::new(&mut field.name)
                 .label(format!("Field {} name", i + 1))
                 .hint("Name")
                 .id_salt(("http-mp-name", id, i))
-                .width(name_w)
+                .width(columns.name)
                 .show(ui);
             let mut kind = usize::from(field.is_file);
             let response = Select::new(("http-mp-kind", id, i), &mut kind, &["Text", "File"])
-                .width(80.0)
+                .width(columns.middle)
                 .show(ui);
             name(ui, &response, format!("Field {} type", i + 1));
             if response.changed() {
@@ -874,7 +1029,7 @@ fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
                     .label(format!("Field {} file", i + 1))
                     .hint("Path, absolute or from the collection")
                     .id_salt(("http-mp-file", id, i))
-                    .width(value_w)
+                    .width(columns.value)
                     .show(ui)
                     .changed()
                 {
@@ -885,7 +1040,7 @@ fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
                     .label(format!("Field {} value", i + 1))
                     .hint("Value")
                     .id_salt(("http-mp-value", id, i))
-                    .width(value_w)
+                    .width(columns.value)
                     .show(ui);
             }
             if IconButton::new(IconId::Trash, format!("Remove field {}", i + 1))
@@ -899,6 +1054,7 @@ fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
     if let Some(i) = remove {
         fields.remove(i);
     }
+    ui.add_space(space::S2);
     ui.horizontal(|ui| {
         if Button::new("Add Text Field")
             .icon(IconId::Plus)
@@ -1259,6 +1415,8 @@ fn scripts(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ("http-script-req", id),
         "Pre-request script",
         9,
+        Language::JavaScript,
+        None,
     );
     ui.add_space(space::S4);
     label(ui, "Post-response — after the response (res)");
@@ -1268,6 +1426,8 @@ fn scripts(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ("http-script-res", id),
         "Post-response script",
         9,
+        Language::JavaScript,
+        None,
     );
     script_help(ui);
 }
@@ -1284,6 +1444,8 @@ fn tests(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ("http-tests", id),
         "Tests",
         16,
+        Language::JavaScript,
+        None,
     );
     script_help(ui);
 }
@@ -1295,14 +1457,15 @@ fn assertions(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ui,
         "Assertions on the response: res.status, res.body.id, res('items[0].sku'), res.headers['content-type']…",
     );
-    let width = ui.available_width();
-    let expr_w = (width * 0.38).clamp(140.0, 340.0);
-    let op_w = 130.0;
-    let value_w = (width - expr_w - op_w - 90.0).max(100.0);
+    let columns = Columns::new(ui, 340.0, 130.0, 1);
+    let (expr_w, op_w, value_w) = (columns.name, columns.middle, columns.value);
     let mut remove = None;
     let list = &mut tab.file.value.assertions;
+    if !list.is_empty() {
+        columns.header(ui, "Expression", "Operator", "Value");
+    }
     for (i, a) in list.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        Columns::row(ui, |ui| {
             tick(ui, &mut a.enabled, &format!("Enable assertion {}", i + 1));
             TextInput::new(&mut a.expression)
                 .label(format!("Assertion {} expression", i + 1))
@@ -1322,7 +1485,8 @@ fn assertions(ui: &mut egui::Ui, tab: &mut RequestTab) {
             let mut changed = response.changed();
             let operator = ASSERT_OPERATORS[index];
             if UNARY_ASSERT_OPERATORS.contains(&operator) {
-                ui.add_space(value_w + ui.spacing().item_spacing.x);
+                let height = crate::design::current(ui.ctx()).metrics.control;
+                ui.allocate_exact_size(egui::vec2(value_w, height), egui::Sense::hover());
             } else {
                 changed |= TextInput::new(&mut value)
                     .label(format!("Assertion {} value", i + 1))
@@ -1420,6 +1584,191 @@ fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut
                 ui.end_row();
             }
         });
+}
+
+/// The responses saved with the request ("Save as Example"): a list, and
+/// the one open with the request that got it, its status, headers and body.
+fn examples(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewAction>) {
+    let theme = crate::design::current(ui.ctx());
+    let p = theme.palette;
+    let id = tab.id;
+    let list = &tab.file.value.examples;
+    if list.is_empty() {
+        crate::design::components::EmptyState::new(IconId::Example, "No saved examples")
+            .description(
+                "Send the request, then Save as Example (the save button of the response) keeps the response here.",
+            )
+            .show(ui);
+        return;
+    }
+    let open = tab.example.filter(|i| *i < list.len()).unwrap_or(0);
+    let status_color = |status: Option<u16>| match status {
+        Some(200..=299) => p.success,
+        Some(300..=399) => p.warning,
+        Some(_) => p.error,
+        None => p.text_muted,
+    };
+    let mut chosen = None;
+    for (i, e) in list.iter().enumerate() {
+        let status = e
+            .response
+            .status
+            .map(|s| format!("{s} {}", e.response.status_text))
+            .unwrap_or_default();
+        let row = crate::design::components::ListRow::new(&e.name)
+            .icon(IconId::Example, status_color(e.response.status))
+            .trailing(status.trim())
+            .selected(i == open)
+            .show(ui);
+        if row.clicked() {
+            chosen = Some(i);
+        }
+    }
+    let open = chosen.unwrap_or(open);
+    tab.example = Some(open);
+    let Some(e) = tab.file.value.examples.get(open) else {
+        return;
+    };
+    ui.add_space(space::S4);
+    ui.separator();
+    ui.add_space(space::S3);
+    // The name, written to the file when the field is left.
+    let key = egui::Id::new(("http-example-name", id, open));
+    let mut name_text = ui
+        .data(|d| d.get_temp::<String>(key))
+        .unwrap_or_else(|| e.name.clone());
+    ui.horizontal(|ui| {
+        let response = TextInput::new(&mut name_text)
+            .label("Example name")
+            .id_salt(("http-example-name-field", id, open))
+            .width((ui.available_width() - 250.0).max(160.0))
+            .show(ui);
+        if response.changed() {
+            ui.data_mut(|d| d.insert_temp(key, name_text.clone()));
+        }
+        if response.lost_focus() {
+            ui.data_mut(|d| d.remove::<String>(key));
+            if name_text.trim() != e.name && !name_text.trim().is_empty() {
+                actions.push(ViewAction::RenameExample(
+                    open,
+                    name_text.trim().to_string(),
+                ));
+            }
+        }
+        if Button::new("Copy Response")
+            .icon(IconId::Copy)
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            ui.ctx().copy_text(e.response.body.clone());
+        }
+        if Button::new("Delete")
+            .icon(IconId::Trash)
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            actions.push(ViewAction::DeleteExample(open));
+        }
+    });
+    ui.add_space(space::S3);
+    let mono = |text: &str, color| egui::RichText::new(text).monospace().color(color);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(mono(
+            &e.request.method,
+            super::method_color(&theme, &e.request.method),
+        ));
+        ui.label(mono(&e.request.url, p.text_primary));
+    });
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let colors = super::highlight::Palette::of(ui.ctx(), font);
+    let read_only = |ui: &mut egui::Ui, text: &str, language: Language, salt: &str, label: &str| {
+        let mut layouter =
+            super::highlight::layouter(language, super::highlight::Marks::default(), &colors, true);
+        let mut shown = text;
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut shown)
+                .id_salt(("http-example", id, open, salt))
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .desired_rows(1)
+                .layouter(&mut layouter),
+        );
+        name(ui, &response, label);
+    };
+    let body_language = |mode: &BodyMode| match mode {
+        BodyMode::Json | BodyMode::GraphQl => Language::Json,
+        BodyMode::Xml => Language::Xml,
+        _ => Language::Plain,
+    };
+    let request_body = match &e.request.body.mode {
+        BodyMode::Json => e.request.body.json.clone(),
+        BodyMode::Xml => e.request.body.xml.clone(),
+        BodyMode::Text => e.request.body.text.clone(),
+        BodyMode::Sparql => e.request.body.sparql.clone(),
+        BodyMode::GraphQl => e.request.body.graphql_query.clone(),
+        BodyMode::FormUrlEncoded => e
+            .request
+            .body
+            .form_urlencoded
+            .iter()
+            .filter(|kv| kv.enabled)
+            .map(|kv| format!("{}={}", kv.name, kv.value))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    if !request_body.trim().is_empty() {
+        ui.add_space(space::S2);
+        label(ui, "Request body");
+        read_only(
+            ui,
+            &request_body,
+            body_language(&e.request.body.mode),
+            "request",
+            "Example request body",
+        );
+    }
+    ui.add_space(space::S4);
+    ui.horizontal(|ui| {
+        label(ui, "Response");
+        if let Some(status) = e.response.status {
+            ui.label(
+                egui::RichText::new(format!("{status} {}", e.response.status_text))
+                    .strong()
+                    .color(status_color(Some(status))),
+            );
+        }
+    });
+    if !e.response.headers.is_empty() {
+        egui::Grid::new(("http-example-headers", id, open))
+            .num_columns(2)
+            .spacing([space::S5, space::S1])
+            .show(ui, |ui| {
+                for (k, v) in &e.response.headers {
+                    ui.label(mono(k, p.text_secondary));
+                    ui.label(mono(v, p.text_primary));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(space::S3);
+    }
+    if !e.response.body.is_empty() {
+        let language = match e.response.body_type.as_str() {
+            "json" => Language::Json,
+            "xml" => Language::Xml,
+            "html" => Language::Html,
+            _ => Language::Plain,
+        };
+        read_only(
+            ui,
+            &e.response.body,
+            language,
+            "response",
+            "Example response body",
+        );
+    }
 }
 
 fn settings(ui: &mut egui::Ui, tab: &mut RequestTab, verify_tls: &mut bool) {
@@ -1536,6 +1885,24 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
             }
         }
         ViewAction::SaveResponse => super::dialogs::open_save_response(app, index),
+        ViewAction::SaveExample => super::save_example(app, index),
+        ViewAction::RenameExample(at, name) => {
+            if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                let mut examples = tab.file.value.examples.clone();
+                if let Some(e) = examples.get_mut(at) {
+                    e.name = name;
+                    e.source = None;
+                    if let Err(error) = tab.save_examples(examples) {
+                        tab.status = error;
+                    }
+                }
+            }
+        }
+        ViewAction::DeleteExample(at) => {
+            if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
+                tab.confirm_delete_example = Some(at);
+            }
+        }
         ViewAction::ClearCookies => {
             if let Ok(mut jar) = app.http.cookies.lock() {
                 jar.clear();

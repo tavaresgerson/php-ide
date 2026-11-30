@@ -16,8 +16,12 @@ use phpide_core::diag;
 use phpide_core::jobs::JobHandle;
 use phpide_core::recovery::{content_hash, RecoveryEntry, RecoveryStore};
 
-use crate::design::components::{Button, Dialog};
+use crate::design::components::{
+    confirm_body, footer_left, Button, ButtonKind, ConfirmKind, Dialog,
+};
+use crate::design::tokens::space;
 use crate::PhpIdeApp;
+use phpide_icons::IconId;
 
 /// How often unsaved buffers are written to the recovery folder.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(2);
@@ -221,36 +225,50 @@ impl PhpIdeApp {
         if !self.recovery.offered.is_empty() {
             let mut recover = false;
             let mut discard = false;
-            modal(ctx, "recover-buffers", 460.0, |ui| {
-                ui.label(egui::RichText::new("Recover Unsaved Changes").strong());
-                ui.add_space(6.0);
-                ui.label(
-                    "PHP IDE did not close normally. These files had changes that were not saved:",
-                );
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("recover-list")
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        for entry in &self.recovery.offered {
-                            let label = entry
-                                .path
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| format!("{} (never saved)", entry.name));
-                            ui.label(egui::RichText::new(label).monospace());
+            // Only its buttons answer it: unsaved work is never dropped
+            // by Escape or a stray click.
+            Dialog::new("recover-buffers", "Recover Unsaved Changes")
+                .width(480.0)
+                .closable(false)
+                .show(
+                    ctx,
+                    |ui| {
+                        confirm_body(ui, ConfirmKind::Question, Some(IconId::Undo), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    "PHP IDE did not close normally. These files had changes that were not saved:",
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(space::S3);
+                            egui::ScrollArea::vertical()
+                                .id_salt("recover-list")
+                                .max_height(160.0)
+                                .show(ui, |ui| {
+                                    for entry in &self.recovery.offered {
+                                        let label = entry
+                                            .path
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| {
+                                                format!("{} (never saved)", entry.name)
+                                            });
+                                        ui.label(egui::RichText::new(label).monospace());
+                                    }
+                                });
+                        });
+                    },
+                    |ui| {
+                        if Button::primary("Recover").show(ui).clicked() {
+                            recover = true;
                         }
-                    });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if Button::primary("Recover").show(ui).clicked() {
-                        recover = true;
-                    }
-                    if Button::new("Discard").show(ui).clicked() {
-                        discard = true;
-                    }
-                });
-            });
+                        footer_left(ui, |ui| {
+                            if Button::new("Discard").kind(ButtonKind::Danger).show(ui).clicked() {
+                                discard = true;
+                            }
+                        });
+                    },
+                );
             if recover {
                 self.recover_buffers();
             } else if discard {
@@ -261,28 +279,39 @@ impl PhpIdeApp {
         if let Some(report) = self.recovery.crash_report.clone() {
             let mut close = false;
             let mut open = false;
-            modal(ctx, "crash-notice", 460.0, |ui| {
-                ui.label(egui::RichText::new("PHP IDE Closed Unexpectedly").strong());
-                ui.add_space(6.0);
-                ui.label("A crash report was saved on this computer. Nothing was sent anywhere.");
-                ui.label(
-                    egui::RichText::new(report.display().to_string())
-                        .monospace()
-                        .color(p.text_secondary),
+            let shown = Dialog::new("crash-notice", "PHP IDE Closed Unexpectedly")
+                .width(480.0)
+                .show(
+                    ctx,
+                    |ui| {
+                        confirm_body(ui, ConfirmKind::Warning, None, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    "A crash report was saved on this computer. Nothing was sent anywhere.",
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(space::S2);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(report.display().to_string())
+                                        .monospace()
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                    |ui| {
+                        if Button::primary("Open Report").show(ui).clicked() {
+                            open = true;
+                        }
+                        if Button::new("OK").show(ui).clicked() {
+                            close = true;
+                        }
+                    },
                 );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if Button::primary("Open Report").show(ui).clicked() {
-                        open = true;
-                    }
-                    if Button::new("Close").show(ui).clicked() {
-                        close = true;
-                    }
-                });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                }
-            });
+            close |= shown.dismissed;
             if open || close {
                 let seen = diag::mark_seen(&report);
                 self.recovery.crash_report = None;

@@ -137,6 +137,40 @@ pub fn inline(text: &str) -> Vec<(String, bool, bool, bool)> {
     out
 }
 
+/// The width the text takes without wrapping (its longest line), so a
+/// popup can be as wide as its content up to a limit instead of wrapping
+/// at whatever width it had in the frame before.
+pub fn natural_width(ctx: &egui::Context, text: &str) -> f32 {
+    let body = crate::design::tokens::typography::BODY;
+    let measure = |text: &str, font: FontId| {
+        ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_string(), font, egui::Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+    };
+    let mut widest: f32 = 0.0;
+    for block in parse(text) {
+        let width = match block {
+            // The frame's margins around the code.
+            Block::Code(code) => {
+                code.lines()
+                    .map(|line| measure(line, FontId::monospace(body)))
+                    .fold(0.0, f32::max)
+                    + 12.0
+            }
+            Block::Heading(text) | Block::Paragraph(text) => {
+                measure(&text, FontId::proportional(body))
+            }
+            Block::Bullet(text) => measure(&text, FontId::proportional(body)) + 16.0,
+            Block::Rule => 0.0,
+        };
+        widest = widest.max(width);
+    }
+    widest.ceil()
+}
+
 /// Renders Markdown into `ui`, wrapping at `width`.
 pub fn show(ui: &mut egui::Ui, text: &str, width: f32) {
     ui.vertical(|ui| blocks(ui, text, width));

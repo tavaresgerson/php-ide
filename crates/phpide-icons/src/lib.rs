@@ -198,6 +198,14 @@ icons! {
     HttpClient => "http-client", "api", "HTTP Client";
     HttpCollection => "http-collection", "api-app", "HTTP collection";
     HttpRequest => "http-request", "send", "HTTP request";
+    Help => "help", "help-circle", "Help";
+    Compass => "navigate", "compass", "Navigate";
+    Tool => "tools", "tool", "Tools";
+    AppWindow => "window", "app-window", "Window";
+    Book => "docs", "book", "Documentation";
+    Example => "example", "bookmarks", "Saved example";
+    Cookie => "cookie", "cookie", "Cookies";
+    Variable => "variable", "variable", "Variable";
 }
 
 /// Neutral fallback: a circle with a dot.

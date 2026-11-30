@@ -14,7 +14,7 @@ use phpide_http::collection::{Collection, File, Format};
 use phpide_http::cookies::CookieJar;
 use phpide_http::exec::{self, Session};
 use phpide_http::json::{self, Json};
-use phpide_http::model::Request;
+use phpide_http::model::{Example, Request};
 use phpide_http::oauth2::{self, Token};
 use phpide_http::prepare::{self, Context};
 use phpide_http::script::{Check, LogLine, ScriptError};
@@ -33,10 +33,12 @@ pub(crate) enum Section {
     Tests,
     Settings,
     Docs,
+    /// Responses saved with the request.
+    Examples,
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::Params,
         Section::Body,
         Section::Headers,
@@ -47,6 +49,7 @@ impl Section {
         Section::Tests,
         Section::Settings,
         Section::Docs,
+        Section::Examples,
     ];
 
     pub fn label(self) -> &'static str {
@@ -61,6 +64,7 @@ impl Section {
             Section::Tests => "Tests",
             Section::Settings => "Settings",
             Section::Docs => "Docs",
+            Section::Examples => "Examples",
         }
     }
 }
@@ -230,6 +234,10 @@ pub(crate) struct RequestTab {
     pub schema_job: Option<mpsc::Receiver<Result<phpide_http::graphql::Schema, String>>>,
     /// Save errors and other notes.
     pub status: String,
+    /// The example open in the Examples section.
+    pub example: Option<usize>,
+    /// Asking whether to delete this example.
+    pub confirm_delete_example: Option<usize>,
     /// What the request inherits, read again now and then.
     context: Option<(Instant, Option<String>, Context)>,
 }
@@ -286,6 +294,15 @@ impl RequestTab {
         &self.context.as_ref().expect("context just set").2
     }
 
+    /// Writes the examples alone (the request's other edits stay unsaved).
+    pub fn save_examples(&mut self, examples: Vec<Example>) -> Result<(), String> {
+        self.file
+            .save_part(&self.path, move |r| r.examples = examples.clone())
+            .map_err(|e| format!("Could not save {}: {e}", self.path.display()))?;
+        self.mtime = mtime(&self.path);
+        Ok(())
+    }
+
     pub fn forget_context(&mut self) {
         self.context = None;
     }
@@ -335,6 +352,8 @@ impl RequestTabs {
             schema: None,
             schema_job: None,
             status: String::new(),
+            example: None,
+            confirm_delete_example: None,
             context: None,
         });
         Ok(self.tabs.len() - 1)

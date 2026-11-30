@@ -552,6 +552,138 @@ pub fn to_guzzle(wire: &WireRequest, form: Option<&[FormPart]>) -> String {
     )
 }
 
+/// A JavaScript (JSON) string literal.
+fn js_quote(s: &str) -> String {
+    serde_json::Value::String(s.to_string()).to_string()
+}
+
+/// A Python string literal.
+fn py_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The request with the `fetch` of browsers and Node.js.
+pub fn to_fetch(wire: &WireRequest, form: Option<&[FormPart]>) -> String {
+    let mut out = String::new();
+    if let Some(parts) = form {
+        out.push_str("const form = new FormData();\n");
+        for p in parts {
+            if p.is_file {
+                out.push_str(&format!(
+                    "form.append({}, fileInput.files[0]); // {}\n",
+                    js_quote(&p.name),
+                    p.value
+                ));
+            } else {
+                out.push_str(&format!(
+                    "form.append({}, {});\n",
+                    js_quote(&p.name),
+                    js_quote(&p.value)
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    let headers: Vec<&(String, String)> = wire
+        .headers
+        .iter()
+        .filter(|(n, _)| !(form.is_some() && n.eq_ignore_ascii_case("content-type")))
+        .collect();
+    let mut options = vec![format!("  method: {},", js_quote(&wire.method))];
+    if !headers.is_empty() {
+        let mut h = String::from("  headers: {\n");
+        for (n, v) in headers {
+            h.push_str(&format!("    {}: {},\n", js_quote(n), js_quote(v)));
+        }
+        h.push_str("  },");
+        options.push(h);
+    }
+    if form.is_some() {
+        options.push("  body: form,".into());
+    } else if !wire.body.is_empty() {
+        options.push(format!(
+            "  body: {},",
+            js_quote(&String::from_utf8_lossy(&wire.body))
+        ));
+    }
+    out.push_str(&format!(
+        "const response = await fetch({}, {{\n{}\n}});\n\nconsole.log(response.status);\nconsole.log(await response.text());\n",
+        js_quote(&wire.url),
+        options.join("\n")
+    ));
+    out
+}
+
+/// The request with Python's `requests`.
+pub fn to_python(wire: &WireRequest, form: Option<&[FormPart]>) -> String {
+    let mut out = String::from("import requests\n\n");
+    let headers: Vec<&(String, String)> = wire
+        .headers
+        .iter()
+        .filter(|(n, _)| !(form.is_some() && n.eq_ignore_ascii_case("content-type")))
+        .collect();
+    let mut args = vec![py_quote(&wire.method), py_quote(&wire.url)];
+    if !headers.is_empty() {
+        out.push_str("headers = {\n");
+        for (n, v) in headers {
+            out.push_str(&format!("    {}: {},\n", py_quote(n), py_quote(v)));
+        }
+        out.push_str("}\n");
+        args.push("headers=headers".into());
+    }
+    if let Some(parts) = form {
+        let (files, fields): (Vec<&FormPart>, Vec<&FormPart>) =
+            parts.iter().partition(|p| p.is_file);
+        if !fields.is_empty() {
+            out.push_str("data = {\n");
+            for p in &fields {
+                out.push_str(&format!(
+                    "    {}: {},\n",
+                    py_quote(&p.name),
+                    py_quote(&p.value)
+                ));
+            }
+            out.push_str("}\n");
+            args.push("data=data".into());
+        }
+        if !files.is_empty() {
+            out.push_str("files = {\n");
+            for p in &files {
+                out.push_str(&format!(
+                    "    {}: open({}, 'rb'),\n",
+                    py_quote(&p.name),
+                    py_quote(&p.value)
+                ));
+            }
+            out.push_str("}\n");
+            args.push("files=files".into());
+        }
+    } else if !wire.body.is_empty() {
+        out.push_str(&format!(
+            "data = {}\n",
+            py_quote(&String::from_utf8_lossy(&wire.body))
+        ));
+        args.push("data=data.encode('utf-8')".into());
+    }
+    out.push_str(&format!(
+        "\nresponse = requests.request({})\n\nprint(response.status_code)\nprint(response.text)\n",
+        args.join(", ")
+    ));
+    out
+}
+
 /// The request with ext-curl.
 pub fn to_php_curl(wire: &WireRequest, form: Option<&[FormPart]>) -> String {
     let mut opts = vec![
@@ -734,5 +866,53 @@ mod tests {
         assert!(to_guzzle(&form, None).contains(
             "    'form_params' => [\n        'a' => '1',\n        'b' => 'x y',\n    ],\n"
         ));
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    fn wire() -> WireRequest {
+        let mut wire = WireRequest::new("POST", "https://api.example.com/users?x=1");
+        wire.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        wire.headers.push(("X-Quote".into(), "it's".into()));
+        wire.body = b"{\"name\": \"Ana\"}".to_vec();
+        wire
+    }
+
+    #[test]
+    fn fetch_and_python_requests() {
+        let js = to_fetch(&wire(), None);
+        assert_eq!(
+            js,
+            "const response = await fetch(\"https://api.example.com/users?x=1\", {\n  method: \"POST\",\n  headers: {\n    \"Content-Type\": \"application/json\",\n    \"X-Quote\": \"it's\",\n  },\n  body: \"{\\\"name\\\": \\\"Ana\\\"}\",\n});\n\nconsole.log(response.status);\nconsole.log(await response.text());\n"
+        );
+        let py = to_python(&wire(), None);
+        assert!(py.starts_with("import requests\n\nheaders = {\n    'Content-Type': 'application/json',\n    'X-Quote': 'it\\'s',\n}\n"), "{py}");
+        assert!(py.contains("data = '{\"name\": \"Ana\"}'\n"), "{py}");
+        assert!(py.contains("response = requests.request('POST', 'https://api.example.com/users?x=1', headers=headers, data=data.encode('utf-8'))"), "{py}");
+        let parts = [
+            FormPart {
+                name: "avatar".into(),
+                value: "/tmp/a.png".into(),
+                is_file: true,
+            },
+            FormPart {
+                name: "note".into(),
+                value: "hi".into(),
+                is_file: false,
+            },
+        ];
+        let py = to_python(&wire(), Some(&parts));
+        assert!(
+            py.contains("files = {\n    'avatar': open('/tmp/a.png', 'rb'),\n}"),
+            "{py}"
+        );
+        assert!(!py.contains("Content-Type"), "multipart sets its own: {py}");
+        let js = to_fetch(&wire(), Some(&parts));
+        assert!(js.contains("form.append(\"note\", \"hi\");"), "{js}");
+        assert!(js.contains("  body: form,"), "{js}");
     }
 }

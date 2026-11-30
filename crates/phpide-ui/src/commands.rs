@@ -171,6 +171,21 @@ impl Category {
             Category::Help => "Help",
         }
     }
+
+    /// Icon of the menu in the main menu (IntelliJ shows one per menu).
+    pub fn icon(self) -> IconId {
+        match self {
+            Category::File => IconId::File,
+            Category::Edit => IconId::Edit,
+            Category::View => IconId::Eye,
+            Category::Navigate => IconId::Compass,
+            Category::Run => IconId::Run,
+            Category::Git => IconId::GitBranch,
+            Category::Tools => IconId::Tool,
+            Category::Window => IconId::AppWindow,
+            Category::Help => IconId::Help,
+        }
+    }
 }
 
 pub struct CommandSpec {
@@ -262,6 +277,14 @@ pub fn icon(id: Command) -> Option<IconId> {
         K::RefreshTree => I::Refresh,
         K::ExecuteSql => I::Run,
         K::ExplainPlan | K::ExplainAnalyze => I::Hierarchy,
+        K::Editor(ViewCommand::Duplicate) => I::Copy,
+        K::Editor(ViewCommand::DeleteLines) => I::Trash,
+        K::Editor(ViewCommand::MoveLinesUp) => I::ChevronUp,
+        K::Editor(ViewCommand::MoveLinesDown) => I::ChevronDown,
+        K::ReformatCode => I::Code,
+        K::QuickDocumentation => I::Book,
+        K::ParameterInfo => I::Info,
+        K::CloseProject => I::Close,
         _ => return None,
     })
 }
@@ -270,7 +293,6 @@ pub fn icon(id: Command) -> Option<IconId> {
 /// icon set says what they do better than their label).
 #[cfg(test)]
 pub const NO_ICON: &[Command] = &[
-    Command::CloseProject,
     Command::CloseOthers,
     Command::CloseAllTabs,
     Command::ReopenClosedTab,
@@ -282,10 +304,6 @@ pub const NO_ICON: &[Command] = &[
     Command::Editor(ViewCommand::SelectAll),
     Command::Editor(ViewCommand::ToggleLineComment),
     Command::Editor(ViewCommand::ToggleBlockComment),
-    Command::Editor(ViewCommand::Duplicate),
-    Command::Editor(ViewCommand::DeleteLines),
-    Command::Editor(ViewCommand::MoveLinesUp),
-    Command::Editor(ViewCommand::MoveLinesDown),
     Command::Editor(ViewCommand::SelectNextOccurrence),
     Command::Editor(ViewCommand::UnselectOccurrence),
     Command::Editor(ViewCommand::SelectAllOccurrences),
@@ -303,9 +321,6 @@ pub const NO_ICON: &[Command] = &[
     Command::LastEditLocation,
     Command::NextProblem,
     Command::PrevProblem,
-    Command::ReformatCode,
-    Command::QuickDocumentation,
-    Command::ParameterInfo,
     Command::NextProjectWindow,
     Command::PreviousProjectWindow,
     Command::CloseOtherProjects,

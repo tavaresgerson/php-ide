@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::design::components::{Button, Checkbox, Dialog, TextInput};
-use crate::design::tokens::Palette;
+use crate::design::components::{
+    confirm_body, Button, ButtonKind, Checkbox, ConfirmKind, Dialog, TextInput,
+};
+use crate::design::tokens::{space, Palette};
 use crate::services::vcs::{
     git_commands, CommandKind, DiffRequest, GitCommand, QuickOp, Side, VcsEvent, VcsStatus,
 };
 use crate::toolwindows::ToolWindow;
 use crate::PhpIdeApp;
+use phpide_icons::IconId;
 
 /// Name color of a file with Git changes (RF-NAV-25, RF-TAB-12).
 pub(crate) fn status_color(p: &Palette, status: VcsStatus) -> egui::Color32 {
@@ -333,99 +336,135 @@ impl PhpIdeApp {
             GitDialogKind::DeleteBranch { name } => (format!("Delete Branch '{name}'"), "Delete"),
             GitDialogKind::Rollback { .. } => ("Rollback Changes".to_string(), "Rollback"),
         };
-        let id = egui::Id::new("git-dialog");
-        egui::Modal::new(id)
-            .area(
-                egui::Modal::default_area(id)
-                    .fixed_pos(ctx.content_rect().center() - egui::vec2(210.0, 110.0)),
-            )
-            .backdrop_color(p.shadow)
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                Dialog::frame(ui).show(ui, |ui| {
-                    ui.set_width(420.0);
-                    ui.label(egui::RichText::new(&title).strong());
-                    ui.add_space(8.0);
-                    match &dialog.kind {
-                        GitDialogKind::NewBranch { start } => {
-                            if let Some(start) = start {
-                                ui.label(egui::RichText::new(format!("From {start}")).weak());
-                            }
-                            let field = TextInput::new(&mut dialog.name)
-                                .hint("Branch name")
-                                .width(400.0)
-                                .id_salt("git-branch-name")
+        let destructive = matches!(
+            dialog.kind,
+            GitDialogKind::DeleteBranch { .. } | GitDialogKind::Rollback { .. }
+        );
+        let needs_name = matches!(
+            dialog.kind,
+            GitDialogKind::NewBranch { .. } | GitDialogKind::RenameBranch { .. }
+        );
+        let name_ok = !needs_name || valid_branch_name(dialog.name.trim());
+        let ready = name_ok && (!needs_name || !dialog.name.trim().is_empty());
+        let name_invalid = !dialog.name.trim().is_empty() && !name_ok;
+        let shown = Dialog::new("git-dialog", title).width(440.0).show(
+            ctx,
+            |ui| {
+                match &dialog.kind {
+                    GitDialogKind::NewBranch { start } => {
+                        if let Some(start) = start {
+                            ui.label(
+                                egui::RichText::new(format!("From {start}"))
+                                    .color(p.text_secondary),
+                            );
+                            ui.add_space(space::S3);
+                        }
+                        let field = TextInput::new(&mut dialog.name)
+                            .hint("Branch name")
+                            .label("Branch name")
+                            .id_salt("git-branch-name")
+                            .invalid(name_invalid)
+                            .show(ui);
+                        if std::mem::take(&mut dialog.focus) {
+                            field.request_focus();
+                        }
+                        ui.add_space(space::S3);
+                        Checkbox::new(&mut dialog.checkout, "Checkout branch").show(ui);
+                    }
+                    GitDialogKind::RenameBranch { .. } => {
+                        let field = TextInput::new(&mut dialog.name)
+                            .hint("New name")
+                            .label("New name")
+                            .id_salt("git-branch-name")
+                            .invalid(name_invalid)
+                            .show(ui);
+                        if std::mem::take(&mut dialog.focus) {
+                            field.request_focus();
+                        }
+                    }
+                    GitDialogKind::DeleteBranch { name } => {
+                        confirm_body(ui, ConfirmKind::Danger, Some(IconId::Trash), |ui| {
+                            ui.add(
+                                egui::Label::new(format!("Delete the branch \"{name}\"?"))
+                                    .wrap(),
+                            );
+                            ui.add_space(space::S2);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "The branch is deleted locally; commits that are not on another branch become unreachable.",
+                                    )
+                                    .size(crate::design::tokens::typography::SMALL)
+                                    .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(space::S3);
+                            Checkbox::new(&mut dialog.force, "Delete even if it is not merged")
                                 .show(ui);
-                            if std::mem::take(&mut dialog.focus) {
-                                field.request_focus();
-                            }
-                            Checkbox::new(&mut dialog.checkout, "Checkout branch").show(ui);
-                        }
-                        GitDialogKind::RenameBranch { .. } => {
-                            let field = TextInput::new(&mut dialog.name)
-                                .hint("New name")
-                                .width(400.0)
-                                .id_salt("git-branch-name")
-                                .show(ui);
-                            if std::mem::take(&mut dialog.focus) {
-                                field.request_focus();
-                            }
-                        }
-                        GitDialogKind::DeleteBranch { .. } => {
-                            ui.label("The branch is deleted locally; commits that are not on another branch become unreachable.");
-                            Checkbox::new(&mut dialog.force, "Delete even if it is not merged").show(ui);
-                        }
-                        GitDialogKind::Rollback { tracked, untracked } => {
+                        });
+                    }
+                    GitDialogKind::Rollback { tracked, untracked } => {
+                        confirm_body(ui, ConfirmKind::Danger, Some(IconId::Undo), |ui| {
                             let count = tracked.len() + untracked.len();
                             ui.label(if count == 1 {
                                 "The changes to this file will be lost:".to_string()
                             } else {
                                 format!("The changes to these {count} files will be lost:")
                             });
+                            ui.add_space(space::S2);
                             egui::ScrollArea::vertical()
                                 .id_salt("rollback-files")
                                 .max_height(140.0)
                                 .show(ui, |ui| {
                                     for path in tracked.iter().chain(untracked) {
-                                        ui.label(egui::RichText::new(path.display().to_string()).monospace());
+                                        ui.label(
+                                            egui::RichText::new(path.display().to_string())
+                                                .monospace(),
+                                        );
                                     }
                                 });
                             if !untracked.is_empty() {
+                                ui.add_space(space::S2);
                                 ui.label(
                                     egui::RichText::new("Unversioned files go to the Trash.")
+                                        .size(crate::design::tokens::typography::SMALL)
                                         .color(p.text_muted),
                                 );
                             }
-                        }
+                        });
                     }
-                    let needs_name = matches!(
-                        dialog.kind,
-                        GitDialogKind::NewBranch { .. } | GitDialogKind::RenameBranch { .. }
-                    );
-                    let name_ok = !needs_name || valid_branch_name(dialog.name.trim());
-                    if needs_name && !dialog.name.trim().is_empty() && !name_ok {
-                        ui.colored_label(p.error, "Not a valid branch name");
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if Button::primary(action).enabled(name_ok && (!needs_name || !dialog.name.trim().is_empty())).show(ui).clicked() {
-                            confirm = true;
-                        }
-                        if Button::new("Cancel").show(ui).clicked() {
-                            close = true;
-                        }
-                    });
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        close = true;
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && name_ok
-                        && (!needs_name || !dialog.name.trim().is_empty())
-                    {
-                        confirm = true;
-                    }
-                });
-            });
+                }
+                if needs_name && name_invalid {
+                    ui.add_space(space::S2);
+                    ui.colored_label(p.error, "Not a valid branch name");
+                }
+            },
+            |ui| {
+                let kind = if destructive {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Primary
+                };
+                if Button::new(action)
+                    .kind(kind)
+                    .enabled(ready)
+                    .show(ui)
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if Button::new("Cancel").show(ui).clicked() {
+                    close = true;
+                }
+            },
+        );
+        if shown.dismissed {
+            close = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && ready {
+            confirm = true;
+        }
         if confirm {
             let dialog = self.git_dialog.take().unwrap();
             let name = dialog.name.trim().to_string();

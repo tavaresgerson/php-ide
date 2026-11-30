@@ -24,6 +24,7 @@ struct Harness {
     syntax: Syntax,
     time: f64,
     shapes: Vec<epaint::ClippedShape>,
+    minimap: bool,
 }
 
 impl Harness {
@@ -43,6 +44,7 @@ impl Harness {
             syntax,
             time: 0.0,
             shapes: Vec::new(),
+            minimap: true,
         }
     }
 
@@ -56,7 +58,7 @@ impl Harness {
         };
         let options = EditorOptions {
             minimap: MinimapOptions {
-                enabled: true,
+                enabled: self.minimap,
                 ..MinimapOptions::default()
             },
             blink: false,
@@ -216,4 +218,24 @@ fn a_click_centers_the_line_and_dragging_scrolls() {
     h.buffer.insert(at, "x");
     h.view.scroll.y = 0.0;
     h.settle(&none);
+}
+
+#[test]
+fn the_scrollbar_preview_gives_way_to_the_minimap() {
+    let mut h = Harness::new(400);
+    let none = Decorations::default();
+    h.settle(&none);
+    // The pointer on the scrollbar (the last 12 points).
+    let on_scrollbar = Pos2::new(SIZE.x - 6.0, 300.0);
+    let out = h.frame(vec![Event::PointerMoved(on_scrollbar)], &none);
+    assert_eq!(
+        out.scrollbar_hover_line, None,
+        "no code preview over the minimap"
+    );
+    h.minimap = false;
+    let out = h.frame(vec![Event::PointerMoved(on_scrollbar)], &none);
+    let line = out
+        .scrollbar_hover_line
+        .expect("the preview without the minimap");
+    assert!((180..=220).contains(&line), "line {line} in the middle");
 }

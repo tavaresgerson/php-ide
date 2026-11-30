@@ -778,6 +778,13 @@ pub fn read_request(doc: &Node) -> Request {
                 .and_then(|s| s.get("maxRedirects"))
                 .and_then(Node::as_i64),
         },
+        examples: doc
+            .get("examples")
+            .map(Node::as_seq)
+            .unwrap_or_default()
+            .iter()
+            .map(read_example)
+            .collect(),
     }
 }
 
@@ -955,6 +962,124 @@ pub fn write_request(doc: &mut Node, old: &Request, new: &Request) {
             REQUEST_KEYS,
         );
     }
+    if fresh || old.examples != new.examples {
+        doc.set_or_remove(
+            "examples",
+            seq_or_none(new.examples.iter().map(example_node).collect()),
+            REQUEST_KEYS,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Examples (`examples:` of a request, as `bruno-filestore` writes them)
+
+fn read_example(node: &Node) -> Example {
+    let request = node.get("request");
+    let at = |k: &str| request.and_then(|r| r.get(k));
+    let params = at("params").map(Node::as_seq).unwrap_or_default();
+    let by_kind = |kind: &str| {
+        params
+            .iter()
+            .filter(|p| text(p.get("type")) == kind || (kind == "query" && p.get("type").is_none()))
+            .map(|item| KeyValue {
+                name: text(item.get("name")),
+                value: text(item.get("value")),
+                enabled: !flag(item.get("disabled")),
+                description: description(item),
+                annotations: Vec::new(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let response = node.get("response");
+    let field = |k: &str| response.and_then(|r| r.get(k));
+    Example {
+        name: text(node.get("name")),
+        description: description(node),
+        request: ExampleRequest {
+            url: text(at("url")),
+            method: text(at("method")).to_uppercase(),
+            query: by_kind("query"),
+            path: by_kind("path"),
+            headers: key_values(at("headers")),
+            body: read_body(at("body"), false),
+        },
+        response: ExampleResponse {
+            status: field("status")
+                .and_then(|n| n.as_i64().or_else(|| n.text().trim().parse().ok()))
+                .and_then(|n| u16::try_from(n).ok()),
+            status_text: text(field("statusText")),
+            headers: field("headers")
+                .map(Node::as_seq)
+                .unwrap_or_default()
+                .iter()
+                .map(|h| (text(h.get("name")), text(h.get("value"))))
+                .collect(),
+            body_type: text(field("body").and_then(|b| b.get("type"))),
+            body: text(field("body").and_then(|b| b.get("data"))),
+        },
+        source: Some(ExampleSource::Yaml(node.clone())),
+    }
+}
+
+fn example_node(e: &Example) -> Node {
+    if let Some(ExampleSource::Yaml(node)) = &e.source {
+        return node.clone();
+    }
+    let mut entries = vec![(
+        "name",
+        s(if e.name.is_empty() {
+            "Untitled Example"
+        } else {
+            &e.name
+        }),
+    )];
+    if !e.description.trim().is_empty() {
+        entries.push(("description", s(&e.description)));
+    }
+    let r = &e.request;
+    let mut request = vec![("url", s(&r.url)), ("method", s(&r.method))];
+    let headers: Vec<Node> = r
+        .headers
+        .iter()
+        .map(|kv| key_value_node(kv, None))
+        .collect();
+    if let Some(headers) = seq_or_none(headers) {
+        request.push(("headers", headers));
+    }
+    if let Some(params) = params_node(&r.query, &r.path) {
+        request.push(("params", params));
+    }
+    if r.body.mode != BodyMode::GraphQl {
+        if let Some(body) = body_node(&r.body) {
+            request.push(("body", body));
+        }
+    }
+    entries.push(("request", map(request)));
+    let p = &e.response;
+    let mut response = Vec::new();
+    if let Some(status) = p.status {
+        response.push(("status", Node::Int(i64::from(status))));
+    }
+    if !p.status_text.is_empty() {
+        response.push(("statusText", s(&p.status_text)));
+    }
+    let headers: Vec<Node> = p
+        .headers
+        .iter()
+        .map(|(name, value)| map(vec![("name", s(name)), ("value", s(value))]))
+        .collect();
+    if let Some(headers) = seq_or_none(headers) {
+        response.push(("headers", headers));
+    }
+    if !p.body_type.is_empty() {
+        response.push((
+            "body",
+            map(vec![("type", s(&p.body_type)), ("data", s(&p.body))]),
+        ));
+    }
+    entries.push(("response", map(response)));
+    map(entries)
 }
 
 // ---------------------------------------------------------------------------

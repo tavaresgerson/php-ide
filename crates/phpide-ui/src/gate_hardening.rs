@@ -109,7 +109,7 @@ fn the_crash_report_of_the_last_run_is_shown_once() {
     h.state_mut().recovery.crash_report = Some(report.clone());
     h.run_steps(3);
     assert!(h.query_by_label("PHP IDE Closed Unexpectedly").is_some());
-    h.get_by_label("Close").click();
+    h.get_by_label("OK").click();
     h.run_steps(2);
     assert!(h.query_by_label("PHP IDE Closed Unexpectedly").is_none());
     assert!(!report.exists());

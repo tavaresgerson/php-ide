@@ -3,9 +3,10 @@
 use eframe::egui::{self, CornerRadius, Response, Sense, Stroke, StrokeKind};
 use phpide_icons::IconId;
 
+use super::navigation::SWATCH;
 use super::{
-    body_font, focus_ring, galley, galley_truncated, menu_item, paint_icon, state_of, theme,
-    IconButton, State,
+    body_font, focus_ring, galley, galley_truncated, menu_item, menu_swatch_item, paint_icon,
+    paint_swatch, state_of, theme, IconButton, State,
 };
 use crate::design::tokens::{radius, space};
 
@@ -114,6 +115,10 @@ impl<'a> TextInput<'a> {
         let enabled = self.enabled && self.forced != Some(State::Disabled);
         let width = self.width.unwrap_or_else(|| ui.available_width());
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, m.control), Sense::hover());
+        // Where the next widget goes. `ui.put` below allocates the inner
+        // text rect again and, in a row, would pull the cursor back inside
+        // this field: the next widget then overlapped it.
+        let next = ui.cursor().min;
         let frame_index = ui.painter().add(egui::Shape::Noop);
         let mut inner = rect.shrink2(egui::vec2(space::S4, 0.0));
         if let Some(icon) = self.icon {
@@ -200,6 +205,9 @@ impl<'a> TextInput<'a> {
         if state == State::Focused {
             focus_ring(ui.painter(), rect, radius::CONTROL, &p);
         }
+        if ui.cursor().min != next {
+            ui.advance_cursor_after_rect(rect);
+        }
         response
     }
 }
@@ -208,6 +216,8 @@ pub struct Select<'a> {
     id_salt: egui::Id,
     selected: &'a mut usize,
     options: &'a [&'a str],
+    /// A color swatch per option (a color picker: `None` is "no color").
+    swatches: Option<&'a [Option<egui::Color32>]>,
     width: Option<f32>,
     enabled: bool,
     forced: Option<State>,
@@ -223,6 +233,7 @@ impl<'a> Select<'a> {
             id_salt: egui::Id::new(id_salt),
             selected,
             options,
+            swatches: None,
             width: None,
             enabled: true,
             forced: None,
@@ -231,6 +242,12 @@ impl<'a> Select<'a> {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Shows a round color swatch before each option and the chosen one.
+    pub fn swatches(mut self, swatches: &'a [Option<egui::Color32>]) -> Self {
+        self.swatches = Some(swatches);
         self
     }
 
@@ -287,13 +304,20 @@ impl<'a> Select<'a> {
             } else {
                 p.text_disabled
             };
-            let text_width = rect.width() - 2.0 * space::S4 - m.icon - space::S2;
+            let mut text_left = rect.left() + space::S4;
+            if let Some(swatches) = self.swatches {
+                let swatch = swatches.get(*self.selected).copied().flatten();
+                let swatch_rect = egui::Rect::from_center_size(
+                    egui::pos2(text_left + SWATCH / 2.0, rect.center().y),
+                    egui::vec2(SWATCH, SWATCH),
+                );
+                paint_swatch(ui.painter(), swatch_rect, swatch, p.border_strong);
+                text_left += SWATCH + space::S3;
+            }
+            let text_width = rect.right() - text_left - space::S4 - m.icon - space::S2;
             let text = galley_truncated(ui, current, body_font(), fg, text_width);
             ui.painter().galley(
-                egui::pos2(
-                    rect.left() + space::S4,
-                    rect.center().y - text.size().y / 2.0,
-                ),
+                egui::pos2(text_left, rect.center().y - text.size().y / 2.0),
                 text,
                 fg,
             );
@@ -312,14 +336,25 @@ impl<'a> Select<'a> {
             }
         }
         let mut changed = false;
+        let swatches = self.swatches;
         if enabled {
             egui::Popup::from_toggle_button_response(&response)
                 .id(popup_id)
                 .width(rect.width())
                 .show(|ui| {
                     for (index, option) in self.options.iter().enumerate() {
-                        let icon = (index == *self.selected).then_some(IconId::Check);
-                        if menu_item(ui, icon, option, "", true).clicked() {
+                        let chosen = index == *self.selected;
+                        let clicked = match swatches {
+                            Some(swatches) => {
+                                let swatch = swatches.get(index).copied().flatten();
+                                menu_swatch_item(ui, swatch, option, chosen).clicked()
+                            }
+                            None => {
+                                let icon = chosen.then_some(IconId::Check);
+                                menu_item(ui, icon, option, "", true).clicked()
+                            }
+                        };
+                        if clicked {
                             *self.selected = index;
                             changed = true;
                             ui.close();

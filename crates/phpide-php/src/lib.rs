@@ -166,7 +166,8 @@ const ROLE_SCOPES: &[(SyntaxRole, &str)] = &[
     (SyntaxRole::Number, "constant.numeric"),
     (SyntaxRole::Variable, "variable, variable.other, punctuation.definition.variable"),
     (SyntaxRole::Parameter, "variable.parameter, variable.parameter punctuation.definition.variable"),
-    (SyntaxRole::Property, "variable.other.property, variable.other.member"),
+    // JSON keys (with their quotes) read as properties, not as strings.
+    (SyntaxRole::Property, "variable.other.property, variable.other.member, meta.mapping.key string, meta.mapping.key string punctuation.definition.string, meta.structure.dictionary.key string, meta.structure.dictionary.key string punctuation.definition.string"),
     (SyntaxRole::Function, "entity.name.function, support.function, variable.function"),
     (SyntaxRole::Method, "meta.method-call variable.function, meta.function-call.method"),
     (SyntaxRole::Type, "entity.name.class, entity.name.type, support.class, entity.other.inherited-class, support.type"),

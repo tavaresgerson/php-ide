@@ -750,6 +750,15 @@ pub fn read_request(doc: &BruDoc) -> Request {
         tests: text_of(doc, "tests"),
         docs: text_of(doc, "docs"),
         settings: read_settings(doc),
+        examples: doc
+            .blocks
+            .iter()
+            .filter(|b| b.name == "example")
+            .map(|b| Example {
+                source: Some(ExampleSource::Bru(b.source.clone())),
+                ..crate::bru_example::read_example(&b.text())
+            })
+            .collect(),
     }
 }
 
@@ -919,6 +928,17 @@ pub fn write_request(doc: &mut BruDoc, old: &Request, new: &Request) {
         }
     }
     write_settings(doc, &old.settings, &new.settings);
+    if old.examples != new.examples {
+        let sources = new
+            .examples
+            .iter()
+            .map(|e| match &e.source {
+                Some(ExampleSource::Bru(source)) => source.clone(),
+                _ => crate::bru_example::example_block(e),
+            })
+            .collect();
+        doc.put_all("example", sources, o);
+    }
 }
 
 // ---------------------------------------------------------------------------

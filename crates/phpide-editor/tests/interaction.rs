@@ -53,7 +53,18 @@ impl Harness {
     }
 
     fn frame_full(&mut self, events: Vec<Event>) -> (EditorOutput, egui::FullOutput) {
+        self.frame_mods(events, Modifiers::NONE)
+    }
+
+    /// A frame with `modifiers` held (the pointer moving with Ctrl down).
+    fn frame_mods(
+        &mut self,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> (EditorOutput, egui::FullOutput) {
         self.time += 1.0 / 60.0;
+        let mut events = events;
+        events.insert(0, Event::ModifiersChanged(modifiers));
         let raw = RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -302,4 +313,46 @@ fn read_only_buffers_refuse_typing() {
     assert!(out.blocked_edit);
     assert!(!out.edited);
     assert_eq!(h.text(), "<?php\n");
+}
+
+/// Ctrl over a name shows the hand: Ctrl+click goes to its definition.
+/// Not over comments, strings or keywords, and not without Ctrl.
+#[test]
+fn ctrl_over_a_name_shows_the_hand_cursor() {
+    let text = "<?php\n// compute later\n$total = compute($price);\n";
+    let mut h = Harness::new(text);
+    // Screen point of a char: the caret there, then its rect.
+    let point_of = |h: &mut Harness, needle: &str, from: usize| {
+        let byte = text[from..].find(needle).unwrap() + from;
+        let pos = text[..byte].chars().count() + 2;
+        h.caret(pos);
+        let out = h.frame(Vec::new());
+        out.caret_rect.expect("caret").center() + egui::vec2(2.0, 0.0)
+    };
+    let name = point_of(&mut h, "compute(", 0);
+    let comment = point_of(&mut h, "compute", 0);
+    let keyword = point_of(&mut h, "php", 0);
+    let cursor = |h: &mut Harness, at: egui::Pos2, modifiers: Modifiers| {
+        h.frame_mods(vec![Event::PointerMoved(at)], modifiers);
+        h.frame_mods(vec![], modifiers)
+            .1
+            .platform_output
+            .cursor_icon
+    };
+    assert_eq!(
+        cursor(&mut h, name, Modifiers::COMMAND),
+        egui::CursorIcon::PointingHand
+    );
+    assert_eq!(
+        cursor(&mut h, name, Modifiers::NONE),
+        egui::CursorIcon::Text
+    );
+    assert_eq!(
+        cursor(&mut h, comment, Modifiers::COMMAND),
+        egui::CursorIcon::Text
+    );
+    assert_eq!(
+        cursor(&mut h, keyword, Modifiers::COMMAND),
+        egui::CursorIcon::Text
+    );
 }

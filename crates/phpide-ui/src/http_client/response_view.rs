@@ -14,8 +14,8 @@ use phpide_icons::IconId;
 use super::request_view::ViewAction;
 use super::tabs::{BodyKind, BodyView, Exchange, Outcome, RequestTab, ResponseSection, Results};
 use crate::design::components::{
-    Button, ButtonKind, DataGrid, DataGridState, EmptyState, GridCell, GridSource, IconButton,
-    Spinner, TextInput, TreeRow,
+    menu_item, Button, ButtonKind, DataGrid, DataGridState, EmptyState, GridCell, GridSource,
+    IconButton, Spinner, TextInput, TreeRow,
 };
 use crate::design::tokens::{space, typography};
 
@@ -285,11 +285,33 @@ fn body(
         }
         // Copy and Save on the right; the search takes the room between.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if IconButton::new(IconId::Save, "Save Response to File…")
+            let more = IconButton::new(IconId::More, "Response actions").show(ui);
+            egui::Popup::menu(&more).show(|ui| {
+                ui.set_min_width(220.0);
+                if menu_item(ui, Some(IconId::Example), "Save as Example", "", true).clicked() {
+                    actions.push(ViewAction::SaveExample);
+                    ui.close();
+                }
+                if menu_item(
+                    ui,
+                    Some(IconId::Export),
+                    "Export Response to File…",
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(ViewAction::SaveResponse);
+                    ui.close();
+                }
+            });
+            // Save keeps the response with the request (Bruno's examples);
+            // nothing to choose.
+            if IconButton::new(IconId::Save, "Save as Example")
                 .show(ui)
                 .clicked()
             {
-                actions.push(ViewAction::SaveResponse);
+                actions.push(ViewAction::SaveExample);
             }
             if IconButton::new(IconId::Copy, "Copy Response Body")
                 .show(ui)
@@ -380,32 +402,26 @@ fn body(
                 );
             }
             let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let (fg, hit) = (p.text_primary, p.warning.gamma_multiply(0.45));
+            let colors = super::highlight::Palette::of(ui.ctx(), font);
             let n = needle.len();
-            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                let text = buf.as_str();
-                let mut job = egui::text::LayoutJob::default();
-                let plain = egui::TextFormat {
-                    font_id: font.clone(),
-                    color: fg,
-                    ..Default::default()
-                };
-                let marked = egui::TextFormat {
-                    background: hit,
-                    ..plain.clone()
-                };
-                let mut last = 0;
-                for &start in &matches {
-                    if start < last || start + n > text.len() {
-                        continue;
-                    }
-                    job.append(&text[last..start], 0.0, plain.clone());
-                    job.append(&text[start..start + n], 0.0, marked.clone());
-                    last = start + n;
-                }
-                job.append(&text[last..], 0.0, plain);
-                ui.ctx().fonts_mut(|f| f.layout_job(job))
+            let found: Vec<(usize, usize)> = matches
+                .iter()
+                .map(|&start| (start, start + n))
+                .filter(|(_, end)| *end <= shown.len())
+                .collect();
+            // The raw body as it came; Pretty in the colors of its type.
+            let language = match (*view, exchange.kind) {
+                (BodyView::Raw, _) => super::highlight::Language::Plain,
+                (_, BodyKind::Json) => super::highlight::Language::Json,
+                (_, BodyKind::Xml) => super::highlight::Language::Xml,
+                (_, BodyKind::Html) => super::highlight::Language::Html,
+                _ => super::highlight::Language::Plain,
             };
+            let marks = super::highlight::Marks {
+                vars: None,
+                found: &found,
+            };
+            let mut layouter = super::highlight::layouter(language, marks, &colors, false);
             egui::ScrollArea::both()
                 .id_salt(("http-response-body", id, *view == BodyView::Raw))
                 .auto_shrink([false, false])

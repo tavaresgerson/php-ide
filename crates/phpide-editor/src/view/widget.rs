@@ -484,6 +484,54 @@ impl<'a> Editor<'a> {
             .min((content - g.row_height).max(0.0))
     }
 
+    /// What Ctrl+click at `at` follows: a document link, else the name
+    /// under the pointer (not in comments, strings or keywords). Underlined
+    /// with a hand cursor while Ctrl is held, as in other IDEs.
+    fn ctrl_target(&mut self, at: usize) -> Option<(usize, usize)> {
+        if let Some(&link) = self
+            .decorations
+            .links
+            .iter()
+            .find(|(s, e)| *s <= at && at < *e)
+        {
+            return Some(link);
+        }
+        let rope = self.buffer.document.rope();
+        let (mut start, end) = word_at(rope, at)?;
+        if rope.char(start).is_ascii_digit() {
+            return None;
+        }
+        if start > 0 && rope.char(start - 1) == '$' {
+            start -= 1;
+        }
+        let line = rope.char_to_line(start);
+        let column = start - rope.line_to_char(line);
+        let role = self
+            .syntax
+            .line_spans(&self.buffer.document, line, line)
+            .first()
+            .and_then(|spans| {
+                spans
+                    .iter()
+                    .find(|span| span.start <= column && column < span.end)
+                    .map(|span| span.role)
+            })
+            .unwrap_or(phpide_php::SyntaxRole::Plain);
+        use phpide_php::SyntaxRole as R;
+        let followable = !matches!(
+            role,
+            R::Comment
+                | R::Documentation
+                | R::String
+                | R::Number
+                | R::Keyword
+                | R::Operator
+                | R::Punctuation
+                | R::Tag
+        );
+        followable.then_some((start, end))
+    }
+
     fn pos_at(
         &mut self,
         ctx: &egui::Context,
@@ -843,12 +891,17 @@ impl<'a> Editor<'a> {
                 .is_multiple_of(2);
         let mut fold_chips = Vec::new();
         let mut lens_chips = Vec::new();
-        // Ctrl held over a document link underlines it.
+        // Ctrl held over a link or a name underlines it (Ctrl+click follows).
         let mods_command = ui.input(|i| i.modifiers.command);
         let hover_char = response
             .hover_pos()
             .filter(|p| g.text.contains(*p))
             .map(|p| self.pos_at(&ctx, &g, &map, style_key, p));
+        let ctrl_target = if mods_command && self.view.drag.is_none() {
+            hover_char.and_then(|at| self.ctrl_target(at))
+        } else {
+            None
+        };
         for (row, line, layout) in &visible {
             let y = row_y(*row);
             let line_start = rope.line_to_char(*line);
@@ -983,22 +1036,13 @@ impl<'a> Editor<'a> {
                 lens_chips.push((chip, index));
                 tail_x = chip.right() + g.char_width;
             }
-            if mods_command && !self.decorations.links.is_empty() {
-                if let Some(hover) = hover_char {
-                    for &(s, e) in self
-                        .decorations
-                        .links
-                        .iter()
-                        .filter(|(s, e)| *s <= hover && hover < *e)
-                    {
-                        if let Some((a, b)) = columns_on_line(s, e, line_start, line_stop) {
-                            text_painter.hline(
-                                x_of(a)..=x_of(b),
-                                y + g.row_height - 2.0,
-                                Stroke::new(1.0, c.info),
-                            );
-                        }
-                    }
+            if let Some((s, e)) = ctrl_target {
+                if let Some((a, b)) = columns_on_line(s, e, line_start, line_stop) {
+                    text_painter.hline(
+                        x_of(a)..=x_of(b),
+                        y + g.row_height - 2.0,
+                        Stroke::new(1.0, c.info),
+                    );
                 }
             }
             for diagnostic in &self.decorations.diagnostics {
@@ -1091,13 +1135,7 @@ impl<'a> Editor<'a> {
         }
 
         if let Some(pointer) = response.hover_pos() {
-            let over_link = mods_command
-                && hover_char.is_some_and(|h| {
-                    self.decorations
-                        .links
-                        .iter()
-                        .any(|(s, e)| *s <= h && h < *e)
-                });
+            let over_link = ctrl_target.is_some();
             if self
                 .view
                 .lens_chips
@@ -1783,7 +1821,10 @@ impl<'a> Editor<'a> {
             };
             painter.rect_filled(thumb.shrink2(vec2(2.0, 0.0)), CornerRadius::same(3), color);
         }
-        if let Some(p) = pointer.filter(|_| hovered) {
+        // The code preview of the scrollbar (lens) only without the minimap:
+        // the minimap already shows the file next to it, and a preview
+        // would cover it.
+        if let Some(p) = pointer.filter(|_| hovered && g.minimap.is_none()) {
             let frac = ((p.y - g.vbar.top()) / g.vbar.height()).clamp(0.0, 1.0);
             output.scrollbar_hover_line = Some(map.line_of_row((frac * rows) as usize));
         }

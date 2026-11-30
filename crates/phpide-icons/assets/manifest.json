@@ -685,6 +685,46 @@
       "name": "http-request",
       "tabler": "send",
       "file": "assets/http-request.svg"
+    },
+    {
+      "name": "help",
+      "tabler": "help-circle",
+      "file": "assets/help.svg"
+    },
+    {
+      "name": "navigate",
+      "tabler": "compass",
+      "file": "assets/navigate.svg"
+    },
+    {
+      "name": "tools",
+      "tabler": "tool",
+      "file": "assets/tools.svg"
+    },
+    {
+      "name": "window",
+      "tabler": "app-window",
+      "file": "assets/window.svg"
+    },
+    {
+      "name": "docs",
+      "tabler": "book",
+      "file": "assets/docs.svg"
+    },
+    {
+      "name": "example",
+      "tabler": "bookmarks",
+      "file": "assets/example.svg"
+    },
+    {
+      "name": "cookie",
+      "tabler": "cookie",
+      "file": "assets/cookie.svg"
+    },
+    {
+      "name": "variable",
+      "tabler": "variable",
+      "file": "assets/variable.svg"
     }
   ]
 }

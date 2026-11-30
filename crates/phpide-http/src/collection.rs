@@ -216,6 +216,18 @@ impl<T: Item> File<T> {
         self.doc.render()
     }
 
+    /// Writes `change` alone — applied to what the file holds on disk —
+    /// and applies it to `value` too, leaving the other edits unsaved (a
+    /// response saved as an example does not save the request's edits).
+    pub fn save_part(&mut self, path: &Path, change: impl Fn(&mut T)) -> io::Result<()> {
+        let mut saved = self.original.clone();
+        change(&mut saved);
+        T::write(&mut self.doc, &self.original, &saved);
+        self.original = saved;
+        change(&mut self.value);
+        phpide_core::fsutil::write_atomic(path, self.doc.render().as_bytes())
+    }
+
     /// Writes the file when something changed (atomically).
     pub fn save(&mut self, path: &Path) -> io::Result<bool> {
         if !self.is_modified() {

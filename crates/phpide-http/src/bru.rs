@@ -239,6 +239,15 @@ impl BruDoc {
         }
     }
 
+    /// Replaces every block named `name` (Bruno writes one `example` block
+    /// per example) with `sources`, in order, at their place in `order`.
+    pub fn put_all(&mut self, name: &str, sources: Vec<String>, order: &[&str]) {
+        self.put(name, None, order);
+        for source in sources {
+            self.insert(name, source, order);
+        }
+    }
+
     fn remove_at(&mut self, i: usize) {
         let removed = self.blocks.remove(i);
         if i == 0 {

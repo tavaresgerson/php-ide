@@ -12,8 +12,8 @@ use phpide_icons::IconId;
 
 use super::{method_color, Kind, Row};
 use crate::design::components::{
-    menu_item, menu_separator, Button, ButtonKind, Dialog, EmptyState, IconButton, Select, Spinner,
-    TextInput, TreeRow,
+    menu_item, menu_separator, Button, ButtonKind, Confirm, ConfirmKind, Dialog, EmptyState,
+    IconButton, Select, Spinner, TextInput, TreeRow,
 };
 use crate::design::tokens::{space, typography};
 use crate::toolwindows::ToolWindow;
@@ -82,6 +82,8 @@ pub(crate) enum Action {
     Delete(PathBuf),
     /// Up (`true`) or down among its siblings.
     Move(PathBuf, bool),
+    /// A copy of a request, next to it (Bruno's Clone).
+    Duplicate(PathBuf),
     Reveal(PathBuf),
     CopyPath(PathBuf),
     CollapseAll,
@@ -95,6 +97,8 @@ pub(crate) enum Action {
     Run(PathBuf),
     /// The settings of a collection or a folder.
     Settings(PathBuf),
+    /// Export Documentation of a collection or a folder.
+    ExportDocs(PathBuf),
     /// Drag and drop: `from` into the folder `into`, before `before`.
     Drop {
         from: PathBuf,
@@ -285,6 +289,9 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
             if menu_item(ui, Some(IconId::File), "Open as Text", "", true).clicked() {
                 push(ui, actions, Action::Open(path.clone()));
             }
+            if menu_item(ui, Some(IconId::Copy), "Duplicate", "Ctrl+D", true).clicked() {
+                push(ui, actions, Action::Duplicate(path.clone()));
+            }
         }
         Kind::Broken => {
             if menu_item(ui, Some(IconId::File), "Open as Text", "Enter", true).clicked() {
@@ -339,9 +346,14 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
         }
     }
     if row.kind == Kind::Collection
-        && menu_item(ui, Some(IconId::Settings), "Environments…", "", true).clicked()
+        && menu_item(ui, Some(IconId::Variable), "Environments…", "", true).clicked()
     {
         push(ui, actions, Action::Environments(path.clone()));
+    }
+    if matches!(row.kind, Kind::Collection | Kind::Folder)
+        && menu_item(ui, Some(IconId::Book), "Export Documentation…", "", true).clicked()
+    {
+        push(ui, actions, Action::ExportDocs(path.clone()));
     }
     menu_separator(ui);
     if row.kind != Kind::Broken
@@ -398,6 +410,7 @@ fn keyboard(app: &PhpIdeApp, ctx: &egui::Context, rows: &[Row], actions: &mut Ve
         || app.http.env_dialog.is_some()
         || app.http.import_dialog.is_some()
         || app.http.save_dialog.is_some()
+        || app.http.export_dialog.is_some()
         || app.http.settings_dialog.is_some()
     {
         return;
@@ -482,6 +495,11 @@ fn keyboard(app: &PhpIdeApp, ctx: &egui::Context, rows: &[Row], actions: &mut Ve
                     }
                 }
                 egui::Key::F5 => actions.push(Action::Refresh),
+                egui::Key::D if modifiers.command => {
+                    if let Some(row) = row.filter(|r| r.kind == Kind::Request) {
+                        actions.push(Action::Duplicate(row.path.clone()));
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -901,29 +919,20 @@ fn confirm_delete(app: &mut PhpIdeApp, ctx: &egui::Context, actions: &mut Vec<Ac
             ),
         ),
     };
-    let mut close = false;
-    let response = Dialog::new("http-confirm-delete", title).show(
-        ctx,
-        |ui| {
-            ui.label(format!(
-                "{text} Files go to the Trash when it is available."
-            ));
-        },
-        |ui| {
-            if Button::new("Delete")
-                .kind(ButtonKind::Danger)
-                .show(ui)
-                .clicked()
-            {
-                actions.push(Action::Delete(path.clone()));
-                close = true;
-            }
-            if Button::new("Cancel").show(ui).clicked() {
-                close = true;
-            }
-        },
-    );
-    if close || response.dismissed {
+    let shown = Confirm::new("http-confirm-delete", "Delete")
+        .kind(ConfirmKind::Danger)
+        .icon(IconId::Trash)
+        .message(title)
+        .detail(format!(
+            "{text} Files go to the Trash when it is available."
+        ))
+        .button("Delete", ButtonKind::Danger)
+        .button("Cancel", ButtonKind::Secondary)
+        .show(ctx);
+    if shown.chosen == Some(0) {
+        actions.push(Action::Delete(path.clone()));
+    }
+    if shown.chosen.is_some() || shown.dismissed {
         app.http.confirm_delete = None;
     }
 }
@@ -1004,6 +1013,23 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
                 Err(e) => app.http.status = e,
             }
         }
+        Action::Duplicate(path) => {
+            let Some(c) = app.http.collection_of(&path).cloned() else {
+                return;
+            };
+            match ops::duplicate_request(&c, &path) {
+                Ok(copy) => {
+                    app.http.reload(&c.root);
+                    app.http.select_revealed(&copy);
+                    super::open_request(app, &copy);
+                    app.http.status = format!(
+                        "Duplicated as {}",
+                        copy.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                Err(e) => app.http.status = e,
+            }
+        }
         Action::Reveal(path) => {
             app.tw.set_visible(ToolWindow::Project, true);
             app.files.reveal(&app.jobs, ctx, &path);
@@ -1046,6 +1072,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             }
         }
         Action::Settings(path) => super::settings::open(app, &path),
+        Action::ExportDocs(path) => super::dialogs::open_export_docs(app, &path),
         Action::CurlRequest(parent) => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
                 super::dialogs::ImportKind::Curl(parent),

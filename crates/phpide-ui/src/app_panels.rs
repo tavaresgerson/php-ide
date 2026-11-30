@@ -463,45 +463,30 @@ impl PhpIdeApp {
                 "There are unsaved changes. Quit anyway?".to_string(),
             ),
         };
-        let mut action: Option<&'static str> = None;
-        egui::Modal::new(egui::Id::new("dirty-close"))
-            .area(
-                egui::Modal::default_area(egui::Id::new("dirty-close"))
-                    .fixed_pos(ctx.content_rect().center() - egui::vec2(220.0, 60.0)),
+        let detail = if matches!(pending, PendingClose::Tab(_)) {
+            "Your changes are lost if you don't save them."
+        } else {
+            ""
+        };
+        let shown = crate::design::components::Confirm::new("dirty-close", title)
+            .kind(crate::design::components::ConfirmKind::Question)
+            .icon(phpide_icons::IconId::Save)
+            .message(body)
+            .detail(detail)
+            .button("Save", crate::design::components::ButtonKind::Primary)
+            .button("Cancel", crate::design::components::ButtonKind::Secondary)
+            .button_left(
+                "Don't Save",
+                crate::design::components::ButtonKind::Secondary,
             )
-            .frame(
-                egui::Frame::window(&ctx.global_style())
-                    .shadow(egui::epaint::Shadow::default())
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(title).strong());
-                ui.add_space(4.0);
-                ui.label(body);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let save_response = ui.button("Save");
-                    let discard_response = ui.button("Don't Save");
-                    let cancel_response = ui.button("Cancel");
-                    #[cfg(test)]
-                    DIRTY_BUTTON_RECTS.with(|rects| {
-                        rects.set(Some([
-                            save_response.rect,
-                            discard_response.rect,
-                            cancel_response.rect,
-                        ]));
-                    });
-                    if save_response.clicked() {
-                        action = Some("save");
-                    }
-                    if discard_response.clicked() {
-                        action = Some("discard");
-                    }
-                    if cancel_response.clicked() {
-                        action = Some("cancel");
-                    }
-                });
-            });
+            .show(ctx);
+        let action = match shown.chosen {
+            Some(0) => Some("save"),
+            Some(1) => Some("cancel"),
+            Some(_) => Some("discard"),
+            None if shown.dismissed => Some("cancel"),
+            None => None,
+        };
         match action {
             Some("save") => self.confirm_save_close(ctx),
             Some("discard") => {

@@ -11,9 +11,12 @@ use crate::completion::{self, SnippetSession};
 use phpide_lsp::CompletionItem;
 
 /// Rows shown before the list scrolls.
-const VISIBLE_ROWS: f32 = 10.0;
-const LIST_WIDTH: f32 = 420.0;
-const DOC_WIDTH: f32 = 340.0;
+const VISIBLE_ROWS: f32 = 12.0;
+const LIST_WIDTH: f32 = 460.0;
+/// The documentation next to the list: wide enough for a PHP signature
+/// on one or two lines, and up to `DOC_ROWS` rows tall before it scrolls.
+const DOC_WIDTH: f32 = 520.0;
+const DOC_ROWS: f32 = 20.0;
 
 impl PhpIdeApp {
     /// Ctrl+Space.
@@ -189,6 +192,14 @@ impl PhpIdeApp {
                 egui::pos2(caret.left() - 24.0, caret.top() - 4.0),
             )
         };
+        // As tall as the room on the popup's side of the caret allows (the
+        // popup would otherwise be pushed over the caret), less the frame.
+        let room = if below {
+            screen.bottom() - caret.bottom()
+        } else {
+            caret.top() - screen.top()
+        } - 48.0;
+        let doc_height = (row * DOC_ROWS).min(room.max(row * 4.0));
         let selected = self.completion.selected;
         let mut clicked: Option<usize> = None;
         egui::Area::new(egui::Id::new("completion-popup"))
@@ -266,8 +277,8 @@ impl PhpIdeApp {
                                         if let Some(doc) = doc {
                                             egui::ScrollArea::vertical()
                                                 .id_salt("completion-documentation")
-                                                .max_height(row * VISIBLE_ROWS)
-                                                .min_scrolled_height(row * VISIBLE_ROWS)
+                                                .max_height(doc_height)
+                                                .min_scrolled_height(doc_height)
                                                 .show(ui, |ui| {
                                                     crate::markdown::show(ui, &doc, DOC_WIDTH);
                                                 });

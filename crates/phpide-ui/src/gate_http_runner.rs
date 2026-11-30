@@ -35,6 +35,21 @@ fn click(h: &mut H, label: &str) {
     h.run_steps(3);
 }
 
+/// Clicks a point of the screen (for a widget only partly visible).
+fn click_at(h: &mut H, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+}
+
 /// Clicks a section of the request tab (its label may have a count:
 /// "Assert 2").
 fn section(h: &mut H, name: &str) {
@@ -327,8 +342,8 @@ fn gate_http_runner_scripts_checks_and_runs() {
         "Pre-request script",
         "bru.setVar('fromCollection', req.getName());",
     );
+    // Save writes the settings and closes the dialog.
     button(&mut h, "Save");
-    button(&mut h, "Close");
     assert!(h.state().http.settings_dialog.is_none());
     let saved = std::fs::read_to_string(root.join("opencollection.yml")).unwrap();
     assert!(saved.contains("fromCollection"), "{saved}");
@@ -424,7 +439,10 @@ fn gate_http_runner_scripts_checks_and_runs() {
             tab.schema.as_ref().map(|s| s.as_ref().err())
         );
     }
-    click(&mut h, "GraphQL query");
+    // The Run window takes the bottom of the screen and the request pane
+    // scrolls: the editor's center may be under it, so click its first line.
+    let first_line = h.get_by_label("GraphQL query").rect().min + egui::vec2(24.0, 10.0);
+    click_at(&mut h, first_line);
     for c in "{ us".chars() {
         h.event(egui::Event::Text(c.to_string()));
         h.run_steps(1);

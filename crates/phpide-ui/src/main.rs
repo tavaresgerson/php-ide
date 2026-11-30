@@ -127,12 +127,6 @@ pub enum PendingClose {
     Exit,
 }
 
-#[cfg(test)]
-thread_local! {
-    static DIRTY_BUTTON_RECTS: std::cell::Cell<Option<[egui::Rect; 3]>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// Application id: the desktop file, AppStream and Flatpak id, and the
 /// Wayland app id that ties windows to the desktop entry.
 const APP_ID: &str = "io.github.tavaresgerson.PhpIde";

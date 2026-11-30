@@ -13,9 +13,9 @@ use phpide_http::ops;
 use phpide_http::vars::Vars;
 
 use super::request_view::{
-    auth_editor, code_area, kv_table, label, script_help, var_table, AuthPlace,
+    auth_editor, code_area, kv_table, label, script_help, var_table, AuthPlace, Language,
 };
-use crate::design::components::{Button, Dialog};
+use crate::design::components::{Button, ButtonKind, Confirm, ConfirmKind, Dialog};
 use crate::design::tokens::space;
 use crate::PhpIdeApp;
 
@@ -47,6 +47,8 @@ pub(crate) struct SettingsDialog {
     defaults: Defaults,
     original: Defaults,
     section: Section,
+    /// Closed with changes not saved: asking whether to save them.
+    confirm_close: bool,
     error: Option<String>,
 }
 
@@ -85,6 +87,7 @@ pub(crate) fn open(app: &mut PhpIdeApp, path: &Path) {
         original: defaults.clone(),
         defaults,
         section: Section::Headers,
+        confirm_close: false,
         error: None,
     });
 }
@@ -198,6 +201,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     ("http-settings-req", id),
                                     "Pre-request script",
                                     8,
+                                    Language::JavaScript,
+                                    None,
                                 );
                                 ui.add_space(space::S4);
                                 label(ui, &format!("Post-response — after {what}"));
@@ -207,6 +212,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     ("http-settings-res", id),
                                     "Post-response script",
                                     8,
+                                    Language::JavaScript,
+                                    None,
                                 );
                                 script_help(ui);
                             }
@@ -218,12 +225,22 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     ("http-settings-tests", id),
                                     "Tests",
                                     16,
+                                    Language::JavaScript,
+                                    None,
                                 );
                                 script_help(ui);
                             }
                             Section::Docs => {
                                 label(ui, "Documentation (Markdown)");
-                                code_area(ui, &mut d.docs, ("http-settings-docs", id), "Docs", 16);
+                                code_area(
+                                    ui,
+                                    &mut d.docs,
+                                    ("http-settings-docs", id),
+                                    "Docs",
+                                    16,
+                                    Language::Markdown,
+                                    None,
+                                );
                             }
                         }
                     });
@@ -233,31 +250,58 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 }
             },
             |ui| {
-                if Button::new("Close").show(ui).clicked() {
-                    close = true;
-                }
-                if Button::primary("Save").enabled(dirty).show(ui).clicked() {
+                if Button::primary("Save").show(ui).clicked() {
                     save = true;
+                }
+                if Button::new("Cancel").show(ui).clicked() {
+                    close = true;
                 }
             },
         );
-    // As the Environments dialog: closing keeps the edits.
-    if save || ((close || response.dismissed) && dialog.dirty()) {
-        match dialog.save(app) {
-            Ok(()) => {
-                dialog.error = None;
-                app.http.status = "Settings saved".into();
-            }
-            Err(e) => {
-                dialog.error = Some(e);
-                app.http.settings_dialog = Some(dialog);
-                return;
-            }
+    // Closed by its X, Escape or a click outside with changes: ask.
+    if response.dismissed {
+        if dialog.dirty() {
+            dialog.confirm_close = true;
+        } else {
+            return;
         }
     }
-    if !(close || response.dismissed) {
-        app.http.settings_dialog = Some(dialog);
+    if dialog.confirm_close {
+        let shown = Confirm::new("http-settings-unsaved", "Unsaved Changes")
+            .kind(ConfirmKind::Question)
+            .icon(phpide_icons::IconId::Save)
+            .message(format!("Save the changes to {}?", dialog.title))
+            .button("Save", ButtonKind::Primary)
+            .button("Cancel", ButtonKind::Secondary)
+            .button_left("Don't Save", ButtonKind::Secondary)
+            .show(ctx);
+        match shown.chosen {
+            Some(0) => save = true,
+            Some(2) => return,
+            _ => {}
+        }
+        if shown.chosen.is_some() || shown.dismissed {
+            dialog.confirm_close = false;
+        }
     }
+    // Save saves and closes; Cancel closes without saving.
+    if close {
+        return;
+    }
+    if save {
+        if dirty || dialog.dirty() {
+            match dialog.save(app) {
+                Ok(()) => app.http.status = "Settings saved".into(),
+                Err(e) => {
+                    dialog.error = Some(e);
+                    app.http.settings_dialog = Some(dialog);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    app.http.settings_dialog = Some(dialog);
 }
 
 #[cfg(test)]

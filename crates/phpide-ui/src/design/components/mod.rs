@@ -17,12 +17,15 @@ pub use data_grid::{
 };
 pub use inputs::{Checkbox, Select, TextInput};
 pub use navigation::{
-    menu_check_item, menu_frame, menu_item, menu_radio_item, menu_separator, menu_submenu, ListRow,
-    Tab, TabResponse, TreeResponse, TreeRow,
+    menu_check_item, menu_frame, menu_item, menu_radio_item, menu_separator, menu_submenu,
+    menu_swatch_item, paint_swatch, ListRow, Tab, TabResponse, TreeResponse, TreeRow,
 };
+#[cfg(test)]
+pub(crate) use surfaces::CONFIRM_BUTTONS;
 pub use surfaces::{
-    editor_notice, panel_frame, splitter, tooltip, tooltip_contents, Dialog, DialogResponse,
-    EmptyState, PanelHeader, ProgressBar, Spinner, SplitAxis, StatusItem,
+    confirm_body, editor_notice, footer_left, panel_frame, splitter, tooltip, tooltip_contents,
+    Confirm, ConfirmKind, ConfirmResponse, Dialog, DialogResponse, EmptyState, PanelHeader,
+    ProgressBar, Spinner, SplitAxis, StatusItem,
 };
 pub use toast::{toast_card, Toast, Toasts};
 

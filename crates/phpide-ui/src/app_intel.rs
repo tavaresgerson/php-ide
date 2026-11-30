@@ -11,6 +11,9 @@ use crate::design::components::{Dialog, ListRow, TextInput};
 /// How long the pointer rests on a word before its documentation shows.
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 const POPUP_WIDTH: f32 = 460.0;
+/// Quick documentation (hover): as wide as its longest line, up to this.
+const HOVER_MAX_WIDTH: f32 = 600.0;
+const HOVER_MIN_WIDTH: f32 = 280.0;
 
 #[derive(Default)]
 pub struct IntelState {
@@ -505,6 +508,36 @@ impl PhpIdeApp {
             return;
         }
         let p = crate::design::theme::current(ctx).palette;
+        // A fixed width for this text: an area remembers its size, and text
+        // wrapped at the width of the frame before only ever got narrower.
+        let natural = shown
+            .text
+            .as_deref()
+            .map_or(0.0, |text| crate::markdown::natural_width(ctx, text))
+            .max(
+                shown
+                    .diagnostics
+                    .iter()
+                    .map(|(_, message)| {
+                        ctx.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    message.clone(),
+                                    egui::FontId::proportional(
+                                        crate::design::tokens::typography::BODY,
+                                    ),
+                                    p.text_primary,
+                                )
+                                .size()
+                                .x
+                        }) + 22.0
+                    })
+                    .fold(0.0, f32::max),
+            );
+        let width = natural
+            .clamp(HOVER_MIN_WIDTH, HOVER_MAX_WIDTH)
+            .min(ctx.content_rect().width() - 40.0);
+        let max_height = (ctx.content_rect().height() * 0.6).clamp(240.0, 520.0);
         let response = egui::Area::new(egui::Id::new("quick-documentation"))
             .order(egui::Order::Tooltip)
             .fixed_pos(shown.anchor)
@@ -513,7 +546,7 @@ impl PhpIdeApp {
                 Dialog::frame(ui)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_max_width(POPUP_WIDTH);
+                        ui.set_width(width);
                         for (severity, message) in &shown.diagnostics {
                             let (icon, color) = match severity {
                                 phpide_core::Severity::Error => {
@@ -534,8 +567,8 @@ impl PhpIdeApp {
                                 ui.separator();
                             }
                             egui::ScrollArea::vertical()
-                                .max_height(320.0)
-                                .show(ui, |ui| crate::markdown::show(ui, text, POPUP_WIDTH));
+                                .max_height(max_height)
+                                .show(ui, |ui| crate::markdown::show(ui, text, width));
                         }
                     });
             })

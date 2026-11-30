@@ -109,7 +109,7 @@ fn main_menu(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     egui::Popup::menu(&response).show(|ui| {
         let mut chosen = None;
         for category in Category::ALL {
-            menu_submenu(ui, None, category.label(), true, |ui| {
+            menu_submenu(ui, Some(category.icon()), category.label(), true, |ui| {
                 ui.set_min_width(280.0);
                 for spec in REGISTRY {
                     if spec.category != category || !spec.in_menu || !is_available(spec.id) {

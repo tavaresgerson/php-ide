@@ -617,6 +617,46 @@ pub fn menu_radio_item(ui: &mut egui::Ui, label: &str, selected: bool, enabled: 
         .show(ui)
 }
 
+/// A color choice: the check mark on the chosen one, then a round swatch
+/// (`None` is a hollow ring) and the color's name.
+pub fn menu_swatch_item(
+    ui: &mut egui::Ui,
+    swatch: Option<Color32>,
+    label: &str,
+    selected: bool,
+) -> Response {
+    let mut row = MenuRow::new(None, label).checked(Some(selected), egui::WidgetType::RadioButton);
+    row.swatch = Some(swatch);
+    row.show(ui)
+}
+
+/// Round color swatch centered in `rect`; `None` paints a hollow ring.
+pub fn paint_swatch(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Option<Color32>,
+    ring: Color32,
+) {
+    let radius = rect.width().min(rect.height()) / 2.0;
+    match color {
+        Some(color) => {
+            painter.circle_filled(rect.center(), radius, color);
+        }
+        None => {
+            painter.circle_stroke(rect.center(), radius - 0.5, Stroke::new(1.0, ring));
+            // A slash through the ring: no color.
+            let d = (radius - 1.5) * std::f32::consts::FRAC_1_SQRT_2;
+            painter.line_segment(
+                [
+                    rect.center() + egui::vec2(-d, d),
+                    rect.center() + egui::vec2(d, -d),
+                ],
+                Stroke::new(1.0, ring),
+            );
+        }
+    }
+}
+
 /// Menu row that opens a submenu on hover or click, with the same icon
 /// column as [`menu_item`] and a chevron on the right. Returns what
 /// `content` returned while the submenu is open.
@@ -654,7 +694,12 @@ struct MenuRow<'a> {
     open: bool,
     checked: Option<bool>,
     widget_type: egui::WidgetType,
+    /// A color swatch column after the icon column (`Some(None)`: no color).
+    swatch: Option<Option<Color32>>,
 }
+
+/// Diameter of a color swatch in menus and selects.
+pub(crate) const SWATCH: f32 = 10.0;
 
 impl<'a> MenuRow<'a> {
     fn new(icon: Option<IconId>, label: &'a str) -> Self {
@@ -667,6 +712,7 @@ impl<'a> MenuRow<'a> {
             open: false,
             checked: None,
             widget_type: egui::WidgetType::Button,
+            swatch: None,
         }
     }
 
@@ -700,7 +746,12 @@ impl<'a> MenuRow<'a> {
         let keys = (!self.shortcut.is_empty())
             .then(|| galley(ui, self.shortcut, small_font(), p.text_muted));
         let chevron = m.icon * 0.75;
-        let icon_column = m.icon + space::S3;
+        let swatch_column = if self.swatch.is_some() {
+            SWATCH + space::S3
+        } else {
+            0.0
+        };
+        let icon_column = m.icon + space::S3 + swatch_column;
         let trailing = if self.submenu {
             chevron + space::S7
         } else {
@@ -763,6 +814,13 @@ impl<'a> MenuRow<'a> {
                     paint_icon(ui.painter(), icon_rect, IconId::Check, p.accent);
                 }
                 None => {}
+            }
+            if let Some(swatch) = self.swatch {
+                let swatch_rect = egui::Rect::from_center_size(
+                    egui::pos2(x + m.icon + space::S3 + SWATCH / 2.0, rect.center().y),
+                    egui::vec2(SWATCH, SWATCH),
+                );
+                paint_swatch(ui.painter(), swatch_rect, swatch, p.border_strong);
             }
             ui.painter().galley(
                 egui::pos2(x + icon_column, rect.center().y - text.size().y / 2.0),

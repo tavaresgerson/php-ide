@@ -32,7 +32,7 @@ use super::table_edits::{RowError, RowRef, TableEdits};
 use super::worker::{self, ApplyFailure};
 use super::DatabaseState;
 use crate::design::components::{
-    Button, ButtonKind, CellKind, CellState, DataGrid, DataGridState, Dialog, EmptyState, GridCell,
+    Button, ButtonKind, CellKind, CellState, DataGrid, DataGridState, EmptyState, GridCell,
     GridMenu, GridPos, GridSource, IconButton, RowState, Select, SelectionKind, Spinner, Tab,
     TextInput,
 };
@@ -2127,33 +2127,21 @@ fn draw_tab(ui: &mut egui::Ui, tab: &mut DataTab, info: &TableInfo, actions: &mu
     // Closing with pending changes.
     if tab.confirm_close {
         let count = tab.edits.count();
-        let mut choice = None;
-        let response = Dialog::new(("db-discard", tab.id), "Pending changes")
-            .width(440.0)
-            .show(
-                ui.ctx(),
-                |ui| {
-                    ui.label(format!(
-                        "{} has {count} change(s) not submitted. Close it and discard them?",
-                        tab.title
-                    ));
-                },
-                |ui| {
-                    if Button::new("Cancel").show(ui).clicked() {
-                        choice = Some(false);
-                    }
-                    if Button::new("Discard and Close")
-                        .kind(ButtonKind::Danger)
-                        .show(ui)
-                        .clicked()
-                    {
-                        choice = Some(true);
-                    }
-                },
-            );
-        if response.dismissed {
-            choice = Some(false);
-        }
+        let shown =
+            crate::design::components::Confirm::new(("db-discard", tab.id), "Pending Changes")
+                .kind(crate::design::components::ConfirmKind::Warning)
+                .message(format!(
+                    "{} has {count} change(s) not submitted. Close it and discard them?",
+                    tab.title
+                ))
+                .detail("Submit them first to keep them in the database.")
+                .button("Cancel", ButtonKind::Secondary)
+                .button("Discard and Close", ButtonKind::Danger)
+                .show(ui.ctx());
+        let choice = match shown.chosen {
+            Some(index) => Some(index == 1),
+            None => shown.dismissed.then_some(false),
+        };
         match choice {
             Some(true) => {
                 tab.confirm_close = false;
@@ -2493,33 +2481,20 @@ impl PhpIdeApp {
         } else {
             "closing the project"
         };
-        let mut choice = None;
-        let response = Dialog::new("db-discard-all", "Pending changes")
+        let shown = crate::design::components::Confirm::new("db-discard-all", "Pending Changes")
+            .kind(crate::design::components::ConfirmKind::Warning)
             .width(480.0)
-            .show(
-                ctx,
-                |ui| {
-                    ui.label(format!(
-                        "Table changes not submitted: {}. Discard them before {before}?",
-                        names.join(", ")
-                    ));
-                },
-                |ui| {
-                    if Button::new("Cancel").show(ui).clicked() {
-                        choice = Some(false);
-                    }
-                    if Button::new("Discard")
-                        .kind(ButtonKind::Danger)
-                        .show(ui)
-                        .clicked()
-                    {
-                        choice = Some(true);
-                    }
-                },
-            );
-        if response.dismissed {
-            choice = Some(false);
-        }
+            .message(format!(
+                "Table changes not submitted: {}. Discard them before {before}?",
+                names.join(", ")
+            ))
+            .button("Cancel", ButtonKind::Secondary)
+            .button("Discard", ButtonKind::Danger)
+            .show(ctx);
+        let choice = match shown.chosen {
+            Some(index) => Some(index == 1),
+            None => shown.dismissed.then_some(false),
+        };
         match choice {
             Some(true) => {
                 self.db.tabs.discard_all();

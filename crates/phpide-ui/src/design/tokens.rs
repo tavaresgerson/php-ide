@@ -532,6 +532,21 @@ pub mod typography {
     pub const SHORTCUT: f32 = 11.0;
 }
 
+/// Data source colors, as `(dark, light)`: the hue the name says, lighter
+/// on dark backgrounds. The palette's semantic colors are not all of them
+/// ("modified" is blue in the dark theme), so they have their own.
+pub mod source_colors {
+    use super::{hex, Color32};
+
+    pub const RED: (Color32, Color32) = (hex(0xE5_5B_5B), hex(0xC9_37_37));
+    pub const ORANGE: (Color32, Color32) = (hex(0xE8_8A_3C), hex(0xCC_66_0A));
+    pub const YELLOW: (Color32, Color32) = (hex(0xE3_C2_4A), hex(0xA8_86_00));
+    pub const GREEN: (Color32, Color32) = (hex(0x5F_B8_6B), hex(0x2E_8B_3E));
+    pub const BLUE: (Color32, Color32) = (hex(0x4C_8D_F0), hex(0x26_67_D4));
+    pub const VIOLET: (Color32, Color32) = (hex(0xA8_7C_E8), hex(0x7A_4F_C4));
+    pub const GRAY: (Color32, Color32) = (hex(0x8C_91_99), hex(0x6E_73_7A));
+}
+
 /// Durations in seconds; `0` when Reduced Motion is on.
 pub mod motion {
     pub const HOVER: f32 = 0.08;

@@ -1409,7 +1409,14 @@ pub(crate) fn show_prompt(app: &mut PhpIdeApp, ctx: &egui::Context) {
                         Node::NosqlDb(..) => "Every key or collection in it is deleted. This cannot be undone.",
                         _ => "This cannot be undone.",
                     };
-                    ui.label(text);
+                    crate::design::components::confirm_body(
+                        ui,
+                        crate::design::components::ConfirmKind::Danger,
+                        Some(IconId::Trash),
+                        |ui| {
+                            ui.add(egui::Label::new(text).wrap());
+                        },
+                    );
                 }
             }
             if let Some(error) = &prompt.error {

@@ -12,10 +12,11 @@ use phpide_http::model::{EnvVar, Environment};
 use phpide_http::{convert, ops, postman};
 use phpide_icons::IconId;
 
-use super::request_view::{name, row_ids, tick};
+use super::request_view::{name, row_ids, tick, Columns};
 use super::tabs::Outcome;
 use crate::design::components::{
-    Button, ButtonKind, Dialog, IconButton, ListRow, Select, TextInput,
+    footer_left, Button, ButtonKind, Confirm, ConfirmKind, Dialog, IconButton, ListRow, Select,
+    TextInput,
 };
 use crate::design::tokens::{space, typography};
 use crate::services::desktop::{pick_file, PickedFile};
@@ -118,6 +119,8 @@ pub(crate) struct EnvDialog {
     dirty: bool,
     new_name: String,
     confirm_delete: bool,
+    /// Closed with changes not saved: asking whether to save them.
+    confirm_close: bool,
     error: Option<String>,
 }
 
@@ -137,6 +140,7 @@ impl EnvDialog {
             dirty: false,
             new_name: String::new(),
             confirm_delete: false,
+            confirm_close: false,
             error: None,
         };
         let index = current
@@ -253,17 +257,16 @@ fn save_env(app: &mut PhpIdeApp, dialog: &mut EnvDialog) -> Result<(), String> {
 fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
     let mut changed = false;
     let mut remove = None;
-    let width = ui.available_width();
-    let name_w = (width * 0.32).clamp(120.0, 220.0);
-    let value_w = (width - name_w - 150.0).max(120.0);
+    let columns = Columns::new(ui, 220.0, 0.0, 2);
+    columns.header(ui, "Variable", "", "Value");
     for (i, var) in env.vars.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        Columns::row(ui, |ui| {
             changed |= tick(ui, &mut var.enabled, &format!("Enable variable {}", i + 1));
             let response = TextInput::new(&mut var.name)
                 .label(format!("Variable {} name", i + 1))
                 .hint("Name")
                 .id(row_ids("http-env", i).0)
-                .width(name_w)
+                .width(columns.name)
                 .show(ui);
             changed |= response.changed();
             let response = TextInput::new(&mut var.value)
@@ -275,7 +278,7 @@ fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
                 })
                 .password(var.secret)
                 .id(row_ids("http-env", i).1)
-                .width(value_w)
+                .width(columns.value)
                 .show(ui);
             changed |= response.changed();
             let secret = IconButton::new(IconId::Key, "Secret: the value stays on this machine")
@@ -300,19 +303,19 @@ fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
     }
     let mut new_name = String::new();
     let mut new_value = String::new();
-    ui.horizontal(|ui| {
-        ui.add_space(16.0 + space::S3);
+    Columns::row(ui, |ui| {
+        Columns::blank_check(ui);
         let n = TextInput::new(&mut new_name)
             .label("New variable name")
             .hint("Add variable")
             .id(row_ids("http-env", env.vars.len()).0)
-            .width(name_w)
+            .width(columns.name)
             .show(ui);
         let v = TextInput::new(&mut new_value)
             .label("New variable value")
             .hint("Value")
             .id(row_ids("http-env", env.vars.len()).1)
-            .width(value_w)
+            .width(columns.value)
             .show(ui);
         if n.changed() || v.changed() {
             env.vars
@@ -329,7 +332,7 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
         return;
     };
     let secrets = app.http.secrets.clone();
-    let mut close = false;
+    let mut cancel = false;
     let mut save = false;
     let mut create = false;
     let mut delete = false;
@@ -341,11 +344,6 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
         .map(|n| format!("Environments of {n}"))
         .unwrap_or_else(|| "Environments".into());
     let has_env = dialog.env.is_some();
-    let delete_label = if dialog.confirm_delete {
-        "Delete for Good"
-    } else {
-        "Delete Environment"
-    };
     let response = Dialog::new("http-environments", title).width(820.0).show(
         ctx,
         |ui| {
@@ -357,7 +355,7 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
                     ui.set_height(height);
                     for (i, (env_name, _)) in dialog.envs.iter().enumerate() {
                         let row = ListRow::new(env_name)
-                            .icon(IconId::Settings, p.accent)
+                            .icon(IconId::Variable, p.accent)
                             .selected(dialog.selected == Some(i))
                             .show(ui);
                         if row.clicked() && dialog.selected != Some(i) {
@@ -377,6 +375,7 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
                     if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create = true;
                     }
+                    ui.add_space(space::S2);
                     if Button::new("Add Environment")
                         .icon(IconId::Plus)
                         .kind(ButtonKind::Secondary)
@@ -412,49 +411,95 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
                             .show(ui)
                             .changed();
                     });
+                    ui.add_space(space::S3);
                     egui::ScrollArea::vertical()
                         .id_salt("http-env-vars")
-                        .max_height(height - 90.0)
+                        .max_height(height - 100.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             dialog.dirty |= env_vars(ui, env);
                         });
                     ui.add_space(space::S3);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Secret values are kept in {} (this machine only, ignored by Git).",
-                            phpide_http::secrets::LOCAL_FILE
-                        ))
-                        .size(typography::SMALL)
-                        .color(p.text_muted),
-                    );
+                    ui.horizontal(|ui| {
+                        crate::design::components::icon(ui, IconId::Key, 14.0, p.text_muted);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Secret values are kept in {} (this machine only, ignored by Git).",
+                                phpide_http::secrets::LOCAL_FILE
+                            ))
+                            .size(typography::SMALL)
+                            .color(p.text_muted),
+                        );
+                    });
                 });
             });
             error_line(ui, &dialog.error);
         },
         |ui| {
-            if Button::new("Close").show(ui).clicked() {
-                close = true;
-            }
             if Button::primary("Save").enabled(has_env).show(ui).clicked() {
                 save = true;
             }
-            if has_env && Button::new(delete_label).kind(ButtonKind::Danger).show(ui).clicked() {
-                delete = true;
+            if Button::new("Cancel").show(ui).clicked() {
+                cancel = true;
+            }
+            if has_env {
+                footer_left(ui, |ui| {
+                    if Button::new("Delete Environment")
+                        .icon(IconId::Trash)
+                        .kind(ButtonKind::Danger)
+                        .show(ui)
+                        .clicked()
+                    {
+                        delete = true;
+                    }
+                });
             }
         },
     );
-    if save || ((close || response.dismissed || select.is_some() || create) && dialog.dirty) {
-        // Leaving keeps the edits (the IDE never loses a change).
+    // Closed by its X, Escape or a click outside with changes: ask.
+    if response.dismissed && !dialog.confirm_delete {
+        if dialog.dirty {
+            dialog.confirm_close = true;
+        } else {
+            return;
+        }
+    }
+    if dialog.confirm_close {
+        let name = dialog.rename.trim().to_string();
+        let shown = Confirm::new("http-env-unsaved", "Unsaved Changes")
+            .kind(ConfirmKind::Question)
+            .icon(IconId::Save)
+            .message(format!("Save the changes to the environment \"{name}\"?"))
+            .button("Save", ButtonKind::Primary)
+            .button("Cancel", ButtonKind::Secondary)
+            .button_left("Don't Save", ButtonKind::Secondary)
+            .show(ctx);
+        match shown.chosen {
+            Some(0) => {
+                dialog.confirm_close = false;
+                save = true;
+            }
+            Some(2) => return,
+            Some(_) => dialog.confirm_close = false,
+            None if shown.dismissed => dialog.confirm_close = false,
+            None => {}
+        }
+    }
+    // Save saves and closes; Cancel closes without saving. Picking another
+    // environment or adding one keeps the edits of this one.
+    if cancel {
+        return;
+    }
+    if save || ((select.is_some() || create) && dialog.dirty) {
         if let Err(e) = save_env(app, &mut dialog) {
             dialog.error = Some(e);
             app.http.env_dialog = Some(dialog);
             return;
         }
         dialog.error = None;
-    }
-    if close || response.dismissed {
-        return;
+        if save {
+            return;
+        }
     }
     if let Some(i) = select {
         dialog.select(i, &secrets);
@@ -487,13 +532,31 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
         }
     }
     if delete {
-        if !dialog.confirm_delete {
-            dialog.confirm_delete = true;
-            dialog.error = Some(
-                "The environment file is deleted, with its secrets. Click again to confirm.".into(),
-            );
-        } else if let Some((env_name, path)) =
-            dialog.selected.and_then(|i| dialog.envs.get(i)).cloned()
+        dialog.confirm_delete = true;
+    }
+    if dialog.confirm_delete {
+        let name = dialog
+            .selected
+            .and_then(|i| dialog.envs.get(i))
+            .map(|(n, _)| n.clone())
+            .unwrap_or_default();
+        let shown = Confirm::new("http-env-delete", "Delete Environment")
+            .kind(ConfirmKind::Danger)
+            .icon(IconId::Trash)
+            .message(format!("Delete the environment \"{name}\"?"))
+            .detail("Its file is deleted, with the secret values kept on this machine.")
+            .button("Delete", ButtonKind::Danger)
+            .button("Cancel", ButtonKind::Secondary)
+            .show(ctx);
+        let confirmed = shown.chosen == Some(0);
+        if shown.chosen.is_some() || shown.dismissed {
+            dialog.confirm_delete = false;
+        }
+        if let Some((env_name, path)) = dialog
+            .selected
+            .and_then(|i| dialog.envs.get(i))
+            .cloned()
+            .filter(|_| confirmed)
         {
             match crate::services::file_ops::delete(&path, !cfg!(test)) {
                 Ok(_) => {
@@ -511,6 +574,7 @@ fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
                     dialog.env = None;
                     dialog.selected = None;
                     dialog.error = None;
+                    dialog.dirty = false;
                     if !dialog.envs.is_empty() {
                         dialog.select(0, &secrets);
                     }
@@ -968,11 +1032,242 @@ fn save_response(app: &mut PhpIdeApp, ctx: &egui::Context) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Export Documentation
+
+const DOC_FORMATS: [&str; 2] = ["HTML page", "Markdown"];
+
+/// Export Documentation of a collection or a folder: every request with its
+/// docs, parameters, headers, body and saved examples, in one file.
+pub(crate) struct ExportDocsDialog {
+    root: PathBuf,
+    at: PathBuf,
+    title: String,
+    format: usize,
+    path: String,
+    replace: bool,
+    error: Option<String>,
+    picker: Picker,
+}
+
+fn file_slug(text: &str) -> String {
+    let slug: String = text
+        .chars()
+        .flat_map(|c| {
+            if c.is_alphanumeric() {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                vec!['-']
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        "api".into()
+    } else {
+        slug
+    }
+}
+
+fn doc_extension(format: usize) -> &'static str {
+    if format == 0 {
+        "html"
+    } else {
+        "md"
+    }
+}
+
+pub(crate) fn open_export_docs(app: &mut PhpIdeApp, at: &Path) {
+    let Some(c) = app.http.collection_of(at) else {
+        return;
+    };
+    let name = if at == c.root {
+        c.name.clone()
+    } else {
+        let folder = c.entry(at).map(|e| e.name()).unwrap_or_default();
+        format!("{} {folder}", c.name)
+    };
+    let title = if at == c.root {
+        format!("Export Documentation: {}", c.name)
+    } else {
+        format!(
+            "Export Documentation: {}",
+            c.entry(at).map(|e| e.name()).unwrap_or_default()
+        )
+    };
+    let path = app
+        .http
+        .root()
+        .join("docs")
+        .join(format!("{}.html", file_slug(&name)));
+    app.http.export_dialog = Some(ExportDocsDialog {
+        root: c.root.clone(),
+        at: at.to_path_buf(),
+        title,
+        format: 0,
+        path: path.display().to_string(),
+        replace: false,
+        error: None,
+        picker: Picker::default(),
+    });
+}
+
+fn export_docs(app: &mut PhpIdeApp, ctx: &egui::Context) {
+    let Some(mut dialog) = app.http.export_dialog.take() else {
+        return;
+    };
+    match dialog.picker.poll(ctx) {
+        Ok(Some(path)) => {
+            dialog.path = path.display().to_string();
+            dialog.replace = true;
+        }
+        Ok(None) => {}
+        Err(e) => dialog.error = Some(e),
+    }
+    let p = crate::design::current(ctx).palette;
+    let mut outcome = None;
+    let mut browse = false;
+    let ok = if dialog.replace && Path::new(dialog.path.trim()).exists() {
+        "Replace"
+    } else {
+        "Export"
+    };
+    let response = Dialog::new("http-export-docs", dialog.title.clone())
+        .width(600.0)
+        .show(
+            ctx,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Every request with its docs, parameters, headers, auth, body and saved examples.",
+                        )
+                        .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(space::S4);
+                field(ui, "Format", |ui| {
+                    let before = dialog.format;
+                    let response =
+                        Select::new("http-export-format", &mut dialog.format, &DOC_FORMATS)
+                            .width(200.0)
+                            .show(ui);
+                    name(ui, &response, "Documentation format");
+                    if dialog.format != before {
+                        // The file follows the format.
+                        let path = PathBuf::from(dialog.path.trim())
+                            .with_extension(doc_extension(dialog.format));
+                        dialog.path = path.display().to_string();
+                        dialog.replace = false;
+                    }
+                });
+                field(ui, "File", |ui| {
+                    let width = ui.available_width() - 110.0;
+                    if TextInput::new(&mut dialog.path)
+                        .label("Documentation file")
+                        .id_salt("http-export-path")
+                        .width(width)
+                        .show(ui)
+                        .changed()
+                    {
+                        dialog.replace = false;
+                    }
+                    if Button::new("Browse…")
+                        .kind(ButtonKind::Secondary)
+                        .enabled(!dialog.picker.busy())
+                        .show(ui)
+                        .clicked()
+                    {
+                        browse = true;
+                    }
+                });
+                error_line(ui, &dialog.error);
+            },
+            |ui| {
+                if Button::primary(ok).icon(IconId::Export).show(ui).clicked() {
+                    outcome = Some(true);
+                }
+                if Button::new("Cancel").show(ui).clicked() {
+                    outcome = Some(false);
+                }
+            },
+        );
+    if browse {
+        let start = PathBuf::from(dialog.path.trim());
+        dialog.picker.start("Export Documentation", start, true);
+    }
+    if response.dismissed {
+        outcome = Some(false);
+    }
+    match outcome {
+        Some(true) => {
+            let path = PathBuf::from(dialog.path.trim());
+            let result = (|| {
+                if dialog.path.trim().is_empty() {
+                    return Err("Enter a file".to_string());
+                }
+                if path.is_dir() {
+                    return Err(format!("{} is a folder", path.display()));
+                }
+                if path.exists() && !dialog.replace {
+                    dialog.replace = true;
+                    return Err(format!(
+                        "{} exists. Click Replace to write over it.",
+                        path.display()
+                    ));
+                }
+                let c = Collection::load(&dialog.root).ok_or("The collection is gone")?;
+                let text = if dialog.format == 0 {
+                    phpide_http::docs::html(&c, &dialog.at)?
+                } else {
+                    phpide_http::docs::markdown(&c, &dialog.at)?
+                };
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| phpide_core::fsutil::write_atomic(&path, text.as_bytes()))
+                    .map_err(|e| format!("Could not write {}: {e}", path.display()))
+            })();
+            match result {
+                Ok(()) => {
+                    app.http.status = format!("Documentation exported to {}", path.display());
+                    if let Some(parent) = path.parent() {
+                        app.files.reload_dir(&app.jobs, ctx, parent);
+                    }
+                    // Shown where it is read: Markdown in the editor, the
+                    // page in the browser.
+                    if dialog.format == 0 {
+                        if !cfg!(test) {
+                            let url = format!("file://{}", path.display());
+                            if let Err(e) = crate::services::desktop::open_url(&url) {
+                                app.http.status = format!("Exported to {}; {e}", path.display());
+                            }
+                        }
+                    } else {
+                        app.open_file_tab(&path, false);
+                    }
+                }
+                Err(e) => {
+                    dialog.error = Some(e);
+                    app.http.export_dialog = Some(dialog);
+                }
+            }
+        }
+        Some(false) => {}
+        None => app.http.export_dialog = Some(dialog),
+    }
+}
+
 /// Draws the open HTTP Client dialogs (every frame, whether or not the
 /// tool window shows).
 pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     environments(app, ctx);
     import(app, ctx);
     save_response(app, ctx);
+    export_docs(app, ctx);
+    super::confirm_delete_example(app, ctx);
     super::settings::show(app, ctx);
 }

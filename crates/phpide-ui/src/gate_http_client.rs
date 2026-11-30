@@ -157,7 +157,22 @@ fn gate_http_client_against_a_local_api() {
     fill(&mut h, "New variable name", "token");
     fill(&mut h, "Variable 2 value", ACCESS_TOKEN);
     click(&mut h, "Variable 2 secret");
+    // The columns line up: the row that adds one under the rows above.
+    let name_1 = h.get_by_label("Variable 1 name").rect();
+    let add = h.get_by_label("New variable name").rect();
+    assert_eq!(
+        (add.left(), add.width()),
+        (name_1.left(), name_1.width()),
+        "the new variable row is aligned with the others"
+    );
+    let value_1 = h.get_by_label("Variable 1 value").rect();
+    assert!(
+        value_1.left() > name_1.right(),
+        "a gap between the name and the value"
+    );
+    // Save writes the environment and closes the dialog.
     button(&mut h, "Save");
+    assert!(h.state().http.env_dialog.is_none());
     let env_file = read(&shop.join("environments/Local.yml"));
     assert!(env_file.contains("token"), "{env_file}");
     assert!(
@@ -167,8 +182,6 @@ fn gate_http_client_against_a_local_api() {
     let local = read(&root.join(phpide_http::secrets::LOCAL_FILE));
     assert!(local.contains(ACCESS_TOKEN), "{local}");
     assert!(read(&root.join(".gitignore")).contains(".phpide/http.local.json"));
-    button(&mut h, "Close");
-    assert!(h.state().http.env_dialog.is_none());
 
     // A request with Bearer auth from the environment.
     new_item(&mut h, "Request…");
@@ -487,4 +500,185 @@ fn http_request_screenshots() {
         h.state_mut().frame_ui(ui)
     });
     image.write_png(&out.join("http-environments-dark.png"));
+}
+
+/// A collection with `Users/Create user` (POST JSON to the test API) and a
+/// `Local` environment with `baseUrl`, open in a request tab.
+fn shop_with_create_user(server: &TestServer) -> (tempfile::TempDir, std::path::PathBuf, H) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let shop = root.join("http/shop");
+    let c = phpide_http::collection::create_collection(&shop, "Shop API", Format::Yaml).unwrap();
+    let users = phpide_http::ops::create_folder(&c, &shop, "Users").unwrap();
+    let c = Collection::load(&shop).unwrap();
+    let mut request = Request::new("Create user", "post", "{{baseUrl}}/echo");
+    request.body.mode = BodyMode::Json;
+    request.body.json = "{\"name\": \"Ana\"}".into();
+    request.docs = "Creates a **user**.".into();
+    let create = phpide_http::ops::create_request(&c, &users, request).unwrap();
+    let c = Collection::load(&shop).unwrap();
+    let env = phpide_http::ops::create_environment(&c, "Local").unwrap();
+    let mut environment = phpide_http::model::Environment::default();
+    environment
+        .vars
+        .push(phpide_http::model::EnvVar::new("baseUrl", server.url("")));
+    phpide_http::ops::save_environment(&c, &env, &environment).unwrap();
+    let mut h = harness(&root, Vec::new());
+    h.state_mut().tw.set_visible(ToolWindow::Project, false);
+    h.state_mut().tw.set_visible(ToolWindow::HttpClient, true);
+    step_until(&mut h, "the scan", |h| h.state().http.scanned);
+    h.state_mut()
+        .http
+        .environments
+        .insert(shop.clone(), "Local".into());
+    h.state_mut().http.select_revealed(&create);
+    assert!(crate::http_client::open_request(h.state_mut(), &create));
+    h.run_steps(3);
+    (dir, create, h)
+}
+
+/// Saving a response keeps it in the request file (Bruno's examples), not
+/// in a file the user has to choose; the examples are renamed and deleted
+/// in the request tab; the collection or a folder exports as documentation.
+#[test]
+fn gate_http_examples_and_documentation() {
+    let server = TestServer::api();
+    let (_dir, create, mut h) = shop_with_create_user(&server);
+    let shop = create.parent().unwrap().parent().unwrap().to_path_buf();
+    let root = shop.parent().unwrap().parent().unwrap().to_path_buf();
+    // An edit not saved yet: saving the example does not save it.
+    fill(&mut h, "URL", "{{baseUrl}}/echo?draft=1");
+    send(&mut h);
+    button(&mut h, "Save as Example");
+    let saved = read(&create);
+    assert!(saved.contains("examples:\n  - name: 200 OK\n"), "{saved}");
+    assert!(saved.contains("statusText: OK"), "{saved}");
+    assert!(
+        !saved.contains("draft=1\n"),
+        "the URL edit is not saved: {saved}"
+    );
+    let tab = h.state().http.tabs.active_tab().unwrap();
+    assert!(tab.dirty(), "the URL edit is still pending");
+    assert_eq!(tab.file.value.examples.len(), 1);
+    // The Examples section of the request.
+    click(&mut h, "Examples 1");
+    assert!(h.query_by_label("Example response body").is_some());
+    no_unnamed_controls(&h, "the Examples section");
+    // Renamed when the field is left.
+    fill(&mut h, "Example name", "Created Ana");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(read(&create).contains("- name: Created Ana\n"));
+    // A second one is numbered; then the first is deleted after asking.
+    button(&mut h, "Save as Example");
+    assert!(read(&create).contains("- name: 200 OK\n"));
+    click(&mut h, "Created Ana");
+    button(&mut h, "Delete");
+    assert!(h
+        .query_by_label("Delete the example \"Created Ana\"?")
+        .is_some());
+    button(&mut h, "Delete");
+    let saved = read(&create);
+    assert!(!saved.contains("Created Ana"), "{saved}");
+    assert!(saved.contains("- name: 200 OK\n"), "{saved}");
+
+    // Duplicate (Bruno's Clone): the copy keeps the saved example.
+    h.get_all_by_label("Create user")
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .expect("the request row")
+        .click_secondary();
+    h.run_steps(2);
+    click(&mut h, "Duplicate");
+    let copy = create.with_file_name("Create user copy.yml");
+    let text = read(&copy);
+    assert!(text.contains("name: Create user copy"), "{text}");
+    assert!(text.contains("- name: 200 OK\n"), "{text}");
+    assert_eq!(
+        h.state().http.tabs.active_tab().map(|t| t.path.clone()),
+        Some(copy)
+    );
+
+    // Export Documentation of the collection: one HTML page.
+    h.get_all_by_label("Shop API")
+        .find(|node| node.accesskit_node().toggled().is_some())
+        .expect("the collection row")
+        .click_secondary();
+    h.run_steps(2);
+    click(&mut h, "Export Documentation…");
+    h.run_steps(3);
+    no_unnamed_controls(&h, "the Export Documentation dialog");
+    let page = root.join("docs/shop-api.html");
+    fill(&mut h, "Documentation file", &page.display().to_string());
+    button(&mut h, "Export");
+    assert!(h.state().http.export_dialog.is_none());
+    let html = read(&page);
+    assert!(html.contains("<title>Shop API</title>"), "{html}");
+    assert!(html.contains("Create user"), "{html}");
+    assert!(html.contains("<strong>user</strong>"), "{html}");
+    assert!(html.contains("200 OK"), "the saved example: {html}");
+    // The folder, as Markdown: it opens in the editor.
+    h.get_all_by_label("Users")
+        .find(|node| node.accesskit_node().toggled().is_some())
+        .expect("the folder row")
+        .click_secondary();
+    h.run_steps(2);
+    click(&mut h, "Export Documentation…");
+    h.run_steps(3);
+    choose(&mut h, "Documentation format", "Markdown");
+    let md = root.join("docs/shop-api-users.md");
+    assert_eq!(
+        h.get_by_label("Documentation file")
+            .accesskit_node()
+            .value()
+            .unwrap_or_default(),
+        md.display().to_string(),
+        "the file follows the format"
+    );
+    button(&mut h, "Export");
+    let text = read(&md);
+    assert!(text.starts_with("# Shop API › Users\n"), "{text}");
+    assert!(text.contains("**Example: 200 OK**"), "{text}");
+    assert_eq!(
+        h.state().ws.active_buffer().and_then(|b| b.path.clone()),
+        Some(md)
+    );
+}
+
+/// Review images of the saved examples and of Export Documentation
+/// (`target/snapshots/http-examples-*.png`, `http-export-docs-dark.png`):
+/// `cargo test -p phpide-ui -- --ignored http_examples_screenshots`.
+#[test]
+#[ignore = "writes review images"]
+fn http_examples_screenshots() {
+    use crate::design::{install, snapshot, Density, Theme, ThemeId};
+    let server = TestServer::api();
+    let (_dir, create, mut h) = shop_with_create_user(&server);
+    send(&mut h);
+    button(&mut h, "Save as Example");
+    click(&mut h, "Examples 1");
+    let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let shot = |h: &mut H, name: &str| {
+        let ctx = h.ctx.clone();
+        let image = snapshot::render(&ctx, egui::vec2(1440.0, 860.0), 8, |ui| {
+            h.state_mut().frame_ui(ui)
+        });
+        image.write_png(&out.join(format!("{name}.png")));
+    };
+    for (theme, label) in [
+        (ThemeId::Dark, "dark"),
+        (ThemeId::Light, "light"),
+        (ThemeId::HighContrast, "high-contrast"),
+    ] {
+        let ctx = h.ctx.clone();
+        install(&ctx, Theme::new(theme, Density::Comfortable));
+        h.run_steps(3);
+        shot(&mut h, &format!("http-examples-{label}"));
+    }
+    let ctx = h.ctx.clone();
+    install(&ctx, Theme::new(ThemeId::Dark, Density::Comfortable));
+    crate::http_client::dialogs::open_export_docs(h.state_mut(), create.parent().unwrap());
+    h.run_steps(5);
+    shot(&mut h, "http-export-docs-dark");
 }

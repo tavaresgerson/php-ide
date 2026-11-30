@@ -1256,3 +1256,111 @@ fn markdown_files_have_a_toolbar_and_a_preview() {
     assert!(harness.query_by_label("Editor").is_some());
     assert!(harness.query_by_label("Markdown Preview").is_none());
 }
+
+/// The Color of a new data source is picked from swatches of the colors
+/// themselves, not names alone.
+#[test]
+fn data_source_colors_are_picked_from_their_swatches() {
+    use phpide_db::datasource::SourceColor;
+    let (_dir, root) = project();
+    let mut harness = harness(&root, vec![]);
+    harness.run_steps(2);
+    harness
+        .state_mut()
+        .tw
+        .set_visible(crate::toolwindows::ToolWindow::Database, true);
+    harness.state_mut().db.dialog = Some(crate::database::dialog_new_for_tests(
+        phpide_db::DriverKind::PostgreSql,
+    ));
+    // The dialog settles its size and place in its first frames.
+    harness.run_steps(8);
+    harness.get_by_label("None").click();
+    harness.run_steps(3);
+    for name in ["Red", "Orange", "Yellow", "Green", "Blue", "Violet", "Gray"] {
+        assert!(harness.query_by_label(name).is_some(), "{name} in the list");
+    }
+    harness.get_by_label("Orange").click();
+    harness.run_steps(3);
+    let dialog = harness.state().db.dialog.as_ref().expect("the dialog");
+    assert_eq!(dialog.source.color, Some(SourceColor::Orange));
+    assert!(harness.query_by_label("Orange").is_some(), "shown chosen");
+    // Each color is the hue its name says, apart from the others.
+    let theme = crate::design::Theme::default();
+    let colors: Vec<egui::Color32> = SourceColor::ALL
+        .iter()
+        .map(|c| crate::database::source_color_for_tests(&theme, *c))
+        .collect();
+    for (i, a) in colors.iter().enumerate() {
+        for b in &colors[i + 1..] {
+            assert_ne!(a, b, "two data source colors look the same");
+        }
+    }
+    let rgb = |i: usize| (colors[i].r(), colors[i].g(), colors[i].b());
+    let (r, g, b) = rgb(1);
+    assert!(r > g && g > b, "Orange is orange: {r} {g} {b}");
+    let (r, g, b) = rgb(2);
+    assert!(r > b + 60 && g > b + 60, "Yellow is yellow: {r} {g} {b}");
+    let (r, g, b) = rgb(4);
+    assert!(b > r && b > g, "Blue is blue: {r} {g} {b}");
+}
+
+/// The completion list shows twelve rows, and the documentation next to it
+/// is wide and tall enough for a PHP signature and its parameters.
+#[test]
+fn completion_shows_twelve_rows_and_room_for_documentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("index.php");
+    let text = "<?php\n\necho str";
+    std::fs::write(&file, text).unwrap();
+    let mut harness = harness(&root, vec![file.clone()]);
+    harness.run_steps(3);
+    let pos = text.chars().count();
+    {
+        let app = harness.state_mut();
+        app.editors.set_caret(&mut app.ws, pos);
+        app.cursor_char = pos;
+    }
+    harness.run_steps(2);
+    let items: Vec<serde_json::Value> = (0..30)
+        .map(|i| {
+            serde_json::json!({
+                "label": format!("str_function_{i:02}"),
+                "kind": 3,
+                "detail": "function str_function(string $string, int $offset = 0): string",
+                "documentation": { "kind": "markdown", "value": "Returns part of a string.\n\n- `$string` — The input string." }
+            })
+        })
+        .collect();
+    let items = phpide_lsp::parse_completions(&serde_json::json!({ "items": items }));
+    // First a short answer, then the full one: the list grows with it.
+    harness
+        .state_mut()
+        .completion
+        .begin_local(&file, pos - 3, "str".into(), items[..1].to_vec());
+    harness.run_steps(3);
+    harness
+        .state_mut()
+        .completion
+        .begin_local(&file, pos - 3, "str".into(), items);
+    harness.run_steps(4);
+    let first = harness.get_by_label("str_function_00").rect();
+    let twelfth = harness.get_by_label("str_function_11").rect();
+    let row = first.height();
+    assert!(
+        (twelfth.top() - first.top() - 11.0 * row).abs() < 1.0,
+        "twelve rows one under the other: {first:?} {twelfth:?}"
+    );
+    let popup = harness
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::new("completion-popup")))
+        .expect("the popup");
+    assert!(
+        twelfth.bottom() <= popup.bottom(),
+        "the twelfth row is inside the popup {popup:?}"
+    );
+    assert!(
+        popup.width() >= 460.0 + 480.0,
+        "the list and the documentation side by side: {popup:?}"
+    );
+}

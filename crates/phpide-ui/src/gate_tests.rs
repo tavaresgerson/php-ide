@@ -1,5 +1,5 @@
 // Gate do recorte UI-ED-000 e verificação do modo offline.
-use crate::DIRTY_BUTTON_RECTS;
+use crate::design::components::CONFIRM_BUTTONS;
 
 /// Modo offline (sem LSP): highlight sintático e diagnósticos estruturais
 /// locais continuam funcionais — são a degradação prevista pelo NFR
@@ -96,18 +96,28 @@ fn click_pending_close_button(
     context
         .run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame))
         .drop_without_applying_deltas();
-    context
-        .run_ui(eframe::egui::RawInput::default(), |ui| {
-            eframe::App::ui(&mut app, ui, &mut frame)
-        })
-        .drop_without_applying_deltas();
-    let index = match action {
-        "save" => 0,
-        "discard" => 1,
-        "cancel" => 2,
+    // The dialog settles its size and place in its first frames.
+    for _ in 0..4 {
+        context
+            .run_ui(eframe::egui::RawInput::default(), |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame)
+            })
+            .drop_without_applying_deltas();
+    }
+    let label = match action {
+        "save" => "Save",
+        "discard" => "Don't Save",
+        "cancel" => "Cancel",
         _ => unreachable!(),
     };
-    let rect = DIRTY_BUTTON_RECTS.with(|rects| rects.get().expect("botões renderizados")[index]);
+    let rect = CONFIRM_BUTTONS.with(|buttons| {
+        buttons
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, rect)| *rect)
+            .expect("botões renderizados")
+    });
     let (x, y) = (rect.center().x, rect.center().y);
     let press = eframe::egui::RawInput {
         screen_rect: Some(eframe::egui::Rect::from_min_size(
