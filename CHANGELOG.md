@@ -4,10 +4,28 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased] — 2.x
 
-Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
+Phases 17 to 22, and the Flatpak terminal (2026-11-29 and 30).
 
 ### Added
 
+- SQL Server, Oracle and ClickHouse (Phase 21): data sources in the
+  dialog (SQL Server's named instance, Oracle's service name and role such
+  as SYSDBA), with TLS and SSH tunnels like the others; the explorer with
+  their schemas, tables, views, columns, keys, indexes, triggers, routines
+  (Oracle packages too) and sequences, and each object's DDL as the server
+  writes it (SQL Server's module text, Oracle's `DBMS_METADATA`,
+  ClickHouse's `SHOW CREATE`); consoles in their dialects (T-SQL batches
+  split at `GO`, PL/SQL blocks ended by `/`), with completion, Cancel and
+  execution plans (SQL Server's XML showplan, Oracle's `EXPLAIN PLAN` with
+  the actual rows and times when the session may read the V$ views,
+  ClickHouse's `EXPLAIN` with the indexes used); the data editor and
+  import on SQL Server and Oracle. SQL Server speaks TDS in Rust (SQL
+  logins); Oracle loads the Oracle Client (Instant Client) when the first
+  connection opens, from `/opt/oracle`, `/usr/lib/oracle` or
+  `PHPIDE_ORACLE_CLIENT`, and says what to install when it is missing;
+  ClickHouse goes over its HTTP interface, Auto-commit only (it has no
+  transactions), its tables read in the data editor without changing rows
+  in place.
 - Data editor (Phase 17): "Open Data" (F4) shows a table in the data grid
   in place of the editor, with WHERE and ORDER BY fields (column names
   complete), pages of 100 to 5000 rows and an explicit Count. Cells, new,

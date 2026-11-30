@@ -662,7 +662,15 @@ CI run.
       and pipelines as a grid or a tree, explain, documents edited as JSON
       (the number types kept), inserted and deleted, a command console;
       JSON export and import for both. Its gate runs against Redis 7 and
-      MongoDB 7 (plain and TLS) in the CI.
+      MongoDB 7 (plain and TLS) in the CI. Phase 21 (2026-11-30) is done:
+      SQL Server (TDS in Rust, SQL logins, XML showplans), Oracle (ODPI-C,
+      the Oracle Client loaded at run time, `DBMS_METADATA` DDL,
+      `EXPLAIN PLAN` with actual rows and times from the V$ views) and
+      ClickHouse (its HTTP interface, no transactions, `EXPLAIN` with the
+      indexes) as data sources, in the explorer, consoles, plans and (SQL
+      Server and Oracle) the data editor and import; their gates run
+      against SQL Server 2022 and ClickHouse 25.8 in the CI on every push
+      and against Oracle Database 23ai Free every night.
   - Data sources: connection dialog per driver (host, port, user,
     password saved next to the user in the project's
     `.phpide/datasources.local.json` (plain text, out of Git, the same on

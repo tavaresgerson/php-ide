@@ -91,8 +91,9 @@ jobs:
 
   database:
     # Real PostgreSQL (plain and with TLS), MySQL, MariaDB, Redis and MongoDB
-    # (plain and with TLS), started by scripts/db-test-servers.sh, and SSH
-    # tunnels through an sshd run by the test itself.
+    # (plain and with TLS), SQL Server and ClickHouse (HTTP and HTTPS),
+    # started by scripts/db-test-servers.sh, and SSH tunnels through an sshd
+    # run by the test itself. Oracle runs apart, nightly (oracle.yml).
     # Tests that need them print "BLOCKED" and return when they are
     # missing: this job fails if any did. `package` waits for it.
     runs-on: ubuntu-24.04
@@ -104,7 +105,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-client openssh-server
-      - name: Database servers (PostgreSQL 17 plain and TLS, MySQL 8.4, MariaDB 11.4, Redis 7 and MongoDB 7 plain and TLS)
+      - name: Database servers (PostgreSQL 17 plain and TLS, MySQL 8.4, MariaDB 11.4, Redis 7 and MongoDB 7 plain and TLS, SQL Server 2022, ClickHouse 25.8)
         run: scripts/db-test-servers.sh up | sed 's/^export //' >> "$GITHUB_ENV"
       - name: phpide-db against the servers
         shell: bash

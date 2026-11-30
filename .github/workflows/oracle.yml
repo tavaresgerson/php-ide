@@ -1,0 +1,41 @@
+name: Oracle
+
+# The Oracle driver against Oracle Database 23ai Free (Phase 21): a large
+# image, slow to start, so every night and by hand, not on every push. The
+# tests run in an image with Oracle Instant Client
+# (scripts/oracle-test-runner.sh), which the CI never installs on the
+# runner itself.
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  oracle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Oracle Database Free and the Instant Client image
+        run: scripts/db-test-servers.sh oracle | sed 's/^export //' >> "$GITHUB_ENV"
+      - name: phpide-db against Oracle (in the Instant Client image)
+        shell: bash
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/oracle-test-runner.sh"
+          cargo test -p phpide-db --locked oracle -- --nocapture 2>&1 | tee oracle.log
+      - name: Failed tests as annotations
+        if: failure()
+        shell: bash
+        run: bash scripts/ci-test-failures.sh oracle.log
+      - name: No Oracle test skipped
+        shell: bash
+        run: |
+          if grep -n "SKIPPED: PHPIDE_TEST_ORACLE_URL" oracle.log; then
+            echo "::error::an Oracle test was skipped"
+            exit 1
+          fi

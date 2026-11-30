@@ -105,8 +105,9 @@ offline through tree-sitter.
 
 ![A PostgreSQL console with a query result and the Database explorer showing the shop schema](docs/screenshots/database.png)
 
-- PostgreSQL, MySQL, MariaDB, SQLite, Redis and MongoDB, with TLS and SSH
-  tunnels.
+- PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, ClickHouse, SQLite, Redis
+  and MongoDB, with TLS and SSH tunnels (Oracle needs Oracle Instant
+  Client installed).
 - SQL consoles with completion from the schema, parameters, EXPLAIN as a
   tree or a diagram, and manual transactions.
 - A data editor whose changes wait, with the SQL they become, until Submit.
