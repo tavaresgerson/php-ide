@@ -10,6 +10,7 @@ pub fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         crate::drivers::fake::FakeDriver::boxed(),
         crate::drivers::postgres::PostgresDriver::boxed(),
         crate::drivers::mysql::MysqlDriver::boxed(),
+        crate::drivers::sqlserver::SqlServerDriver::boxed(),
     ]
 }
 
@@ -20,6 +21,16 @@ pub fn driver_for(url: &str) -> Result<Box<dyn Driver>, IdeError> {
         DriverKind::Fake => crate::drivers::fake::FakeDriver::boxed(),
         DriverKind::PostgreSql => crate::drivers::postgres::PostgresDriver::boxed(),
         DriverKind::MySql => crate::drivers::mysql::MysqlDriver::boxed(),
+        DriverKind::SqlServer => crate::drivers::sqlserver::SqlServerDriver::boxed(),
+        DriverKind::Oracle | DriverKind::ClickHouse => {
+            return Err(IdeError::new(
+                phpide_core::Component::Db,
+                "db.driver",
+                phpide_core::ErrorKind::InvalidInput,
+                format!("the {} driver is not ready yet", kind.label()),
+                "use another data source",
+            ))
+        }
         DriverKind::Redis | DriverKind::MongoDb => {
             return Err(IdeError::new(
                 phpide_core::Component::Db,

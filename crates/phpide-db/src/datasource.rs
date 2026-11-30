@@ -223,6 +223,9 @@ impl DataSource {
             DriverKind::MySql => Some(3306),
             DriverKind::Redis => Some(6379),
             DriverKind::MongoDb => Some(27017),
+            DriverKind::SqlServer => Some(1433),
+            DriverKind::Oracle => Some(1521),
+            DriverKind::ClickHouse => Some(8123),
             DriverKind::Sqlite | DriverKind::Fake => None,
         }
     }
@@ -305,7 +308,10 @@ impl DataSource {
             DriverKind::PostgreSql
             | DriverKind::MySql
             | DriverKind::Redis
-            | DriverKind::MongoDb => {
+            | DriverKind::MongoDb
+            | DriverKind::SqlServer
+            | DriverKind::Oracle
+            | DriverKind::ClickHouse => {
                 let scheme = self.driver.name();
                 let userinfo = match (self.user.is_empty(), password) {
                     (true, _) => String::new(),
@@ -492,10 +498,7 @@ impl DataSource {
 impl DriverKind {
     /// Connects to a server (host, port, user) rather than a file.
     pub fn is_network(self) -> bool {
-        matches!(
-            self,
-            DriverKind::PostgreSql | DriverKind::MySql | DriverKind::Redis | DriverKind::MongoDb
-        )
+        !matches!(self, DriverKind::Sqlite | DriverKind::Fake)
     }
 
     pub fn label(self) -> &'static str {
@@ -505,6 +508,9 @@ impl DriverKind {
             DriverKind::MySql => "MySQL / MariaDB",
             DriverKind::Redis => "Redis",
             DriverKind::MongoDb => "MongoDB",
+            DriverKind::SqlServer => "SQL Server",
+            DriverKind::Oracle => "Oracle",
+            DriverKind::ClickHouse => "ClickHouse",
             DriverKind::Fake => "Fake",
         }
     }
@@ -1150,7 +1156,7 @@ mod tests {
         assert_eq!((mysql.host.as_str(), mysql.port), ("::1", Some(3307)));
         assert_eq!(mysql.url(&root()), "mysql://root@[::1]:3307/shop");
         assert!(mysql.apply_url("mysql://h:99999/x", &root()).is_err());
-        assert!(mysql.apply_url("oracle://h/x", &root()).is_err());
+        assert!(mysql.apply_url("db2://h/x", &root()).is_err());
 
         let mut file = DataSource::new("local", DriverKind::Sqlite);
         file.apply_url("sqlite:///work/app/database/database.sqlite", &root())

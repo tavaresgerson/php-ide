@@ -101,6 +101,7 @@ fn db_error(operation: &str, error: impl ErrorText) -> IdeError {
 /// Connects with the TLS options of the URL (see [`crate::tls`]); returns
 /// the connector too, for cancel requests.
 fn connect(url: &str) -> Result<(Client, Option<MakeRustlsConnect>), IdeError> {
+    crate::tls::install_provider();
     let (url, tls) = TlsOptions::from_url(url)?;
     // rust-postgres only knows disable/prefer/require: certificate checks are
     // done by the rustls configuration.

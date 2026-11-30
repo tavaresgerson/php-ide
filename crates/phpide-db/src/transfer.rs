@@ -946,6 +946,13 @@ pub fn infer<'a>(
 
 /// The type of a new table's column for values of `inferred`.
 pub fn sql_type(kind: DriverKind, inferred: &Inferred) -> String {
+    match kind {
+        DriverKind::SqlServer => return sqlserver_type(inferred),
+        DriverKind::Oracle => return oracle_type(inferred),
+        // Every column may get a NULL (an empty field).
+        DriverKind::ClickHouse => return format!("Nullable({})", clickhouse_type(inferred)),
+        _ => {}
+    }
     let sqlite = matches!(kind, DriverKind::Sqlite | DriverKind::Fake);
     let pg = kind == DriverKind::PostgreSql;
     match inferred.ty {
@@ -975,6 +982,65 @@ pub fn sql_type(kind: DriverKind, inferred: &Inferred) -> String {
         ColumnType::Binary if sqlite => "BLOB".into(),
         ColumnType::Binary if pg => "bytea".into(),
         ColumnType::Binary => "longblob".into(),
+    }
+}
+
+/// Precision and scale of a decimal column for `inferred`, at most `max`.
+fn decimal_size(inferred: &Inferred, max: u32) -> (u32, u32) {
+    let scale = inferred.frac_digits.min(max / 2);
+    let precision = (inferred.int_digits.max(1) + scale)
+        .clamp(1, max)
+        .max(scale);
+    (precision, scale)
+}
+
+fn sqlserver_type(inferred: &Inferred) -> String {
+    match inferred.ty {
+        ColumnType::Text | ColumnType::Json => "nvarchar(max)".into(),
+        ColumnType::Integer => "bigint".into(),
+        ColumnType::Decimal => {
+            let (precision, scale) = decimal_size(inferred, 38);
+            format!("decimal({precision},{scale})")
+        }
+        ColumnType::Boolean => "bit".into(),
+        ColumnType::Date => "date".into(),
+        ColumnType::DateTime if inferred.zoned => {
+            format!("datetimeoffset({})", inferred.frac_digits.min(7))
+        }
+        ColumnType::DateTime => format!("datetime2({})", inferred.frac_digits.min(7)),
+        ColumnType::Binary => "varbinary(max)".into(),
+    }
+}
+
+fn oracle_type(inferred: &Inferred) -> String {
+    match inferred.ty {
+        ColumnType::Text | ColumnType::Json => "CLOB".into(),
+        ColumnType::Integer => "NUMBER(19)".into(),
+        ColumnType::Decimal => {
+            let (precision, scale) = decimal_size(inferred, 38);
+            format!("NUMBER({precision},{scale})")
+        }
+        ColumnType::Boolean => "NUMBER(1)".into(),
+        ColumnType::Date => "DATE".into(),
+        ColumnType::DateTime if inferred.zoned => {
+            format!("TIMESTAMP({}) WITH TIME ZONE", inferred.frac_digits.min(9))
+        }
+        ColumnType::DateTime => format!("TIMESTAMP({})", inferred.frac_digits.min(9)),
+        ColumnType::Binary => "BLOB".into(),
+    }
+}
+
+fn clickhouse_type(inferred: &Inferred) -> String {
+    match inferred.ty {
+        ColumnType::Text | ColumnType::Json | ColumnType::Binary => "String".into(),
+        ColumnType::Integer => "Int64".into(),
+        ColumnType::Decimal => {
+            let (precision, scale) = decimal_size(inferred, 76);
+            format!("Decimal({precision}, {scale})")
+        }
+        ColumnType::Boolean => "Bool".into(),
+        ColumnType::Date => "Date32".into(),
+        ColumnType::DateTime => format!("DateTime64({})", inferred.frac_digits.min(9)),
     }
 }
 
@@ -1021,8 +1087,14 @@ pub fn create_table_sql(
         .map(|(name, ty)| format!("  {} {ty}", quote_ident(kind, name)))
         .collect::<Vec<_>>()
         .join(",\n");
+    // A ClickHouse table needs an engine; rows keep the order they came in.
+    let engine = if kind == DriverKind::ClickHouse {
+        " ENGINE = MergeTree ORDER BY tuple()"
+    } else {
+        ""
+    };
     format!(
-        "CREATE TABLE {} (\n{columns}\n)",
+        "CREATE TABLE {} (\n{columns}\n){engine}",
         qualified(kind, schema, table)
     )
 }
@@ -1303,6 +1375,13 @@ mod tests {
         assert_eq!(sql_type(DriverKind::MySql, &zoned), "datetime");
         let fine = infer(["2024-01-01 00:00:00.25"].iter().map(|v| Some(*v)), None);
         assert_eq!(sql_type(DriverKind::MySql, &fine), "datetime(2)");
+        assert_eq!(sql_type(DriverKind::SqlServer, &decimal), "decimal(6,3)");
+        assert_eq!(sql_type(DriverKind::SqlServer, &zoned), "datetimeoffset(0)");
+        assert_eq!(sql_type(DriverKind::Oracle, &fine), "TIMESTAMP(2)");
+        assert_eq!(
+            sql_type(DriverKind::ClickHouse, &decimal),
+            "Nullable(Decimal(6, 3))"
+        );
         assert_eq!(ColumnType::of_column("tinyint(1)"), ColumnType::Integer);
         assert_eq!(
             ColumnType::of_column("timestamp with time zone"),

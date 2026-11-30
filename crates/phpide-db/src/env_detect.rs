@@ -49,6 +49,9 @@ fn laravel(vars: &BTreeMap<String, String>, root: &Path) -> Option<Detected> {
         "mysql" | "mariadb" => DriverKind::MySql,
         "pgsql" | "postgres" | "postgresql" => DriverKind::PostgreSql,
         "sqlite" => DriverKind::Sqlite,
+        "sqlsrv" => DriverKind::SqlServer,
+        // yajra/laravel-oci8.
+        "oracle" => DriverKind::Oracle,
         _ => return None,
     };
     let get = |name: &str| vars.get(name).filter(|value| !value.is_empty()).cloned();
@@ -71,11 +74,13 @@ fn laravel(vars: &BTreeMap<String, String>, root: &Path) -> Option<Detected> {
     source.port = get("DB_PORT").and_then(|port| port.parse().ok());
     source.database = get("DB_DATABASE").unwrap_or_else(|| "laravel".into());
     source.user = get("DB_USERNAME").unwrap_or_else(|| {
-        if driver == DriverKind::MySql {
-            "root".into()
-        } else {
-            "postgres".into()
+        match driver {
+            DriverKind::MySql => "root",
+            DriverKind::SqlServer => "sa",
+            DriverKind::Oracle => "system",
+            _ => "postgres",
         }
+        .into()
     });
     source.name = format!("{}@{}", source.database, source.host);
     Some(Detected {
@@ -91,6 +96,8 @@ fn doctrine(url: &str, root: &Path, origin: &str) -> Option<Detected> {
         "mysql" | "mysql2" | "pdo-mysql" | "mariadb" => "mysql",
         "postgresql" | "postgres" | "pgsql" | "pdo-pgsql" => "postgresql",
         "sqlite" | "sqlite3" | "pdo-sqlite" => "sqlite",
+        "sqlsrv" | "mssql" | "pdo-sqlsrv" => "sqlserver",
+        "oci8" | "pdo-oci" | "oracle" => "oracle",
         _ => return None,
     }
     .to_string();
@@ -251,6 +258,18 @@ mod tests {
         )]);
         let blog = &detect(dir.path())[0];
         assert_eq!(blog.source.driver, DriverKind::PostgreSql);
+
+        let dir = project(&[(
+            ".env",
+            "DB_CONNECTION=sqlsrv\nDB_HOST=db\nDB_PORT=1433\nDB_DATABASE=erp\n",
+        )]);
+        let erp = &detect(dir.path())[0];
+        assert_eq!(
+            (erp.source.driver, erp.source.user.as_str()),
+            (DriverKind::SqlServer, "sa")
+        );
+        let dir = project(&[(".env", "DATABASE_URL=\"sqlsrv://app:pw@db:1433/erp\"\n")]);
+        assert_eq!(detect(dir.path())[0].source.driver, DriverKind::SqlServer);
         assert_eq!(
             (blog.source.user.as_str(), blog.password.as_deref()),
             ("postgres", None)
@@ -309,7 +328,7 @@ mod tests {
 
     #[test]
     fn nothing_without_database_settings() {
-        let dir = project(&[(".env", "APP_ENV=dev\nDB_CONNECTION=sqlsrv\n")]);
+        let dir = project(&[(".env", "APP_ENV=dev\nDB_CONNECTION=firebird\n")]);
         assert!(detect(dir.path()).is_empty());
         assert!(detect(Path::new("/nonexistent-phpide")).is_empty());
     }

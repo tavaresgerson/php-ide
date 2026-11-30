@@ -67,7 +67,13 @@ pub fn paginate_in(
     }
     let limit = opts.limit.unwrap_or(page_size);
     let offset = opts.offset.unwrap_or(page * page_size);
-    sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    sql.push(' ');
+    sql.push_str(&limit_sql(
+        session.kind(),
+        opts.order_by.is_some(),
+        limit,
+        offset,
+    ));
     match session.execute(&sql, &QueryOptions::default())? {
         ExecResult::Rows { columns, rows, .. } => Ok(GridPage {
             columns,
@@ -87,9 +93,30 @@ pub fn paginate_in(
 
 /// Quoting de identificador por dialeto.
 pub fn quote_ident(kind: crate::contracts::DriverKind, name: &str) -> String {
+    kind.dialect().quote_ident(name)
+}
+
+/// Rows `offset .. offset + size` of a query, after its `ORDER BY` (if
+/// `ordered`): `LIMIT … OFFSET`, or `OFFSET … FETCH` in SQL Server (which
+/// needs an `ORDER BY`) and Oracle.
+pub fn limit_sql(
+    kind: crate::contracts::DriverKind,
+    ordered: bool,
+    size: u64,
+    offset: u64,
+) -> String {
+    use crate::contracts::DriverKind;
     match kind {
-        crate::contracts::DriverKind::MySql => format!("`{}`", name.replace('`', "``")),
-        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        DriverKind::SqlServer => format!(
+            "{}OFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY",
+            if ordered {
+                ""
+            } else {
+                "ORDER BY (SELECT NULL) "
+            }
+        ),
+        DriverKind::Oracle => format!("OFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY"),
+        _ => format!("LIMIT {size} OFFSET {offset}"),
     }
 }
 
@@ -108,10 +135,13 @@ pub fn sql_literal(kind: crate::contracts::DriverKind, value: &Value) -> String 
     use crate::contracts::DriverKind;
     let quoted = |text: &str| {
         let text = text.replace('\'', "''");
-        if kind == DriverKind::MySql {
-            format!("'{}'", text.replace('\\', "\\\\"))
-        } else {
-            format!("'{text}'")
+        match kind {
+            DriverKind::MySql | DriverKind::ClickHouse => {
+                format!("'{}'", text.replace('\\', "\\\\"))
+            }
+            // A Unicode string.
+            DriverKind::SqlServer => format!("N'{text}'"),
+            _ => format!("'{text}'"),
         }
     };
     match value {
@@ -121,13 +151,18 @@ pub fn sql_literal(kind: crate::contracts::DriverKind, value: &Value) -> String 
         Value::Float(value) => quoted(&value.to_string()),
         Value::Decimal(value) => value.clone(),
         Value::Bool(value) => match kind {
-            DriverKind::Sqlite | DriverKind::Fake => i32::from(*value).to_string(),
+            DriverKind::Sqlite | DriverKind::Fake | DriverKind::SqlServer | DriverKind::Oracle => {
+                i32::from(*value).to_string()
+            }
             _ => value.to_string().to_uppercase(),
         },
         Value::Bytes(bytes) => {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
             match kind {
                 DriverKind::PostgreSql => format!("'\\x{hex}'"),
+                DriverKind::SqlServer => format!("0x{hex}"),
+                DriverKind::Oracle => format!("HEXTORAW('{hex}')"),
+                DriverKind::ClickHouse => format!("unhex('{hex}')"),
                 _ => format!("X'{hex}'"),
             }
         }
@@ -179,12 +214,16 @@ impl TableQuery {
         size: u64,
     ) -> Result<String, IdeError> {
         let mut sql = format!("SELECT * {}", self.source_sql(kind)?);
-        if let Some(order) = fragment(kind, self.order.as_deref(), "ORDER BY")? {
+        let order = fragment(kind, self.order.as_deref(), "ORDER BY")?;
+        if let Some(order) = order {
             sql.push_str(&format!("\nORDER BY\n{order}\n"));
         }
-        sql.push_str(&format!(
-            "\nLIMIT {size} OFFSET {}",
-            page.saturating_mul(size)
+        sql.push('\n');
+        sql.push_str(&limit_sql(
+            kind,
+            order.is_some(),
+            size,
+            page.saturating_mul(size),
         ));
         Ok(sql)
     }

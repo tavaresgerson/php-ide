@@ -22,6 +22,12 @@ pub enum DriverKind {
     Redis,
     /// Phase 22: documents, no SQL (see [`crate::nosql`]).
     MongoDb,
+    /// Phase 21: Microsoft SQL Server (TDS).
+    SqlServer,
+    /// Phase 21: Oracle, through the Oracle client libraries.
+    Oracle,
+    /// Phase 21: ClickHouse, over its HTTP interface.
+    ClickHouse,
 }
 
 impl DriverKind {
@@ -30,6 +36,9 @@ impl DriverKind {
         match self {
             DriverKind::PostgreSql => phpide_sql::Dialect::PostgreSql,
             DriverKind::MySql => phpide_sql::Dialect::MySql,
+            DriverKind::SqlServer => phpide_sql::Dialect::SqlServer,
+            DriverKind::Oracle => phpide_sql::Dialect::Oracle,
+            DriverKind::ClickHouse => phpide_sql::Dialect::ClickHouse,
             _ => phpide_sql::Dialect::Standard,
         }
     }
@@ -42,6 +51,9 @@ impl DriverKind {
             DriverKind::MySql => "mysql",
             DriverKind::Redis => "redis",
             DriverKind::MongoDb => "mongodb",
+            DriverKind::SqlServer => "sqlserver",
+            DriverKind::Oracle => "oracle",
+            DriverKind::ClickHouse => "clickhouse",
         }
     }
 
@@ -53,6 +65,9 @@ impl DriverKind {
             "mysql" | "mariadb" => Some(DriverKind::MySql),
             "redis" => Some(DriverKind::Redis),
             "mongodb" => Some(DriverKind::MongoDb),
+            "sqlserver" | "mssql" | "sqlsrv" => Some(DriverKind::SqlServer),
+            "oracle" => Some(DriverKind::Oracle),
+            "clickhouse" => Some(DriverKind::ClickHouse),
             _ => None,
         }
     }
@@ -274,7 +289,13 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, BTreeMap<String, String>), Id
         DriverKind::Sqlite | DriverKind::Fake => {
             params.insert("path".into(), rest.to_string());
         }
-        DriverKind::PostgreSql | DriverKind::MySql | DriverKind::Redis | DriverKind::MongoDb => {
+        DriverKind::PostgreSql
+        | DriverKind::MySql
+        | DriverKind::Redis
+        | DriverKind::MongoDb
+        | DriverKind::SqlServer
+        | DriverKind::Oracle
+        | DriverKind::ClickHouse => {
             // user:pass@host:port/db?sslmode=disable
             let (auth, hostdb) = rest.split_once('@').unwrap_or(("", rest));
             if let Some((u, p)) = auth.split_once(':') {

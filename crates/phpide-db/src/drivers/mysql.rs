@@ -78,6 +78,7 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
 
 /// Connects with the TLS options of the URL (see [`crate::tls`]).
 fn connect(url: &str) -> Result<Conn, IdeError> {
+    crate::tls::install_provider();
     let (url, tls) = TlsOptions::from_url(url)?;
     let opts = Opts::from_url(&url).map_err(|error| db_error("mysql.url", error))?;
     if tls.mode == TlsMode::Disable {

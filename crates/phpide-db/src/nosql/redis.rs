@@ -105,6 +105,7 @@ fn client(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Result<redis::Clie
 
 /// Connects to the Redis of a data source URL.
 pub fn connect(url: &str) -> Result<RedisSession, IdeError> {
+    crate::tls::install_provider();
     let (endpoint, tunnel) = open(url, DriverKind::Redis)?;
     let bridge = tls_bridge::open(&endpoint)?;
     let client = client(&endpoint, bridge.as_ref())?;
@@ -150,6 +151,7 @@ pub fn connect(url: &str) -> Result<RedisSession, IdeError> {
 
 /// Test Connection: opens, reads the version, closes.
 pub fn test(url: &str) -> Result<String, IdeError> {
+    crate::tls::install_provider();
     connect(url).map(|session| session.version)
 }
 

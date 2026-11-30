@@ -18,6 +18,9 @@
 #   phpide-mongo   MongoDB 7, user root/gate       127.0.0.1:57017
 #   phpide-mongo-tls MongoDB 7, TLS only, no auth  127.0.0.1:57018
 #                  (a client certificate is required)
+#   phpide-mssql   SQL Server 2022, sa/Gate-Pass1, the test certificate
+#                  (encryption optional)          127.0.0.1:51433
+#   phpide-clickhouse ClickHouse 25.8, default/gate 127.0.0.1:58123 (HTTP)
 #
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
@@ -39,6 +42,9 @@ MYSQL_IMAGE=mysql:8.4
 MARIADB_IMAGE=mariadb:11.4
 REDIS_IMAGE=redis:7-alpine
 MONGO_IMAGE=mongo:7
+MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2022-latest
+CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:25.8
+MSSQL_PASSWORD=Gate-Pass1
 
 env_lines() {
   cat <<EOF
@@ -52,6 +58,9 @@ export PHPIDE_TEST_REDIS_URL=redis://default:gate@127.0.0.1:56379/0
 export PHPIDE_TEST_MONGO_URL=mongodb://root:gate@127.0.0.1:57017/phpide?authSource=admin
 export PHPIDE_TEST_REDIS_TLS_URL=redis://default:gate@localhost:56380/0
 export PHPIDE_TEST_MONGO_TLS_URL=mongodb://localhost:57018/phpide
+export PHPIDE_TEST_SQLSERVER_URL=sqlserver://sa:$MSSQL_PASSWORD@127.0.0.1:51433/phpide
+export PHPIDE_TEST_SQLSERVER_TLS_URL=sqlserver://sa:$MSSQL_PASSWORD@localhost:51433/phpide
+export PHPIDE_TEST_CLICKHOUSE_URL=clickhouse://default:gate@127.0.0.1:58123/phpide
 export PHPIDE_TEST_PG_TOOLS=$DIR/tools/postgresql
 export PHPIDE_TEST_MYSQL_TOOLS=$DIR/tools/mysql
 export PHPIDE_TEST_MARIADB_TOOLS=$DIR/tools/mariadb
@@ -123,6 +132,19 @@ mongo_pem() {
 
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
+# SQL Server runs as its own user (10001): copies of the certificate it can
+# read, and the settings that make it use them.
+mssql_files() {
+  install -m 644 "$DIR/server.crt" "$DIR/mssql.crt"
+  install -m 644 "$DIR/server.key" "$DIR/mssql.key"
+  printf '[network]\ntlscert = /certs/mssql.crt\ntlskey = /certs/mssql.key\ntlsprotocols = 1.2\nforceencryption = 0\n' \
+    > "$DIR/mssql.conf"
+}
+
+mssql() {
+  docker exec phpide-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_PASSWORD" -C "$@"
+}
+
 # Starts (or reuses) a container; one made with other settings is replaced.
 start() {
   local name=$1; shift
@@ -169,6 +191,13 @@ up() {
   start phpide-mongo-tls -p 127.0.0.1:57018:27017 -v "$DIR:/certs:ro" "$MONGO_IMAGE" \
     mongod --bind_ip_all --tlsMode requireTLS --tlsCertificateKeyFile /certs/server.pem \
       --tlsCAFile /certs/ca.crt
+  mssql_files
+  start phpide-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD" -e MSSQL_PID=Developer \
+    -p 127.0.0.1:51433:1433 -v "$DIR:/certs:ro" -v "$DIR/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
+    "$MSSQL_IMAGE"
+  start phpide-clickhouse -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=gate \
+    -e CLICKHOUSE_DB=phpide -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+    --ulimit nofile=262144:262144 -p 127.0.0.1:58123:8123 "$CLICKHOUSE_IMAGE"
   wait_for phpide-pg docker exec phpide-pg pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-pg-tls docker exec phpide-pg-tls pg_isready -U postgres -h 127.0.0.1
   wait_for phpide-mysql docker exec phpide-mysql mysql -uroot -h 127.0.0.1 -e 'SELECT 1'
@@ -181,6 +210,9 @@ up() {
   wait_for phpide-mongo-tls docker exec phpide-mongo-tls mongosh --quiet --tls \
     --tlsCAFile /certs/ca.crt --tlsCertificateKeyFile /certs/client.pem --host localhost \
     --eval 'db.runCommand({ ping: 1 }).ok'
+  wait_for phpide-mssql mssql -Q 'SELECT 1'
+  mssql -Q "IF DB_ID('phpide') IS NULL CREATE DATABASE phpide" >/dev/null
+  wait_for phpide-clickhouse docker exec phpide-clickhouse clickhouse-client --password gate -q 'SELECT 1'
   # MySQL generates its own CA at first start.
   docker cp phpide-mysql:/var/lib/mysql/ca.pem "$DIR/mysql-ca.pem" >/dev/null
   tools
@@ -189,7 +221,7 @@ up() {
 
 down() {
   docker rm -f phpide-pg phpide-pg-tls phpide-mysql phpide-mariadb phpide-redis phpide-mongo \
-    phpide-redis-tls phpide-mongo-tls >/dev/null 2>&1 || true
+    phpide-redis-tls phpide-mongo-tls phpide-mssql phpide-clickhouse >/dev/null 2>&1 || true
 }
 
 case "${1:-up}" in

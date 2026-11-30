@@ -21,6 +21,13 @@ pub enum Dialect {
     Standard,
     PostgreSql,
     MySql,
+    /// Microsoft SQL Server (T-SQL): `[name]`, `N'…'`, `GO` between batches,
+    /// `BEGIN … END` blocks.
+    SqlServer,
+    /// Oracle: `q'[…]'` strings, PL/SQL blocks ended by a `/` line.
+    Oracle,
+    /// ClickHouse: backslash escapes in strings.
+    ClickHouse,
 }
 
 impl Dialect {
@@ -28,6 +35,7 @@ impl Dialect {
     pub fn quote_ident(self, name: &str) -> String {
         match self {
             Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+            Dialect::SqlServer => format!("[{}]", name.replace(']', "]]")),
             _ => format!("\"{}\"", name.replace('"', "\"\"")),
         }
     }
@@ -44,8 +52,16 @@ impl Dialect {
                 "SET search_path TO {}, public",
                 self.quote_ident(schema)
             )),
-            Dialect::MySql => Some(format!("USE {}", self.quote_ident(schema))),
-            Dialect::Standard => None,
+            Dialect::MySql | Dialect::ClickHouse => {
+                Some(format!("USE {}", self.quote_ident(schema)))
+            }
+            Dialect::Oracle => Some(format!(
+                "ALTER SESSION SET CURRENT_SCHEMA = {}",
+                self.quote_ident(schema)
+            )),
+            // A SQL Server user's default schema cannot be switched in a
+            // session: names are qualified instead, as in SQLite.
+            Dialect::Standard | Dialect::SqlServer => None,
         }
     }
 }

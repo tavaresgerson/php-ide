@@ -281,6 +281,74 @@ const SQLITE_FUNCTIONS: &[&str] = &[
     "total",
 ];
 
+const SQLSERVER_FUNCTIONS: &[&str] = &[
+    "isnull",
+    "iif",
+    "getdate",
+    "sysdatetime",
+    "dateadd",
+    "datediff",
+    "datepart",
+    "format",
+    "convert",
+    "try_cast",
+    "try_convert",
+    "len",
+    "charindex",
+    "string_agg",
+    "json_value",
+    "json_query",
+    "newid",
+    "left",
+    "right",
+    "eomonth",
+];
+
+const ORACLE_FUNCTIONS: &[&str] = &[
+    "nvl",
+    "nvl2",
+    "decode",
+    "sysdate",
+    "systimestamp",
+    "to_char",
+    "to_date",
+    "to_number",
+    "to_timestamp",
+    "trunc",
+    "add_months",
+    "months_between",
+    "listagg",
+    "instr",
+    "substr",
+    "regexp_replace",
+    "json_value",
+    "greatest",
+    "least",
+];
+
+const CLICKHOUSE_FUNCTIONS: &[&str] = &[
+    "toDate",
+    "toDateTime",
+    "toStartOfDay",
+    "toStartOfHour",
+    "toYYYYMM",
+    "uniq",
+    "uniqExact",
+    "groupArray",
+    "arrayJoin",
+    "countIf",
+    "sumIf",
+    "avgIf",
+    "quantile",
+    "any",
+    "argMax",
+    "argMin",
+    "formatReadableSize",
+    "JSONExtractString",
+    "ifNull",
+    "if",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Keyword,
@@ -380,6 +448,9 @@ fn functions(dialect: Dialect, catalog: &Catalog, rank: u8, out: &mut Vec<Sugges
         Dialect::PostgreSql => POSTGRES_FUNCTIONS,
         Dialect::MySql => MYSQL_FUNCTIONS,
         Dialect::Standard => SQLITE_FUNCTIONS,
+        Dialect::SqlServer => SQLSERVER_FUNCTIONS,
+        Dialect::Oracle => ORACLE_FUNCTIONS,
+        Dialect::ClickHouse => CLICKHOUSE_FUNCTIONS,
     };
     for name in FUNCTIONS.iter().chain(own) {
         out.push(Suggestion {

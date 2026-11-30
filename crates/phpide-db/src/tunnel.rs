@@ -402,6 +402,9 @@ fn endpoint(url: &str, kind: DriverKind) -> Result<(String, u16), IdeError> {
         DriverKind::MySql => 3306,
         DriverKind::Redis => 6379,
         DriverKind::MongoDb => 27017,
+        DriverKind::SqlServer => 1433,
+        DriverKind::Oracle => 1521,
+        DriverKind::ClickHouse => 8123,
         DriverKind::Sqlite | DriverKind::Fake => {
             return Err(tunnel_error(
                 "driver",
@@ -466,7 +469,7 @@ fn through(url: &str, kind: DriverKind, local_port: u16) -> Result<String, IdeEr
     };
     Ok(match kind {
         // Keep the name for TLS; connect to the local end.
-        DriverKind::PostgreSql => {
+        DriverKind::PostgreSql | DriverKind::SqlServer | DriverKind::ClickHouse => {
             let separator = if rest.contains('?') { '&' } else { '?' };
             format!("{scheme}://{userinfo}{host}:{local_port}{rest}{separator}hostaddr=127.0.0.1")
         }

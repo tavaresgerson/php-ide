@@ -10,7 +10,15 @@
 //!   `?|`/`?&` JSON operators;
 //! - MySQL/MariaDB: `# …` comments, backslash escapes in strings, `"…"` as a
 //!   string, `/*! … */` (executable comments are code) and the client's
-//!   `DELIMITER` command.
+//!   `DELIMITER` command;
+//! - SQL Server: `[…]` identifiers, `N'…'` strings, `GO` on a line of its
+//!   own between batches (a client command, never sent), `;` that does not
+//!   end a statement inside `BEGIN … END` and `CASE … END`, and procedures,
+//!   functions and triggers that run to the next `GO`;
+//! - Oracle: `q'[…]'` (and `N'…'`, `nq'…'`) strings, a `/` on a line of its
+//!   own as a terminator, and PL/SQL (`BEGIN`, `DECLARE`, `CREATE PROCEDURE`,
+//!   `FUNCTION`, `PACKAGE`, `TRIGGER`, `TYPE`) that runs to that `/`;
+//! - ClickHouse: backslash escapes in strings.
 
 use std::ops::Range;
 
@@ -36,7 +44,8 @@ pub enum TokenKind {
     Parameter,
     /// Operators and punctuation, one character (`::` is one token).
     Punct,
-    /// The statement terminator: `;`, or the one set with `DELIMITER`.
+    /// The statement terminator: `;`, the one set with `DELIMITER`, a SQL
+    /// Server `GO` line or an Oracle `/` line.
     Terminator,
     /// A MySQL client `DELIMITER` line (never sent to the server).
     DelimiterCommand,
@@ -69,18 +78,119 @@ impl Token {
     }
 }
 
+/// What a `;` means in the statement being read (SQL Server and Oracle).
+#[derive(Debug, Default)]
+struct Blocks {
+    /// The first code words of the statement, lower case (four at most).
+    first: Vec<String>,
+    /// `BEGIN … END` and `CASE … END` open (SQL Server).
+    depth: usize,
+    /// The statement runs to the next `GO` (SQL Server procedures,
+    /// functions, triggers) or `/` line (Oracle PL/SQL).
+    to_separator: bool,
+}
+
+impl Blocks {
+    fn word(&mut self, word: &str, next: Option<String>, dialect: Dialect) {
+        let lower = word.to_ascii_lowercase();
+        if self.first.len() < 4 {
+            self.first.push(lower.clone());
+            self.to_separator = match dialect {
+                Dialect::SqlServer => sqlserver_module(&self.first),
+                Dialect::Oracle => plsql(&self.first),
+                _ => false,
+            };
+        }
+        if dialect != Dialect::SqlServer {
+            return;
+        }
+        match lower.as_str() {
+            // BEGIN TRAN(SACTION), BEGIN DISTRIBUTED TRAN, BEGIN DIALOG and
+            // BEGIN CONVERSATION open no block.
+            "begin"
+                if !matches!(
+                    next.as_deref(),
+                    Some("tran" | "transaction" | "distributed" | "dialog" | "conversation")
+                ) =>
+            {
+                self.depth += 1
+            }
+            "case" => self.depth += 1,
+            "end" => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    /// Whether a `;` here ends the statement.
+    fn ends_at_semicolon(&self) -> bool {
+        self.depth == 0 && !self.to_separator
+    }
+}
+
+/// `CREATE`/`ALTER`/`CREATE OR ALTER` of a procedure, function or trigger:
+/// its body is the rest of the batch.
+fn sqlserver_module(first: &[String]) -> bool {
+    let words: Vec<&str> = first.iter().map(String::as_str).collect();
+    let object = match words.as_slice() {
+        ["create" | "alter", "or", "alter", object, ..] => *object,
+        ["create" | "alter", object, ..] => *object,
+        _ => return false,
+    };
+    matches!(object, "proc" | "procedure" | "function" | "trigger")
+}
+
+/// An anonymous block or a stored PL/SQL unit, ended by a `/` line.
+fn plsql(first: &[String]) -> bool {
+    let words: Vec<&str> = first.iter().map(String::as_str).collect();
+    let rest = match words.as_slice() {
+        ["begin" | "declare", ..] => return true,
+        ["create", "or", "replace", rest @ ..] => rest,
+        ["create", rest @ ..] => rest,
+        _ => return false,
+    };
+    let rest = match rest {
+        ["editionable" | "noneditionable", rest @ ..] => rest,
+        rest => rest,
+    };
+    matches!(
+        rest.first(),
+        Some(&("procedure" | "function" | "package" | "trigger" | "type"))
+    )
+}
+
 /// The tokens of `sql`, covering every byte, in order.
 pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
     let bytes = sql.as_bytes();
     let postgres = dialect == Dialect::PostgreSql;
     let mysql = dialect == Dialect::MySql;
+    let sqlserver = dialect == Dialect::SqlServer;
+    let oracle = dialect == Dialect::Oracle;
+    // Backslash escapes in '…' strings.
+    let backslash = mysql || dialect == Dialect::ClickHouse;
     let mut tokens = Vec::new();
     let mut delimiter = String::from(";");
     let mut statement_has_code = false;
+    let mut blocks = Blocks::default();
     let mut index = 0;
     while index < bytes.len() {
         let start = index;
         let rest = &bytes[index..];
+        // `GO` (SQL Server) and `/` (Oracle) on a line of their own end the
+        // statement wherever they are.
+        if (sqlserver || oracle) && at_line_start(bytes, index) {
+            let end = line_end(bytes, index);
+            let line = &sql[index..end];
+            if (sqlserver && go_line(line)) || (oracle && line.trim() == "/") {
+                tokens.push(Token {
+                    kind: TokenKind::Terminator,
+                    range: index..end,
+                });
+                index = end;
+                statement_has_code = false;
+                blocks = Blocks::default();
+                continue;
+            }
+        }
         if mysql && !statement_has_code && at_line_start(bytes, index) {
             if let Some(command) = delimiter_command(sql, index) {
                 if let Some(value) = command.value {
@@ -94,7 +204,9 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
                 continue;
             }
         }
-        let kind = if rest.starts_with(delimiter.as_bytes()) {
+        let kind = if rest.starts_with(delimiter.as_bytes())
+            && (!(sqlserver || oracle) || blocks.ends_at_semicolon())
+        {
             index += delimiter.len();
             TokenKind::Terminator
         } else {
@@ -116,8 +228,12 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
                     }
                 }
                 b'\'' => {
-                    index = quote_end(bytes, index, b'\'', mysql);
+                    index = quote_end(bytes, index, b'\'', backslash);
                     TokenKind::String
+                }
+                b'[' if sqlserver => {
+                    index = bracket_end(bytes, index);
+                    TokenKind::QuotedIdent
                 }
                 b'"' => {
                     index = quote_end(bytes, index, b'"', mysql);
@@ -152,15 +268,31 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
                     TokenKind::Whitespace
                 }
                 byte if is_ident_start(byte) => {
-                    // PostgreSQL `E'…'`: a string with backslash escapes.
-                    if postgres
-                        && (byte == b'e' || byte == b'E')
-                        && bytes.get(index + 1) == Some(&b'\'')
-                    {
+                    let next = bytes.get(index + 1).copied();
+                    if let Some(end) = oracle.then(|| q_quote_end(bytes, index)).flatten() {
+                        // Oracle `q'[…]'`, `nq'…'`.
+                        index = end;
+                        TokenKind::String
+                    } else if postgres && (byte == b'e' || byte == b'E') && next == Some(b'\'') {
+                        // PostgreSQL `E'…'`: a string with backslash escapes.
                         index = quote_end(bytes, index + 1, b'\'', true);
+                        TokenKind::String
+                    } else if (sqlserver || oracle)
+                        && (byte == b'n' || byte == b'N')
+                        && next == Some(b'\'')
+                    {
+                        // `N'…'`: a national (Unicode) string.
+                        index = quote_end(bytes, index + 1, b'\'', false);
                         TokenKind::String
                     } else {
                         index = word_end(bytes, index);
+                        if sqlserver || oracle {
+                            let word = &sql[start..index];
+                            let next = (sqlserver && word.eq_ignore_ascii_case("begin"))
+                                .then(|| next_word(sql, index))
+                                .flatten();
+                            blocks.word(word, next, dialect);
+                        }
                         TokenKind::Word
                     }
                 }
@@ -201,7 +333,10 @@ pub fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             }
         };
         match kind {
-            TokenKind::Terminator => statement_has_code = false,
+            TokenKind::Terminator => {
+                statement_has_code = false;
+                blocks = Blocks::default();
+            }
             kind if kind.is_code() => statement_has_code = true,
             _ => {}
         }
@@ -249,6 +384,100 @@ fn number_end(bytes: &[u8], mut index: usize) -> usize {
         }
     }
     index
+}
+
+/// A SQL Server `GO` line: `GO`, optionally a count, optionally a comment.
+fn go_line(line: &str) -> bool {
+    let line = line.trim();
+    let Some(head) = line.get(..2) else {
+        return false;
+    };
+    let after = &line[2..];
+    // `GOTO x` and `go_on` are code.
+    if !head.eq_ignore_ascii_case("go")
+        || !(after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        return false;
+    }
+    let rest = after
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start();
+    rest.is_empty() || rest.starts_with("--")
+}
+
+/// The next word after `index` (spaces and comments skipped), lower case.
+fn next_word(sql: &str, mut index: usize) -> Option<String> {
+    let bytes = sql.as_bytes();
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let rest = &bytes[index..];
+        if rest.starts_with(b"--") {
+            index = line_end(bytes, index);
+        } else if rest.starts_with(b"/*") {
+            index = block_comment_end(bytes, index, false);
+        } else {
+            break;
+        }
+    }
+    if index < bytes.len() && is_ident_start(bytes[index]) {
+        let end = word_end(bytes, index);
+        Some(sql[index..end].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// One past a SQL Server `[…]` identifier (`]]` is a `]`).
+fn bracket_end(bytes: &[u8], index: usize) -> usize {
+    let mut at = index + 1;
+    while at < bytes.len() {
+        if bytes[at] == b']' {
+            if bytes.get(at + 1) == Some(&b']') {
+                at += 2;
+            } else {
+                return at + 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// One past an Oracle quoted string `q'X…X'` (`nq'…'`, any case) starting
+/// at `index`, where `[`, `{`, `(` and `<` close with their pair; `None`
+/// when there is none here.
+fn q_quote_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut at = index;
+    if matches!(bytes[at], b'n' | b'N') {
+        at += 1;
+    }
+    if !matches!(bytes.get(at), Some(b'q' | b'Q')) || bytes.get(at + 1) != Some(&b'\'') {
+        return None;
+    }
+    if index > 0 && is_ident(bytes[index - 1]) {
+        return None;
+    }
+    let open = *bytes.get(at + 2)?;
+    let close = match open {
+        b'[' => b']',
+        b'{' => b'}',
+        b'(' => b')',
+        b'<' => b'>',
+        other => other,
+    };
+    let body = at + 3;
+    let mut end = body;
+    while end + 1 < bytes.len() {
+        if bytes[end] == close && bytes[end + 1] == b'\'' {
+            return Some(end + 2);
+        }
+        end += 1;
+    }
+    Some(bytes.len())
 }
 
 fn at_line_start(bytes: &[u8], index: usize) -> bool {
@@ -421,6 +650,46 @@ mod tests {
         assert_eq!(
             kinds("SELECT E'it\\'s'", Dialect::PostgreSql)[1],
             (String, "E'it\\'s'")
+        );
+    }
+
+    #[test]
+    fn sqlserver_oracle_and_clickhouse_quotes() {
+        use TokenKind::*;
+        assert_eq!(
+            kinds("SELECT [a]]b], N'ação' FROM [dbo].[t]", Dialect::SqlServer),
+            [
+                (Word, "SELECT"),
+                (QuotedIdent, "[a]]b]"),
+                (Punct, ","),
+                (String, "N'ação'"),
+                (Word, "FROM"),
+                (QuotedIdent, "[dbo]"),
+                (Punct, "."),
+                (QuotedIdent, "[t]"),
+            ]
+        );
+        // `[` is an operator elsewhere (PostgreSQL arrays).
+        assert_eq!(kinds("SELECT a[1]", Dialect::PostgreSql)[2], (Punct, "["));
+        assert_eq!(
+            kinds(
+                "SELECT q'[it's; ok]', nq'{x}', q'!a!' FROM dual",
+                Dialect::Oracle
+            ),
+            [
+                (Word, "SELECT"),
+                (String, "q'[it's; ok]'"),
+                (Punct, ","),
+                (String, "nq'{x}'"),
+                (Punct, ","),
+                (String, "q'!a!'"),
+                (Word, "FROM"),
+                (Word, "dual"),
+            ]
+        );
+        assert_eq!(
+            kinds("SELECT 'a\\'b;' FROM t", Dialect::ClickHouse)[1],
+            (String, "'a\\'b;'")
         );
     }
 }

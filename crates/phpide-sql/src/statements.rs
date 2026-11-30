@@ -156,6 +156,64 @@ mod tests {
     }
 
     #[test]
+    fn sqlserver_batches_and_blocks() {
+        let procedure = "CREATE PROCEDURE p AS\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND";
+        let block = "IF 1 = 1 BEGIN SELECT CASE WHEN 1 = 1 THEN 1 END; SELECT 3; END";
+        let sql = format!(
+            "CREATE TABLE t (id int);\nGO\n{procedure}\nGO\n{block};\n\
+             BEGIN TRAN; UPDATE t SET id = 1; COMMIT\ngo 2\nSELECT [a;b] FROM t -- GO\n"
+        );
+        assert_eq!(
+            split_statements(&sql, Dialect::SqlServer),
+            [
+                "CREATE TABLE t (id int)",
+                procedure,
+                block,
+                "BEGIN TRAN",
+                "UPDATE t SET id = 1",
+                "COMMIT",
+                "SELECT [a;b] FROM t",
+            ]
+        );
+        // A procedure without BEGIN … END runs to the GO; `GOTO` is code.
+        assert_eq!(
+            split_statements(
+                "CREATE OR ALTER PROC q AS SELECT 1; GOTO done; done: SELECT 2\nGO\nSELECT 3",
+                Dialect::SqlServer
+            ),
+            [
+                "CREATE OR ALTER PROC q AS SELECT 1; GOTO done; done: SELECT 2",
+                "SELECT 3"
+            ]
+        );
+    }
+
+    #[test]
+    fn oracle_plsql_runs_to_the_slash() {
+        let block = "BEGIN\n  UPDATE t SET a = 1;\n  COMMIT;\nEND;";
+        let package =
+            "CREATE OR REPLACE PACKAGE BODY pkg AS\n  PROCEDURE p IS BEGIN NULL; END;\nEND pkg;";
+        let sql = format!(
+            "SELECT 'a;b' FROM dual;\n{block}\n/\n{package}\n/\nSELECT 10\n  / 2 FROM dual\n/\n\
+             SELECT q'[x;y]' FROM dual"
+        );
+        assert_eq!(
+            split_statements(&sql, Dialect::Oracle),
+            [
+                "SELECT 'a;b' FROM dual",
+                block,
+                package,
+                "SELECT 10\n  / 2 FROM dual",
+                "SELECT q'[x;y]' FROM dual",
+            ]
+        );
+        assert_eq!(
+            split_statements("DECLARE x NUMBER; BEGIN x := 1; END;", Dialect::Oracle),
+            ["DECLARE x NUMBER; BEGIN x := 1; END;"]
+        );
+    }
+
+    #[test]
     fn multibyte_text_keeps_char_boundaries() {
         let sql = "SELECT 'ação'; SELECT ção";
         let ranges = statement_ranges(sql, LITE);

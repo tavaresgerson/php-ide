@@ -89,6 +89,8 @@ pub fn is_read_only(sql: &str, dialect: Dialect) -> bool {
             !modifies && main_verb(&words) == Some("select") && !top("into")
         }
         "show" | "describe" | "desc" => true,
+        // ClickHouse `EXISTS TABLE t`.
+        "exists" => dialect == Dialect::ClickHouse,
         // EXPLAIN ANALYZE runs the statement.
         "explain" => {
             let analyze = words
@@ -98,7 +100,16 @@ pub fn is_read_only(sql: &str, dialect: Dialect) -> bool {
         }
         // `PRAGMA x = 1` changes the database; `PRAGMA table_info(t)` reads.
         "pragma" => !top("="),
+        // A PL/SQL block (Oracle) or a `BEGIN … END` block (SQL Server) runs
+        // statements; `BEGIN TRAN` only opens a transaction.
+        "begin" if dialect == Dialect::Oracle => false,
+        "begin" if dialect == Dialect::SqlServer => {
+            matches!(second, Some("tran" | "transaction" | "distributed"))
+        }
+        "save" => dialect == Dialect::SqlServer,
         "begin" | "start" | "commit" | "rollback" | "end" | "savepoint" | "release" | "use" => true,
+        // Oracle `ALTER SESSION SET …` (the schema in use) changes the session.
+        "alter" => second == Some("session"),
         "set" => !matches!(second, Some("global" | "persist" | "persist_only")),
         _ => false,
     }
@@ -135,12 +146,26 @@ pub fn transaction_effect(sql: &str, dialect: Dialect) -> Option<bool> {
     let first = words.first()?.text.as_str();
     let second = words.get(1).map(|word| word.text.as_str());
     match first {
+        // A PL/SQL block; transactions start with the first change.
+        "begin" if dialect == Dialect::Oracle => None,
+        "begin" if dialect == Dialect::SqlServer => {
+            matches!(second, Some("tran" | "transaction" | "distributed")).then_some(true)
+        }
+        // `ROLLBACK TRAN name` goes back to a savepoint.
+        "rollback"
+            if dialect == Dialect::SqlServer
+                && matches!(second, Some("tran" | "transaction"))
+                && words.len() > 2 =>
+        {
+            None
+        }
         "begin" | "start" => Some(true),
         "commit" | "end" | "abort" => Some(words.iter().any(|w| w.text == "chain")),
         "rollback" if second == Some("to") => None,
         "rollback" => Some(words.iter().any(|w| w.text == "chain")),
         "create" | "alter" | "drop" | "truncate" | "rename" | "grant" | "revoke"
-            if dialect == Dialect::MySql =>
+            if matches!(dialect, Dialect::MySql | Dialect::Oracle)
+                && !(first == "alter" && second == Some("session")) =>
         {
             Some(false)
         }
@@ -199,6 +224,34 @@ mod tests {
         );
         assert_eq!(transaction_effect("CREATE TABLE t (id int)", PG), None);
         assert_eq!(transaction_effect("SELECT 1", PG), None);
+    }
+
+    #[test]
+    fn sqlserver_oracle_and_clickhouse_statements() {
+        let ms = Dialect::SqlServer;
+        let ora = Dialect::Oracle;
+        assert!(is_read_only("BEGIN TRAN", ms));
+        assert!(!is_read_only("BEGIN DELETE FROM t END", ms));
+        assert!(!is_read_only("BEGIN DELETE FROM t; END;", ora));
+        assert!(!is_read_only("SELECT * INTO #copy FROM t", ms));
+        assert!(!is_read_only("EXEC sp_who", ms));
+        assert!(is_read_only("ALTER SESSION SET CURRENT_SCHEMA = app", ora));
+        assert!(is_read_only("EXISTS TABLE t", Dialect::ClickHouse));
+        assert_eq!(transaction_effect("BEGIN TRANSACTION", ms), Some(true));
+        assert_eq!(transaction_effect("BEGIN SELECT 1 END", ms), None);
+        assert_eq!(transaction_effect("COMMIT TRAN", ms), Some(false));
+        assert_eq!(transaction_effect("ROLLBACK TRAN before_update", ms), None);
+        assert_eq!(transaction_effect("ROLLBACK", ms), Some(false));
+        assert_eq!(transaction_effect("BEGIN NULL; END;", ora), None);
+        assert_eq!(
+            transaction_effect("CREATE TABLE t (id int)", ora),
+            Some(false)
+        );
+        assert_eq!(
+            transaction_effect("ALTER SESSION SET CURRENT_SCHEMA = app", ora),
+            None
+        );
+        assert_eq!(transaction_effect("CREATE TABLE t (id int)", ms), None);
     }
 
     #[test]

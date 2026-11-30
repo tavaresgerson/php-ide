@@ -426,6 +426,16 @@ pub(super) fn open(url: &str) -> Result<(Box<dyn DbSession>, String), String> {
         DriverKind::PostgreSql => ("SELECT version()", ""),
         DriverKind::MySql => ("SELECT VERSION()", "MySQL "),
         DriverKind::Sqlite => ("SELECT sqlite_version()", "SQLite "),
+        DriverKind::SqlServer => (
+            "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64))",
+            "SQL Server ",
+        ),
+        DriverKind::Oracle => (
+            "SELECT version FROM product_component_version \
+             WHERE product LIKE 'Oracle%' AND ROWNUM = 1",
+            "Oracle ",
+        ),
+        DriverKind::ClickHouse => ("SELECT version()", "ClickHouse "),
         DriverKind::Fake => return Ok((session, "Fake".into())),
         DriverKind::Redis | DriverKind::MongoDb => {
             return Err("Redis and MongoDB have connections of their own".into())

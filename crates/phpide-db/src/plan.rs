@@ -707,6 +707,10 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
             }
             Ok(plan)
         }
+        DriverKind::SqlServer => sqlserver_plan(session, body, analyze),
+        DriverKind::Oracle | DriverKind::ClickHouse => Err(plan_error(
+            "plans are not read for this database yet".to_string(),
+        )),
         DriverKind::Redis | DriverKind::MongoDb => {
             Err(plan_error("this database has no SQL plans".to_string()))
         }
@@ -732,28 +736,254 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
 
 /// The plan of `sql`. With `analyze` the statement runs, inside a
 /// transaction (or a savepoint) that is rolled back.
+// ---------------------------------------------------------------------------
+// SQL Server: the XML showplan.
+
+/// The result set SQL Server sends a showplan in.
+pub const SQLSERVER_SHOWPLAN_COLUMN: &str = "Microsoft SQL Server 2005 XML Showplan";
+
+/// SQL Server: `SHOWPLAN_XML` (estimated, nothing runs) or `STATISTICS XML`
+/// (the statement runs; actual rows, executions and times). Each `SET` must
+/// be a batch of its own.
+fn sqlserver_plan(
+    session: &mut dyn DbSession,
+    body: &str,
+    analyze: bool,
+) -> Result<Plan, IdeError> {
+    let option = if analyze {
+        "STATISTICS XML"
+    } else {
+        "SHOWPLAN_XML"
+    };
+    session.execute(&format!("SET {option} ON"), &QueryOptions::default())?;
+    let result = rows_of(session, body);
+    let off = session.execute(&format!("SET {option} OFF"), &QueryOptions::default());
+    let (columns, rows) = result?;
+    off?;
+    if columns.first().map(String::as_str) != Some(SQLSERVER_SHOWPLAN_COLUMN) {
+        return Err(plan_error("the server answered without a plan"));
+    }
+    let raw = rows
+        .first()
+        .and_then(|row| row.first())
+        .map(Value::display)
+        .ok_or_else(|| plan_error("the server answered without a plan"))?;
+    parse_sqlserver(&raw).map_err(plan_error)
+}
+
+fn attribute(node: roxmltree::Node<'_, '_>, name: &str) -> Option<f64> {
+    node.attribute(name)
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// The `RelOp`s right under `node` (inside its operator element).
+fn child_operators<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    out: &mut Vec<roxmltree::Node<'a, 'input>>,
+) {
+    for child in node.children().filter(roxmltree::Node::is_element) {
+        if child.tag_name().name() == "RelOp" {
+            out.push(child);
+        } else {
+            child_operators(child, out);
+        }
+    }
+}
+
+/// The first element called `name` under `node`, not inside another `RelOp`.
+fn own_element<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    for child in node.children().filter(roxmltree::Node::is_element) {
+        if child.tag_name().name() == "RelOp" {
+            continue;
+        }
+        if child.tag_name().name() == name {
+            return Some(child);
+        }
+        if let Some(found) = own_element(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn sqlserver_node(op: roxmltree::Node<'_, '_>) -> PlanNode {
+    let physical = op.attribute("PhysicalOp").unwrap_or("Operator");
+    let logical = op.attribute("LogicalOp").unwrap_or(physical);
+    let mut operation = if logical != physical {
+        format!("{physical} ({logical})")
+    } else {
+        physical.to_string()
+    };
+    let mut details = Vec::new();
+    if let Some(object) = own_element(op, "Object") {
+        let name: Vec<&str> = ["Schema", "Table", "Index"]
+            .iter()
+            .filter_map(|part| object.attribute(*part))
+            .collect();
+        if !name.is_empty() {
+            operation.push_str(&format!(" on {}", name.join(".")));
+        }
+    }
+    for (label, element) in [
+        ("Seek", "SeekPredicates"),
+        ("Predicate", "Predicate"),
+        ("Order by", "OrderBy"),
+        ("Group by", "GroupBy"),
+    ] {
+        if let Some(scalar) = own_element(op, element).and_then(|found| {
+            found
+                .descendants()
+                .find(|node| node.attribute("ScalarString").is_some())
+        }) {
+            details.push((
+                label.to_string(),
+                scalar
+                    .attribute("ScalarString")
+                    .unwrap_or_default()
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(warnings) = own_element(op, "Warnings") {
+        let kinds: Vec<&str> = warnings
+            .children()
+            .filter(roxmltree::Node::is_element)
+            .map(|node| node.tag_name().name())
+            .collect();
+        if !kinds.is_empty() {
+            details.push(("Warnings".into(), kinds.join(", ")));
+        }
+    }
+    let mut node = PlanNode {
+        operation,
+        details,
+        cost: attribute(op, "EstimatedTotalSubtreeCost"),
+        rows: attribute(op, "EstimateRows"),
+        ..PlanNode::default()
+    };
+    if let Some(runtime) = own_element(op, "RunTimeInformation") {
+        let threads: Vec<roxmltree::Node> = runtime
+            .children()
+            .filter(|child| child.tag_name().name() == "RunTimeCountersPerThread")
+            .collect();
+        node.actual_rows = Some(
+            threads
+                .iter()
+                .filter_map(|t| attribute(*t, "ActualRows"))
+                .sum(),
+        );
+        node.loops = Some(
+            threads
+                .iter()
+                .filter_map(|t| attribute(*t, "ActualExecutions"))
+                .sum(),
+        );
+        node.time_ms = threads
+            .iter()
+            .filter_map(|t| attribute(*t, "ActualElapsedms"))
+            .reduce(f64::max);
+    }
+    let mut children = Vec::new();
+    child_operators(op, &mut children);
+    node.children = children.into_iter().map(sqlserver_node).collect();
+    node
+}
+
+/// A SQL Server XML showplan as a tree: the statement, then its operators.
+pub fn parse_sqlserver(raw: &str) -> Result<Plan, String> {
+    let document = roxmltree::Document::parse(raw).map_err(|error| error.to_string())?;
+    let statement = document
+        .descendants()
+        .find(|node| {
+            node.tag_name().name().starts_with("Stmt")
+                && node
+                    .children()
+                    .any(|child| child.tag_name().name() == "QueryPlan")
+        })
+        .ok_or("the plan has no statement with a query plan")?;
+    let query = statement
+        .children()
+        .find(|child| child.tag_name().name() == "QueryPlan")
+        .ok_or("the plan has no query plan")?;
+    let mut operators = Vec::new();
+    child_operators(query, &mut operators);
+    let children: Vec<PlanNode> = operators.into_iter().map(sqlserver_node).collect();
+    let analyzed = statement
+        .descendants()
+        .any(|node| node.tag_name().name() == "RunTimeInformation");
+    let times = query
+        .children()
+        .find(|child| child.tag_name().name() == "QueryTimeStats");
+    let root = PlanNode {
+        operation: statement
+            .attribute("StatementType")
+            .unwrap_or("Statement")
+            .to_string(),
+        cost: attribute(statement, "StatementSubTreeCost"),
+        rows: attribute(statement, "StatementEstRows"),
+        actual_rows: children.first().and_then(|child| child.actual_rows),
+        time_ms: times
+            .and_then(|times| attribute(times, "ElapsedTime"))
+            .or_else(|| children.first().and_then(|child| child.time_ms)),
+        children,
+        ..PlanNode::default()
+    };
+    Ok(Plan {
+        root,
+        analyzed,
+        planning_ms: attribute(query, "CompileTime"),
+        execution_ms: times.and_then(|times| attribute(times, "ElapsedTime")),
+        raw: raw.to_string(),
+        note: None,
+    })
+}
+
 pub fn explain(session: &mut dyn DbSession, sql: &str, analyze: bool) -> Result<Plan, IdeError> {
     let body = sql.trim().trim_end_matches(';').trim_end();
     if !analyze {
         return plan_for(session, body, false);
     }
     let own = !session.in_transaction();
+    let kind = session.kind();
+    // SQL Server names savepoints with SAVE TRANSACTION and has no RELEASE;
+    // Oracle has no RELEASE either.
+    let (save, back, release) = match kind {
+        DriverKind::SqlServer => (
+            "SAVE TRANSACTION phpide_explain",
+            "ROLLBACK TRANSACTION phpide_explain",
+            None,
+        ),
+        DriverKind::Oracle => (
+            "SAVEPOINT phpide_explain",
+            "ROLLBACK TO SAVEPOINT phpide_explain",
+            None,
+        ),
+        _ => (
+            "SAVEPOINT phpide_explain",
+            "ROLLBACK TO SAVEPOINT phpide_explain",
+            Some("RELEASE SAVEPOINT phpide_explain"),
+        ),
+    };
     if own {
         session.begin()?;
     } else {
-        session.execute("SAVEPOINT phpide_explain", &QueryOptions::default())?;
+        session.execute(save, &QueryOptions::default())?;
     }
     let result = plan_for(session, body, true);
     let undone = if own {
         session.rollback()
     } else {
         session
-            .execute(
-                "ROLLBACK TO SAVEPOINT phpide_explain",
-                &QueryOptions::default(),
-            )
-            .and_then(|_| {
-                session.execute("RELEASE SAVEPOINT phpide_explain", &QueryOptions::default())
+            .execute(back, &QueryOptions::default())
+            .and_then(|_| match release {
+                Some(release) => session.execute(release, &QueryOptions::default()),
+                None => Ok(ExecResult::Affected {
+                    count: 0,
+                    message: String::new(),
+                }),
             })
             .map(|_| ())
     };

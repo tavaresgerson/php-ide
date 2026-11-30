@@ -190,6 +190,7 @@ fn client_options(endpoint: &Endpoint) -> Result<(ClientOptions, Option<TlsBridg
 
 /// Connects to the MongoDB of a data source URL.
 pub fn connect(url: &str) -> Result<MongoSession, IdeError> {
+    crate::tls::install_provider();
     let (endpoint, tunnel) = open(url, DriverKind::MongoDb)?;
     let (options, bridge) = client_options(&endpoint)?;
     let client =
@@ -217,6 +218,7 @@ pub fn connect(url: &str) -> Result<MongoSession, IdeError> {
 
 /// Test Connection: opens, reads the version, closes.
 pub fn test(url: &str) -> Result<String, IdeError> {
+    crate::tls::install_provider();
     connect(url).map(|session| session.version)
 }
 

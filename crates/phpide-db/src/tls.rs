@@ -29,6 +29,17 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 
+/// rustls with `ring` as the provider of the whole process. The SQL Server
+/// client brings the `aws-lc-rs` provider in as well, and with two compiled
+/// in, a library that asks for "the" provider (MySQL's, MongoDB's) would
+/// fail: every driver connection makes sure `ring` is the one.
+pub fn install_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = ring::default_provider().install_default();
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TlsMode {
     Disable,

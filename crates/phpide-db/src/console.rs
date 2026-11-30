@@ -209,11 +209,16 @@ impl ConsoleSession {
         if transactional && !self.session.in_transaction() {
             self.session.begin()?;
         }
-        let implicit_commit_warning =
-            (transactional && self.session.kind() == crate::DriverKind::MySql).then(|| {
-                "MySQL/MariaDB commits implicitly on DDL; those statements are not atomic"
-                    .to_string()
-            });
+        let implicit_commit_warning = match self.session.kind() {
+            crate::DriverKind::MySql if transactional => {
+                Some("MySQL/MariaDB commits implicitly on DDL; those statements are not atomic")
+            }
+            crate::DriverKind::Oracle if transactional => {
+                Some("Oracle commits implicitly on DDL; those statements are not atomic")
+            }
+            _ => None,
+        }
+        .map(str::to_string);
         let mut report = ScriptReport {
             statements: Vec::with_capacity(statements.len()),
             transactional,
