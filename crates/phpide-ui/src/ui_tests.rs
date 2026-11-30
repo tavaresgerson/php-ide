@@ -57,6 +57,60 @@ pub(crate) fn step_until(
 }
 
 #[test]
+fn the_run_header_cuts_the_command_line_before_the_exit_code() {
+    use std::sync::Arc;
+    let (_dir, root) = project();
+    let mut harness = harness(&root, vec![]);
+    harness.run_steps(2);
+    let command = format!(
+        "php vendor/bin/phpunit -c phpunit.xml --bootstrap vendor/autoload.php{}",
+        " --filter OrderServiceTest".repeat(30)
+    );
+    let task: phpide_run::session::TaskStarter = {
+        let command = command.clone();
+        Arc::new(move || {
+            phpide_exec::spawn_task(command.clone(), |out| {
+                out.err_line("failed");
+                1
+            })
+        })
+    };
+    let config = phpide_run::RunConfig::new(
+        "long",
+        "Long command",
+        phpide_run::RunKind::HttpCollection {
+            collection: PathBuf::from("http/api"),
+            folder: None,
+            environment: None,
+            delay_ms: 0,
+            bail: false,
+            requests: vec![],
+        },
+    );
+    {
+        let app = harness.state_mut();
+        app.tw
+            .set_visible(crate::toolwindows::ToolWindow::Run, true);
+        let id = app.rd.manager.start_task(config, &command, task);
+        app.rd.selected = Some(id);
+    }
+    step_until(&mut harness, "the exit code", |h| {
+        h.query_by_label("exit code 1").is_some()
+    });
+    harness.run_steps(2);
+    let status = harness.get_by_label("exit code 1").rect();
+    let line = harness
+        .query_all_by_label_contains("--bootstrap vendor/autoload.php")
+        .next()
+        .expect("the command line")
+        .rect();
+    assert!(
+        line.max.x <= status.min.x,
+        "the command line {line:?} runs into the exit code {status:?}"
+    );
+}
+
+#[test]
 fn composer_json_is_announced_only_when_it_changes() {
     let (_dir, root) = project();
     let mut harness = harness(&root, vec![]);

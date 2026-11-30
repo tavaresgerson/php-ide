@@ -893,6 +893,13 @@ pub(crate) fn start_lsp(
     }
 }
 
+/// Files other than PHP whose changes the IDE reacts to.
+fn watched_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(name, "composer.json" | "bruno.json") || matches!(extension, "bru" | "yml" | "yaml")
+}
+
 pub(crate) fn start_watcher(
     root: &Path,
 ) -> Option<(notify::RecommendedWatcher, mpsc::Receiver<()>)> {
@@ -901,16 +908,15 @@ pub(crate) fn start_watcher(
         if let Ok(event) = res {
             // Reading a file is not a change (and the IDE's own reads would
             // otherwise trigger endless reloads); Git's metadata is not
-            // project content. composer.json counts: a change to it alone
-            // has to reach the Composer discovery.
+            // project content. composer.json and the files of HTTP
+            // collections (.bru, YAML, bruno.json) count: a change to them
+            // alone has to reach the Composer discovery and the HTTP Client.
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
             }
             let relevant = event.paths.iter().any(|p| {
                 !p.components().any(|c| c.as_os_str() == ".git")
-                    && (p.is_dir()
-                        || phpide_php::Php::is_php_file(p)
-                        || p.file_name().is_some_and(|n| n == "composer.json"))
+                    && (p.is_dir() || phpide_php::Php::is_php_file(p) || watched_file(p))
             });
             if relevant {
                 let _ = tx.send(());

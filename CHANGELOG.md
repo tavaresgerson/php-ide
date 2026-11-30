@@ -157,6 +157,13 @@ Phases 17, 18, 19, 20 and 22, and the Flatpak terminal (2026-11-29).
 - The first change to any file after opening a project announced
   "composer.json updated" (or the missing `vendor/`) and replaced the status
   line's message; and a change to `composer.json` alone was not noticed.
+- Run tool window: a long command line ran into the "exit code" at the
+  right; it is cut with an ellipsis now (the whole line on hover).
+- HTTP Client: a scan of the collections that started before a change made
+  in the IDE (a new request, a rename, a move) could finish after it and
+  bring the tree back to how it was; such a scan is dropped and made again.
+  Changes to `.bru`, YAML and `bruno.json` files alone now reach the HTTP
+  Client (the tree and the open request tabs).
 
 ## [Unreleased] — 1.2
 

@@ -281,13 +281,11 @@ fn session_content(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let state = session.state;
     let exit = session.exit_code;
     let command = session.command_line();
+    // The state goes first, from the right; the command line gets what is
+    // left and is cut with an ellipsis (the whole line on hover).
     ui.horizontal(|ui| {
-        ui.add(
-            egui::Label::new(egui::RichText::new(command).monospace().weak().small()).truncate(),
-        );
-        ui.with_layout(
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| match (state.is_live(), exit) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match (state.is_live(), exit) {
                 (true, _) => {
                     crate::design::components::Spinner::show(ui, 12.0);
                 }
@@ -300,8 +298,14 @@ fn session_content(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 (false, None) => {
                     ui.weak(state.as_str());
                 }
-            },
-        );
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(command).monospace().weak().small())
+                        .truncate(),
+                );
+            });
+        });
     });
     if is_test {
         test_view(app, ui, id);

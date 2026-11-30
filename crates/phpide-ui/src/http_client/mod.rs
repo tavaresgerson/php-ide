@@ -85,6 +85,9 @@ pub(crate) struct HttpState {
     scan: Option<mpsc::Receiver<Vec<Collection>>>,
     /// Files changed while a scan ran: scan again when it ends.
     rescan: bool,
+    /// The IDE changed a collection while a scan ran: that scan's result
+    /// is older than the tree and is dropped.
+    scan_stale: bool,
     /// A scan has finished.
     pub scanned: bool,
     pub tree: Tree,
@@ -125,6 +128,7 @@ impl HttpState {
             collections: Vec::new(),
             scan: None,
             rescan: false,
+            scan_stale: false,
             scanned: false,
             tree: Tree::default(),
             dialog: None,
@@ -240,8 +244,10 @@ impl HttpState {
         match rx.try_recv() {
             Ok(found) => {
                 self.scan = None;
-                self.scanned = true;
-                self.set_collections(found);
+                if !std::mem::take(&mut self.scan_stale) {
+                    self.scanned = true;
+                    self.set_collections(found);
+                }
                 if std::mem::take(&mut self.rescan) {
                     self.start_scan();
                 }
@@ -251,6 +257,7 @@ impl HttpState {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.scan = None;
+                self.scan_stale = false;
                 self.scanned = true;
             }
         }
@@ -261,7 +268,9 @@ impl HttpState {
     pub(crate) fn wait_scan(&mut self) {
         while let Some(rx) = self.scan.take() {
             if let Ok(found) = rx.recv() {
-                self.set_collections(found);
+                if !std::mem::take(&mut self.scan_stale) {
+                    self.set_collections(found);
+                }
             }
             self.scanned = true;
             if std::mem::take(&mut self.rescan) {
@@ -290,6 +299,12 @@ impl HttpState {
     /// Reads the collection at `root` again (after the IDE changed it);
     /// drops it when it is gone.
     pub(crate) fn reload(&mut self, root: &Path) {
+        // A running scan may have read the disk before this change: its
+        // result would undo it, so it is dropped and the scan made again.
+        if self.scan.is_some() {
+            self.scan_stale = true;
+            self.rescan = true;
+        }
         let mut collections = std::mem::take(&mut self.collections);
         collections.retain(|c| c.root != root);
         if let Some(c) = Collection::load(root) {
@@ -798,6 +813,31 @@ mod tests {
     use super::*;
     use phpide_http::collection::create_collection;
     use phpide_http::model::Request;
+
+    #[test]
+    fn a_scan_older_than_a_change_made_here_does_not_undo_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let c = create_collection(&root.join("http/shop"), "Shop", Format::Yaml).unwrap();
+        let mut state = HttpState::new(root, true);
+        state.wait_scan();
+        // A scan (as the watcher starts one) reads the disk…
+        state.start_scan();
+        std::thread::sleep(Duration::from_millis(300));
+        // …and a request is made here before its result is taken.
+        let list =
+            phpide_http::ops::create_request(&c, &c.root, Request::new("List", "get", "")).unwrap();
+        state.reload(&c.root);
+        assert_eq!(state.request_method(&list), Some("GET"));
+        state.poll(&egui::Context::default());
+        assert_eq!(
+            state.request_method(&list),
+            Some("GET"),
+            "the older scan undid the new request"
+        );
+        state.wait_scan();
+        assert_eq!(state.request_method(&list), Some("GET"));
+    }
 
     #[test]
     fn scan_finds_collections_and_indexes_their_requests() {
