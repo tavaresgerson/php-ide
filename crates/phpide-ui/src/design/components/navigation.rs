@@ -247,9 +247,17 @@ pub struct TreeRow {
     highlight: Option<(usize, usize)>,
     /// Vertical guides for each level of indentation (RF-NAV-13).
     guides: bool,
+    /// The row can be dragged (drag and drop).
+    draggable: bool,
 }
 
 impl TreeRow {
+    /// The row senses drags too (for drag and drop), not only clicks.
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
     pub fn guides(mut self, guides: bool) -> Self {
         self.guides = guides;
         self
@@ -267,6 +275,7 @@ impl TreeRow {
             focused: false,
             forced: None,
             highlight: None,
+            draggable: false,
             guides: false,
         }
     }
@@ -326,7 +335,12 @@ impl TreeRow {
         let m = theme.metrics;
         let indent = ui.spacing().indent;
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, m.row), Sense::click());
+        let sense = if self.draggable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, m.row), sense);
         let (label, selected) = (self.label.clone(), self.selected);
         let detail = self.detail.clone();
         response.widget_info(|| {

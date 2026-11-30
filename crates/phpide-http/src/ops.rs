@@ -345,6 +345,64 @@ pub fn move_entry(c: &Collection, path: &Path, up: bool) -> Result<bool, String>
     Ok(true)
 }
 
+/// Moves the folder or request at `path` into `parent` (a folder of `c`
+/// or its root), before its sibling `before` (of the same kind) or after
+/// the last one — drag and drop. The siblings' `seq` is numbered from 1
+/// again. Returns the new path.
+pub fn move_into(
+    c: &Collection,
+    path: &Path,
+    parent: &Path,
+    before: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let entry = c
+        .entry(path)
+        .ok_or_else(|| format!("{} is not in the collection", path.display()))?;
+    let folder = entry.is_folder();
+    let is_folder = parent == c.root || matches!(c.entry(parent), Some(Entry::Folder { .. }));
+    if !is_folder {
+        return Err("Drop it on a folder or on the collection".into());
+    }
+    if folder && parent.starts_with(path) {
+        return Err("A folder cannot go into itself".into());
+    }
+    let target = if path.parent() == Some(parent) {
+        path.to_path_buf()
+    } else {
+        let name = path.file_name().ok_or("No file name")?;
+        let target = parent.join(name);
+        if taken(path, &target) {
+            return Err(format!(
+                "\"{}\" already exists there",
+                name.to_string_lossy()
+            ));
+        }
+        fs::rename(path, &target).map_err(msg)?;
+        target
+    };
+    let c = Collection::load(&c.root).ok_or("The collection is gone")?;
+    let mut order: Vec<PathBuf> = c
+        .children_of(parent)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| same_kind(e, folder) && e.path() != target)
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    let at = before
+        .and_then(|b| order.iter().position(|p| p == b))
+        .unwrap_or(order.len());
+    order.insert(at, target.clone());
+    for (i, p) in order.iter().enumerate() {
+        let seq = i as i64 + 1;
+        if let Some(sibling) = c.entry(p) {
+            if sibling.seq() != Some(seq) {
+                set_seq(c.format, sibling, seq)?;
+            }
+        }
+    }
+    Ok(target)
+}
+
 fn set_seq(format: Format, entry: &Entry, seq: i64) -> Result<(), String> {
     match entry {
         Entry::Request { path, .. } => {
@@ -590,6 +648,48 @@ mod tests {
             let c = Collection::load(&root).unwrap();
             assert!(rename_request(&c, &renamed, "Other").is_err());
             fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn drag_and_drop_moves_into_folders_and_between_siblings() {
+        for format in [Format::Yaml, Format::Bru] {
+            let root = temp(&format!("dnd-{format:?}"));
+            let c = create_collection(&root, "Shop", format).unwrap();
+            let users = create_folder(&c, &root, "Users").unwrap();
+            let c = Collection::load(&root).unwrap();
+            let orders = create_folder(&c, &root, "Orders").unwrap();
+            let c = Collection::load(&root).unwrap();
+            let a = create_request(&c, &root, Request::new("A", "get", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            let b = create_request(&c, &root, Request::new("B", "get", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            let x = create_request(&c, &users, Request::new("X", "get", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+
+            // B before A at the root.
+            assert_eq!(move_into(&c, &b, &root, Some(&a)).unwrap(), b);
+            let c = Collection::load(&root).unwrap();
+            assert_eq!(names(&c.entries), ["Users", "Orders", "B", "A"]);
+            // A into Users, before X.
+            let moved = move_into(&c, &a, &users, Some(&x)).unwrap();
+            assert_eq!(moved, users.join(a.file_name().unwrap()));
+            assert!(!a.exists());
+            let c = Collection::load(&root).unwrap();
+            assert_eq!(names(c.children_of(&users).unwrap()), ["A", "X"]);
+            // Orders into Users; Users into itself is refused.
+            let moved = move_into(&c, &orders, &users, None).unwrap();
+            let c = Collection::load(&root).unwrap();
+            assert_eq!(names(c.children_of(&users).unwrap()), ["Orders", "A", "X"]);
+            assert!(move_into(&c, &users, &moved, None).is_err());
+            // A name taken in the target folder.
+            let c = Collection::load(&root).unwrap();
+            let y = create_request(&c, &root, Request::new("X", "get", "")).unwrap();
+            let c = Collection::load(&root).unwrap();
+            assert!(move_into(&c, &y, &users, None)
+                .unwrap_err()
+                .contains("already exists"));
+            let _ = fs::remove_dir_all(&root);
         }
     }
 

@@ -77,6 +77,8 @@ pub(crate) struct Row {
 pub(crate) struct HttpState {
     /// The project searched for collections.
     root: PathBuf,
+    /// Projects attached to it, searched too.
+    attached: Vec<PathBuf>,
     /// Sorted by name.
     pub collections: Vec<Collection>,
     scan: Option<mpsc::Receiver<Vec<Collection>>>,
@@ -118,6 +120,7 @@ impl HttpState {
     pub(crate) fn new(root: &Path, scan: bool) -> HttpState {
         let mut state = HttpState {
             root: root.to_path_buf(),
+            attached: Vec::new(),
             collections: Vec::new(),
             scan: None,
             rescan: false,
@@ -157,11 +160,20 @@ impl HttpState {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let root = self.root.clone();
+        let mut roots = vec![self.root.clone()];
+        roots.extend(self.attached.iter().cloned());
         let spawned = std::thread::Builder::new()
             .name("http-collections".into())
             .spawn(move || {
-                let found = phpide_http::ops::find_collections(&root)
+                let mut dirs: Vec<PathBuf> = Vec::new();
+                for root in &roots {
+                    for dir in phpide_http::ops::find_collections(root) {
+                        if !dirs.contains(&dir) {
+                            dirs.push(dir);
+                        }
+                    }
+                }
+                let found = dirs
                     .iter()
                     .filter_map(|dir| Collection::load(dir))
                     .collect();
@@ -169,6 +181,17 @@ impl HttpState {
             });
         if spawned.is_ok() {
             self.scan = Some(rx);
+        }
+    }
+
+    /// The projects attached to this one: their collections are shown
+    /// too (scanned again when the list changes).
+    pub(crate) fn set_attached(&mut self, roots: &[PathBuf]) {
+        if roots != self.attached.as_slice() {
+            self.attached = roots.to_vec();
+            if self.scanned || self.scanning() {
+                self.start_scan();
+            }
         }
     }
 
@@ -338,13 +361,33 @@ impl HttpState {
         let mut rows = Vec::new();
         for c in &self.collections {
             let open = self.tree.expanded.contains(&c.root);
-            let place = c
-                .root
-                .strip_prefix(&self.root)
-                .ok()
-                .map(|p| p.display().to_string())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "project root".into());
+            // Where it is: in the project, or in an attached project.
+            let base = std::iter::once(&self.root)
+                .chain(&self.attached)
+                .find(|r| c.root.starts_with(r));
+            let place = match base {
+                Some(base) => {
+                    let rel = c
+                        .root
+                        .strip_prefix(base)
+                        .unwrap_or(&c.root)
+                        .display()
+                        .to_string();
+                    let project = if base == &self.root {
+                        String::new()
+                    } else {
+                        base.file_name()
+                            .map(|n| format!("{} › ", n.to_string_lossy()))
+                            .unwrap_or_default()
+                    };
+                    match (project.is_empty(), rel.is_empty()) {
+                        (true, true) => "project root".to_string(),
+                        (false, true) => project.trim_end_matches(" › ").to_string(),
+                        _ => format!("{project}{rel}"),
+                    }
+                }
+                None => c.root.display().to_string(),
+            };
             let format = match c.format {
                 Format::Yaml => "YAML",
                 Format::Bru => "Bru",
@@ -787,5 +830,25 @@ mod tests {
         std::fs::remove_dir_all(root.join("api")).unwrap();
         state.reload(&root.join("api"));
         assert_eq!(state.collections.len(), 1);
+    }
+
+    #[test]
+    fn attached_projects_are_searched_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let other = dir.path().join("lib");
+        create_collection(&main.join("http/a"), "A", Format::Yaml).unwrap();
+        create_collection(&other.join("api"), "B", Format::Bru).unwrap();
+        let mut state = HttpState::new(&main, true);
+        state.wait_scan();
+        assert_eq!(state.collections.len(), 1);
+        state.set_attached(std::slice::from_ref(&other));
+        assert!(state.scanning());
+        state.wait_scan();
+        let rows: Vec<String> = state.rows().into_iter().map(|r| r.detail).collect();
+        assert_eq!(rows, ["http/a · YAML", "lib › api · Bru"]);
+        // The same list again does not scan.
+        state.set_attached(std::slice::from_ref(&other));
+        assert!(!state.scanning());
     }
 }

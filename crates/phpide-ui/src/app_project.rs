@@ -680,6 +680,7 @@ impl PhpIdeApp {
     /// Results of the file index and Git jobs.
     pub(crate) fn poll_project_services(&mut self, ctx: &egui::Context) {
         let attached = self.settings.attached_to(&self.ws.root);
+        self.http.set_attached(&attached);
         self.files.set_attached(&self.jobs, ctx, attached);
         if let Some(index) = self.files.poll(&self.jobs, ctx) {
             self.ws.files = index;

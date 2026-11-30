@@ -14,7 +14,8 @@ use phpide_icons::IconId;
 use super::request_view::ViewAction;
 use super::tabs::{BodyKind, BodyView, Exchange, Outcome, RequestTab, ResponseSection, Results};
 use crate::design::components::{
-    Button, ButtonKind, EmptyState, IconButton, Spinner, TextInput, TreeRow,
+    Button, ButtonKind, DataGrid, DataGridState, EmptyState, GridCell, GridSource, IconButton,
+    Spinner, TextInput, TreeRow,
 };
 use crate::design::tokens::{space, typography};
 
@@ -169,7 +170,12 @@ pub(crate) fn show(
                     &mut tab.expanded,
                     actions,
                 ),
-                ResponseSection::Headers => headers(ui, tab.id, &exchange.response.headers),
+                ResponseSection::Headers => headers(
+                    ui,
+                    tab.id,
+                    &mut tab.headers_grid,
+                    &exchange.response.headers,
+                ),
                 ResponseSection::Cookies => cookies(ui, exchange, jar, actions),
                 ResponseSection::Tests => results(ui, tab.id, &tab.results),
                 ResponseSection::Timeline => timeline(ui, tab.id, exchange),
@@ -531,32 +537,37 @@ fn tree(
     }
 }
 
-fn headers(ui: &mut egui::Ui, id: u64, headers: &[(String, String)]) {
-    let p = crate::design::current(ui.ctx()).palette;
-    egui::ScrollArea::vertical()
-        .id_salt(("http-response-headers", id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new(("http-response-headers-grid", id))
-                .num_columns(2)
-                .spacing([space::S5, space::S2])
-                .striped(true)
-                .show(ui, |ui| {
-                    for (name, value) in headers {
-                        ui.label(egui::RichText::new(name).monospace().strong());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(value)
-                                    .monospace()
-                                    .color(p.text_secondary),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                        ui.end_row();
-                    }
-                });
-        });
+/// The response's headers as grid rows: name and value.
+struct HeaderRows<'a>(&'a [(String, String)]);
+
+impl GridSource for HeaderRows<'_> {
+    fn row_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn column_count(&self) -> usize {
+        2
+    }
+
+    fn header(&self, column: usize) -> std::borrow::Cow<'_, str> {
+        if column == 0 { "Name" } else { "Value" }.into()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> GridCell<'_> {
+        let (name, value) = &self.0[row];
+        GridCell::text(if column == 0 {
+            name.as_str()
+        } else {
+            value.as_str()
+        })
+    }
+}
+
+/// The headers in the data grid (select, Ctrl+C as TSV, resize columns).
+fn headers(ui: &mut egui::Ui, id: u64, grid: &mut DataGridState, headers: &[(String, String)]) {
+    DataGrid::new(("http-response-headers", id), grid, &HeaderRows(headers))
+        .label("Response headers")
+        .show(ui);
 }
 
 fn cookie_rows(ui: &mut egui::Ui, id: (&str, u64), cookies: &[Cookie]) {

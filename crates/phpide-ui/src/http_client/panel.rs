@@ -95,6 +95,46 @@ pub(crate) enum Action {
     Run(PathBuf),
     /// The settings of a collection or a folder.
     Settings(PathBuf),
+    /// Drag and drop: `from` into the folder `into`, before `before`.
+    Drop {
+        from: PathBuf,
+        into: PathBuf,
+        before: Option<PathBuf>,
+    },
+}
+
+/// What is dragged in the tree.
+#[derive(Debug, Clone)]
+struct Dragged(PathBuf, Kind);
+
+/// Where a dragged row would go when dropped on `target`: the folder and
+/// the sibling it would go before (as a request among requests, or a
+/// folder dropped on the top of a folder).
+fn drop_place(
+    app: &PhpIdeApp,
+    dragged: &Dragged,
+    target: &Row,
+    upper: bool,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let (from, kind) = (&dragged.0, dragged.1);
+    if from == &target.path || target.path.starts_with(from) {
+        return None;
+    }
+    let same = app.http.collection_of(from).map(|c| &c.root)
+        == app.http.collection_of(&target.path).map(|c| &c.root);
+    if !same {
+        return None;
+    }
+    let parent = |p: &Path| p.parent().map(Path::to_path_buf);
+    match (kind, target.kind) {
+        (Kind::Request, Kind::Request) => Some((parent(&target.path)?, Some(target.path.clone()))),
+        (Kind::Folder, Kind::Folder) if upper => {
+            Some((parent(&target.path)?, Some(target.path.clone())))
+        }
+        (_, Kind::Collection | Kind::Folder) => Some((target.path.clone(), None)),
+        (Kind::Folder, Kind::Request) => Some((parent(&target.path)?, None)),
+        _ => None,
+    }
 }
 
 fn push(ui: &mut egui::Ui, actions: &mut Vec<Action>, action: Action) {
@@ -519,7 +559,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                         .expanded(row.expanded)
                         .icon(icon, color)
                         .selected(selected)
-                        .focused(selected && app.http.tree.active);
+                        .focused(selected && app.http.tree.active)
+                        .draggable(true);
                     if !row.detail.is_empty() {
                         shown = shown.detail(&row.detail);
                     }
@@ -543,6 +584,41 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     shown
                         .response
                         .context_menu(|ui| context_menu(app, ui, row, &mut actions));
+                    // Drag and drop: requests and folders move into folders
+                    // and among their siblings.
+                    let rect = shown.response.rect;
+                    let drag = &shown.response;
+                    if matches!(row.kind, Kind::Folder | Kind::Request) {
+                        drag.dnd_set_drag_payload(Dragged(row.path.clone(), row.kind));
+                    }
+                    let upper = ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|pos| pos.y < rect.top() + rect.height() * 0.35);
+                    if let Some(dragged) = drag.dnd_hover_payload::<Dragged>() {
+                        if let Some((_, before)) = drop_place(app, &dragged, row, upper) {
+                            let stroke = egui::Stroke::new(2.0, p.accent);
+                            if before.is_some() {
+                                ui.painter().hline(rect.x_range(), rect.top(), stroke);
+                            } else {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    2.0,
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(dragged) = drag.dnd_release_payload::<Dragged>() {
+                        if let Some((into, before)) = drop_place(app, &dragged, row, upper) {
+                            actions.push(Action::Drop {
+                                from: dragged.0.clone(),
+                                into,
+                                before,
+                            });
+                        }
+                    }
                 }
             });
         app.http.tree.reveal = false;
@@ -949,6 +1025,26 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             ));
         }
         Action::Run(path) => super::run::run_path(app, &path),
+        Action::Drop { from, into, before } => {
+            let Some(c) = app.http.collection_of(&from).cloned() else {
+                return;
+            };
+            match ops::move_into(&c, &from, &into, before.as_deref()) {
+                Ok(moved) => {
+                    if moved != from {
+                        app.on_path_moved(&from, &moved);
+                        for dir in [from.parent(), Some(into.as_path())].into_iter().flatten() {
+                            app.files.reload_dir(&app.jobs, ctx, dir);
+                        }
+                    }
+                    app.http.reload(&c.root);
+                    app.http.select_revealed(&moved);
+                    app.http.tree.active = true;
+                    app.http.status.clear();
+                }
+                Err(e) => app.http.status = e,
+            }
+        }
         Action::Settings(path) => super::settings::open(app, &path),
         Action::CurlRequest(parent) => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(

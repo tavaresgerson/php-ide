@@ -4,7 +4,8 @@
 //! after it send (the collection's Bearer `{{token}}`), assertions and
 //! tests in the request tab and its response, a collection run in the Run
 //! tool window with one failing assertion, Rerun Failed, and the failed
-//! check opening its request.
+//! check opening its request; a request moved by drag and drop and the
+//! collection's settings.
 
 use std::path::{Path, PathBuf};
 
@@ -86,6 +87,41 @@ fn assertion(expression: &str, value: &str) -> Assertion {
         enabled: true,
         ..Assertion::default()
     }
+}
+
+/// The screen rectangle of the node named `label`.
+fn bounds(h: &H, label: &str) -> egui::Rect {
+    let b = h
+        .get_by_label(label)
+        .accesskit_node()
+        .bounding_box()
+        .unwrap_or_else(|| panic!("{label} has no bounds"));
+    egui::Rect::from_min_max(
+        egui::pos2(b.x0 as f32, b.y0 as f32),
+        egui::pos2(b.x1 as f32, b.y1 as f32),
+    )
+}
+
+/// Drags with the mouse from `from` to `to`, in small steps.
+fn drag(h: &mut H, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(button(from, true));
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(egui::Event::PointerMoved(
+            from + (to - from) * (i as f32 / 6.0),
+        ));
+        h.run_steps(1);
+    }
+    h.event(button(to, false));
+    h.run_steps(3);
 }
 
 /// Opens the request at `path` and sends it; returns its status.
@@ -190,6 +226,29 @@ fn gate_http_runner_scripts_checks_and_runs() {
     });
     h.run_steps(3);
 
+    // Drag and drop: Broken check goes before Secure.
+    h.state_mut().http.tree.expanded.insert(root.clone());
+    h.run_steps(3);
+    let from = bounds(&h, "Broken check").center();
+    let target = bounds(&h, "Secure");
+    drag(
+        &mut h,
+        from,
+        egui::pos2(target.center().x, target.top() + 3.0),
+    );
+    let order: Vec<String> = Collection::load(&root)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.name())
+        .collect();
+    assert_eq!(
+        order,
+        ["Login", "Broken check", "Secure"],
+        "{}",
+        h.state().http.status
+    );
+
     // Before logging in, Secure's assertions fail and the Tests section of
     // the response shows them.
     assert_eq!(send(&mut h, &secure), 401);
@@ -289,7 +348,7 @@ fn gate_http_runner_scripts_checks_and_runs() {
         .cloned()
         .expect("a temporary configuration");
     assert!(matches!(config.kind, RunKind::HttpCollection { .. }));
-    // Login: assertion + test; Secure: 3 assertions; Broken check: 1.
+    // Login: assertion + test; Broken check: 1 assertion; Secure: 3.
     assert_eq!(wait_run(&mut h), (6, 1));
     let output = {
         let rd = &h.state().rd;
@@ -306,7 +365,7 @@ fn gate_http_runner_scripts_checks_and_runs() {
     assert!(output.contains("[log] logged in"), "{output}");
     // The collection's script ran before each request.
     let runtime = h.state().http.session.lock().unwrap().runtime(&root);
-    assert_eq!(runtime["fromCollection"], serde_json::json!("Broken check"));
+    assert_eq!(runtime["fromCollection"], serde_json::json!("Secure"));
     h.run_steps(2);
     no_unnamed_controls(&h, "the Run tool window");
 

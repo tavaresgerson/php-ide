@@ -223,6 +223,8 @@ pub(crate) struct RequestTab {
     pub search: String,
     /// Open nodes of the JSON tree (by path).
     pub expanded: HashSet<String>,
+    /// The response's headers in the data grid.
+    pub headers_grid: crate::design::components::DataGridState,
     /// Save errors and other notes.
     pub status: String,
     /// What the request inherits, read again now and then.
@@ -326,6 +328,7 @@ impl RequestTabs {
             warnings: Vec::new(),
             search: String::new(),
             expanded: HashSet::new(),
+            headers_grid: crate::design::components::DataGridState::new(),
             status: String::new(),
             context: None,
         });

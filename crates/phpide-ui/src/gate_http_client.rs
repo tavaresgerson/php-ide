@@ -244,8 +244,15 @@ fn gate_http_client_against_a_local_api() {
         .expect("the response's Headers")
         .click();
     h.run_steps(3);
-    assert!(h.query_all_by_label("X-Request-Id").next().is_some());
-    assert!(h.query_all_by_label("42").next().is_some());
+    // In the data grid (14.6), which paints its cells.
+    assert!(h.query_by_label("Response headers").is_some());
+    let tab = h.state().http.tabs.active_tab().unwrap();
+    match &tab.outcome {
+        Some(Outcome::Done(exchange)) => {
+            assert_eq!(exchange.response.header("x-request-id"), Some("42"))
+        }
+        _ => panic!("no response"),
+    }
 
     // A multipart body with a file.
     let avatar = dir.path().join("avatar.txt");
