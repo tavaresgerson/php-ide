@@ -620,7 +620,8 @@ CI run.
       (<https://www.jetbrains.com/help/webstorm/2026.3/relational-databases.html>).
       `phpide-db` has SQLite, PostgreSQL and MySQL drivers; this item
       gives them the new UI and completes them. Plan in phases 14–23
-      (`PLANO-2X.md`); the modeler moved to 3.x (2026-11-28). **Progress:** Phase 14 (driver fixes, keyring,
+      (`PLANO-2X.md`); the modeler moved to 3.x (2026-11-28), which has
+      a plan of its own (`PLANO-3X.md`). **Progress:** Phase 14 (driver fixes, keyring,
       TLS, SSH tunnel, data grid, CI with real servers) and Phase 15
       (data sources in format 2 with `.env` detection, catalog
       introspection, Database Explorer, table data tabs) are done; the
@@ -721,15 +722,17 @@ CI run.
 #### 3.x
 
 - [ ] **Database modeler** (moved out of the 2.x database item on
-      2026-11-28: it is practically a tool of its own; the starting point
-      is section 8 of `PLANO-2X.md`), in the spirit of the JetBrains
+      2026-11-28: it is practically a tool of its own; planned in phases
+      24–28 of `PLANO-3X.md`, independent of the 2.x plan — it does not
+      wait for phases 21 and 23), in the spirit of the JetBrains
       modeler, MySQL Workbench and ChartDB: database diagrams (tables and
       relations) generated from a schema and editable, with the layout
       saved in the project and PNG/SVG export; create and alter tables,
       columns, keys and indexes through dialogs that show the DDL before
       running it; schema compare and migration script between two data
       sources (later, Laravel/Doctrine migrations generated from the
-      compare). Builds on the 2.x introspection and read-only DDL.
+      compare). Builds on the catalog introspection and read-only DDL
+      already in `phpide-db`.
   - **Done when:** a gate against SQLite (always) and PostgreSQL/MySQL in
     containers (CI) creates a schema from the modeler, compares it with
     another schema and applies the migration, with diagram screenshots in
