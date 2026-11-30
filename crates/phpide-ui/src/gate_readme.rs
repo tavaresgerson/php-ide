@@ -1256,9 +1256,9 @@ fn debug_scene(root: &Path) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    std::env::set_var("PHPIDE_DBGP_PORT", port.to_string());
     let service = root.join("src/Order/OrderService.php");
     let mut h = open(root, vec![service]);
+    h.state_mut().rd.port = port;
     phpantom(&mut h);
     wait(&mut h, "Git", git_ready);
     let needle = "        $this->orders->save($order);\n\n        return $order;";

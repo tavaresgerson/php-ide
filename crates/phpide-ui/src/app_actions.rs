@@ -593,9 +593,11 @@ impl PhpIdeApp {
             self.shift_alone = false;
         }
         if !down && self.shift_was_down && self.shift_alone {
-            let now = Instant::now();
+            // The frame's input time, not the clock: a busy machine (or a
+            // test stepping frames) then measures the taps as they came.
+            let now = ctx.input(|i| i.time);
             match self.last_shift_press {
-                Some(last) if now.duration_since(last) < Duration::from_millis(400) => {
+                Some(last) if now - last < 0.4 => {
                     self.open_palette(PaletteMode::All);
                     self.last_shift_press = None;
                 }
@@ -883,7 +885,7 @@ impl PhpIdeApp {
                 self.tw.set_visible(ToolWindow::Debug, true);
                 self.ws.message = format!(
                     "Debug: waiting for Xdebug on 127.0.0.1:{} (IDE key phpide)",
-                    run_debug::RunDebugState::debug_port()
+                    self.rd.debug_port()
                 );
             }
             Err(e) => self.ws.message = e,

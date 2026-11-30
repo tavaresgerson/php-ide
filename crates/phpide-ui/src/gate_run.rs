@@ -342,8 +342,8 @@ fn debug_session_frames_variables_evaluate_and_breakpoints() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    std::env::set_var("PHPIDE_DBGP_PORT", port.to_string());
     let mut h = harness(&root, vec![script.clone()]);
+    h.state_mut().rd.port = port;
     h.run_steps(3);
 
     // A breakpoint on line 4 (F9 on the caret's line), then Shift+F9.
@@ -443,9 +443,9 @@ fn phase6_screenshots() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    std::env::set_var("PHPIDE_DBGP_PORT", port.to_string());
     let test_file = root.join("tests/CalcTest.php");
     let mut h = harness(&root, vec![test_file]);
+    h.state_mut().rd.port = port;
     h.run_steps(3);
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
     std::fs::create_dir_all(&out).unwrap();

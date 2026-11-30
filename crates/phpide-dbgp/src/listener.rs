@@ -172,6 +172,24 @@ impl Drop for DebugListener {
     }
 }
 
+/// Waits until `port` on 127.0.0.1 can be bound again: the check that a
+/// closed listener released it (T-RUN-DBG-001-04). The system hands freed
+/// numbers out again — as the local port of a connection another program
+/// opens, say — so a busy port is tried again until `timeout`; a socket
+/// still open here keeps it busy the whole time.
+pub fn wait_port_free(port: u16, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Monta as variáveis de ambiente para disparar o Xdebug contra a IDE.
 ///
 /// `existing` é o valor atual de `XDEBUG_CONFIG` no ambiente do processo
@@ -321,8 +339,8 @@ mod tests {
         }
         drop(listener);
         // Cleanup: a porta é liberada após o drop (T-RUN-DBG-001-04).
-        std::thread::sleep(Duration::from_millis(100));
-        TcpListener::bind(("127.0.0.1", port)).expect("porta liberada após drop do listener");
+        wait_port_free(port, Duration::from_secs(10))
+            .expect("porta liberada após drop do listener");
     }
 
     #[test]

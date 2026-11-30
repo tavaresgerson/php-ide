@@ -17,6 +17,9 @@ APPDIR="$OUT/appimage/PHP_IDE.AppDir"
 
 rm -rf "$APPDIR"
 VERSION="$VERSION" bash "$ROOT/scripts/install-files.sh" "$APPDIR" /usr
+# appimagetool reads (and validates) the AppStream data under its older
+# name only; without it, a warning and no metadata in the AppImage.
+mv "$APPDIR/usr/share/metainfo/$APP_ID.metainfo.xml" "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml"
 cp "$APPDIR/usr/share/applications/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
 cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
 ln -sf "$APP_ID.png" "$APPDIR/.DirIcon"

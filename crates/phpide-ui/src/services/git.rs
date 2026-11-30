@@ -398,11 +398,11 @@ mod tests {
         let mut git = GitService::new(dir.path().to_path_buf());
         let t0 = Instant::now();
         git.poll(&jobs, &ctx);
-        assert!(
-            t0.elapsed() < Duration::from_millis(50),
-            "poll must not wait"
-        );
+        // Still Unknown right after poll: git runs in a job, not here. The
+        // time limit only catches a poll that waits for it; a tight one
+        // (it was 50 ms) fails on a machine busy with the rest of the suite.
         assert_eq!(git.status(), &RepoStatus::Unknown);
+        assert!(t0.elapsed() < Duration::from_secs(1), "poll must not wait");
         git.wait_idle(&jobs, &ctx);
         if have_git() {
             assert_eq!(git.status(), &RepoStatus::NotRepo);

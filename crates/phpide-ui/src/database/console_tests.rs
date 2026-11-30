@@ -358,7 +358,8 @@ fn sqlite_console_runs_asks_refuses_cancels_and_remembers() {
     // A project file bound in the toolbar, remembered too.
     let script = dir.path().join("report.sql");
     state.bind_sql(&script, Some(id.clone()), Some("main".into()));
-    std::thread::sleep(Duration::from_millis(200));
+    // Closing right away: the shutdown writes what is still queued (a
+    // sleep here used to give the save thread time, not always enough).
     state.shutdown();
     drop(state);
     let mut again = self::state(dir.path());

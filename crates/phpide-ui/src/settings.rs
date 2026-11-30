@@ -35,21 +35,36 @@ pub fn default_nesting_rules() -> Vec<String> {
     .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `XDG_CONFIG_HOME` of the test on this thread (`tests::with_xdg`).
+    static TEST_CONFIG_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        if !x.is_empty() {
-            return PathBuf::from(x).join("phpide");
+    // Tests never touch the developer's real settings (recent projects
+    // used to fill up with temporary folders), nor read the environment:
+    // a settings test points this thread elsewhere.
+    #[cfg(test)]
+    {
+        TEST_CONFIG_HOME
+            .with(|home| home.borrow().clone())
+            .map(|home| home.join("phpide"))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("phpide-test-config-{}", std::process::id()))
+            })
+    }
+    #[cfg(not(test))]
+    {
+        match std::env::var("XDG_CONFIG_HOME") {
+            Ok(x) if !x.is_empty() => PathBuf::from(x).join("phpide"),
+            _ => std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".config/phpide"),
         }
     }
-    // Tests must never touch the developer's real settings (recent
-    // projects used to fill up with temporary folders).
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("phpide-test-config-{}", std::process::id()));
-    }
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/phpide")
 }
 
 /// Migrações incrementais do settings.json da IDE:
@@ -802,21 +817,32 @@ impl Settings {
 mod tests {
     use super::*;
 
-    /// Os testes abaixo alteram XDG_CONFIG_HOME (env global do processo):
-    /// mutuamente exclusivos para não ler o settings.json um do outro.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// Runs `f` with the settings in `dir/phpide`, as `XDG_CONFIG_HOME=dir`
+    /// would, but only on this thread: changing the process environment
+    /// made every test starting an app at the same time read this test's
+    /// settings.json (a zoom of 2.2 put View Breakpoints off the window).
     fn with_xdg<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let key = "XDG_CONFIG_HOME";
-        let old = std::env::var(key).ok();
-        unsafe { std::env::set_var(key, dir) };
+        let old = TEST_CONFIG_HOME.with(|home| home.replace(Some(dir.to_path_buf())));
         let result = f();
-        match old {
-            Some(v) => unsafe { std::env::set_var(key, v) },
-            None => unsafe { std::env::remove_var(key) },
-        }
+        TEST_CONFIG_HOME.with(|home| home.replace(old));
         result
+    }
+
+    /// Another test's settings never reach an app this test starts.
+    #[test]
+    fn a_test_s_settings_stay_on_its_thread() {
+        let dir = std::env::temp_dir().join(format!("phpide-own-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inside = with_xdg(&dir, config_dir);
+        assert_eq!(inside, dir.join("phpide"));
+        let elsewhere = std::thread::scope(|s| {
+            s.spawn(|| with_xdg(&dir, || std::thread::scope(|s| s.spawn(config_dir).join())))
+                .join()
+                .unwrap()
+                .unwrap()
+        });
+        assert_ne!(elsewhere, dir.join("phpide"));
+        assert_ne!(config_dir(), dir.join("phpide"));
     }
 
     #[test]

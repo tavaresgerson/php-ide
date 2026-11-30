@@ -45,7 +45,9 @@ pub(crate) fn step_until(
     what: &str,
     mut done: impl FnMut(&Harness<'static, PhpIdeApp>) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous: it only bounds a hang. Jobs and file watching run in real
+    // time, slow on a machine busy with the rest of the suite.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         harness.step();
         if done(harness) {
@@ -311,10 +313,12 @@ fn opening_a_file_focuses_the_editor_and_shortcuts_edit_it() {
     );
 
     // The caret starts at the top: typing lands there without a click.
+    // In one frame: the undo step groups what is typed within 1.5 s of
+    // clock time, and a frame of a busy machine can take that long.
     for c in ["/", "/", " ", "x"] {
         harness.event(egui::Event::Text(c.into()));
-        harness.run_steps(1);
     }
+    harness.run_steps(1);
     assert_eq!(active_text(&harness), "// x<?php\necho 'app';\n");
 
     let ctrl = egui::Modifiers {

@@ -18,7 +18,7 @@
 //! ausência de ferramenta de falha — NFR-003).
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -477,8 +477,8 @@ fn gate_stop_confiavel_mata_processo_php_real_e_fecha_socket() {
     // Cleanup total: porta liberada para novo listener.
     engine.shutdown();
     peer.join().unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-    TcpListener::bind(("127.0.0.1", port)).expect("porta liberada após Stop confiável");
+    phpide_dbgp::wait_port_free(port, Duration::from_secs(10))
+        .expect("porta liberada após Stop confiável");
 }
 
 #[test]
@@ -902,6 +902,6 @@ fn gate_stop_xdebug_real_termina_php_e_libera_porta() {
         std::thread::sleep(Duration::from_millis(50));
     }
     engine.shutdown();
-    std::thread::sleep(Duration::from_millis(150));
-    TcpListener::bind(("127.0.0.1", port)).expect("porta liberada após Stop com Xdebug real");
+    phpide_dbgp::wait_port_free(port, Duration::from_secs(10))
+        .expect("porta liberada após Stop com Xdebug real");
 }

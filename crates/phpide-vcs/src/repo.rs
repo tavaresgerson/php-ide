@@ -55,7 +55,11 @@ pub(crate) const PLUMBING_FLAGS: [&str; 6] = [
 /// messages in English whatever the session's language — the Git console
 /// picks its summary line and its error colour from them, and the UI is in
 /// English. `LANGUAGE` changes the messages only, not the character set.
-pub(crate) const GIT_ENV: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("LANGUAGE", "en")];
+pub(crate) const GIT_ENV: [(&str, &str); 3] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("LANGUAGE", "en"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+];
 
 /// [`run_git`] with extra environment variables.
 pub(crate) fn run_git_env(

@@ -653,7 +653,7 @@ pub fn debug_panel(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             if !app.rd.status.is_active() && app.rd.frames.is_empty() {
                 crate::design::components::EmptyState::new(IconId::Debug, "No debug session")
                     .description(
-                        format!("Shift+F9 debugs the selected configuration. Xdebug connects to port {} with the IDE key phpide.", crate::run_debug::RunDebugState::debug_port()),
+                        format!("Shift+F9 debugs the selected configuration. Xdebug connects to port {} with the IDE key phpide.", app.rd.debug_port()),
                     )
                     .show(ui);
                 return;
@@ -755,10 +755,9 @@ fn debug_toolbar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                         .map(|n| n.to_string_lossy())
                         .unwrap_or_default()
                 ),
-                (DebugStatus::Listening, _) => format!(
-                    "Waiting for Xdebug on port {}",
-                    crate::run_debug::RunDebugState::debug_port()
-                ),
+                (DebugStatus::Listening, _) => {
+                    format!("Waiting for Xdebug on port {}", app.rd.debug_port())
+                }
                 (DebugStatus::Running, _) => "Running".to_string(),
                 _ => "Finished".to_string(),
             };

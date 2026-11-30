@@ -288,7 +288,7 @@ struct PhpIdeApp {
     palette: PaletteState,
     search: SearchState,
     zoom: f32,
-    watcher: Option<(notify::RecommendedWatcher, mpsc::Receiver<()>)>,
+    watcher: Option<app_project::ProjectWatcher>,
     change_pending_since: Option<Instant>,
     // NFR-001 — jobs da sessão (busca, workers; shutdown ao trocar/fechar).
     jobs: JobSystem,
@@ -389,7 +389,8 @@ struct PhpIdeApp {
     rss_cache: Option<(Instant, u64)>,
     /// Detecção de Shift×2 (Search Everywhere).
     shift_was_down: bool,
-    last_shift_press: Option<Instant>,
+    /// Input time (s) of the last lone Shift tap.
+    last_shift_press: Option<f64>,
     /// Shift is held with no other key or modifier (a tap so far).
     shift_alone: bool,
     pub zoom_on_ctrl_wheel: bool,
@@ -486,6 +487,11 @@ impl eframe::App for PhpIdeApp {
 impl PhpIdeApp {
     /// One frame of the whole window (also rendered by snapshot tests).
     pub(crate) fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        self.frame_body(ui);
+        design::keep_focus_in_accesskit_tree(ui.ctx());
+    }
+
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         // Screenshot do próprio app para documentação (README): com
         // PHPIDE_SCREENSHOT_TO=<arquivo.ppm> definido, pede o frame N

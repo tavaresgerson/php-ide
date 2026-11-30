@@ -225,6 +225,8 @@ pub(crate) struct HistoryView {
 
 pub(crate) struct SqlFiles {
     store: Option<ConsoleStore>,
+    /// Writes history and bindings off the UI thread.
+    writer: super::writer::Writer,
     bindings: Bindings,
     pub files: HashMap<PathBuf, SqlFile>,
     histories: HashMap<String, History>,
@@ -293,6 +295,7 @@ impl SqlFiles {
             .unwrap_or_default();
         SqlFiles {
             store,
+            writer: super::writer::Writer::default(),
             bindings,
             files: HashMap::new(),
             histories: HashMap::new(),
@@ -390,7 +393,7 @@ impl SqlFiles {
             return;
         };
         let source = source.to_string();
-        std::thread::spawn(move || {
+        self.writer.run(move || {
             let _ = store.save_history(&source, &history);
         });
     }
@@ -400,7 +403,7 @@ impl SqlFiles {
             return;
         };
         let bindings = self.bindings.clone();
-        std::thread::spawn(move || {
+        self.writer.run(move || {
             let _ = store.save_bindings(&bindings);
         });
     }
@@ -409,6 +412,8 @@ impl SqlFiles {
         for file in self.files.values_mut() {
             file.close_worker();
         }
+        // What is still queued reaches the disk before the IDE goes.
+        self.writer.finish();
     }
 }
 

@@ -21,9 +21,43 @@ pub(crate) mod snapshot;
 pub use theme::{current, install, Theme, ThemeId};
 pub use tokens::Density;
 
+/// Ends a frame with the focused widget in the AccessKit tree. egui keeps
+/// a focus asked for a widget it has not drawn yet (it may come next frame:
+/// a panel that opens, a tree still loading) and reports it as focused, so
+/// a screen reader's AccessKit got a tree whose focus is missing — and
+/// panicked (in the tests too, now and then). Until the widget is drawn, a
+/// bare node holds its place.
+pub fn keep_focus_in_accesskit_tree(ctx: &eframe::egui::Context) {
+    if let Some(id) = ctx.memory(|memory| memory.focused()) {
+        // Adds a node only when the widget made none this frame.
+        ctx.accesskit_node_builder(id, |_| ());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    /// Focus asked for a widget not drawn in the frame: AccessKit still
+    /// gets a whole tree (egui_kittest checks it, as a screen reader does).
+    #[test]
+    fn a_focus_ahead_of_its_widget_keeps_the_accesskit_tree_whole() {
+        use eframe::egui;
+        let later = egui::Id::new("drawn-next-frame");
+        let mut frame = 0;
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            frame += 1;
+            ui.label("first");
+            if frame == 2 {
+                ui.memory_mut(|memory| memory.request_focus(later));
+            }
+            if frame >= 4 {
+                let _ = ui.add(egui::TextEdit::singleline(&mut String::new()).id(later));
+            }
+            super::keep_focus_in_accesskit_tree(ui.ctx());
+        });
+        harness.run_steps(6);
+    }
 
     /// Color literals are only allowed in `design/tokens.rs`, so every
     /// color comes from a theme (CI runs this test).

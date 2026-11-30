@@ -363,8 +363,8 @@ fn stop_while_running_ends_session_and_releases_port() {
     engine.shutdown();
     fake.handle.join().unwrap();
     // Cleanup de porta (T-RUN-DBG-001-04): listener encerrado libera a porta.
-    std::thread::sleep(Duration::from_millis(150));
-    TcpListener::bind(("127.0.0.1", port)).expect("porta liberada após shutdown da engine");
+    phpide_dbgp::wait_port_free(port, Duration::from_secs(10))
+        .expect("porta liberada após shutdown da engine");
 }
 
 #[test]

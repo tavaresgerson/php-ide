@@ -110,6 +110,10 @@ pub struct RunDebugState {
     pub new_watch: String,
     /// Quantos bytes do output de cada sessão de teste já foram parseados.
     test_seen: HashMap<SessionId, usize>,
+    /// Port of the DBGp listener: `PHPIDE_DBGP_PORT` or 9003. A test sets
+    /// its own here; changing the environment would move the debugger of
+    /// every app running in the same process.
+    pub port: u16,
 }
 
 impl Default for RunDebugState {
@@ -146,6 +150,7 @@ impl Default for RunDebugState {
             breakpoints_dialog: None,
             new_watch: String::new(),
             test_seen: HashMap::new(),
+            port: Self::configured_port(),
         }
     }
 }
@@ -191,8 +196,13 @@ impl RunDebugState {
         self.bp_store.lock().unwrap().toggle_line(path, line as u32)
     }
 
-    /// Porta do listener DBGp (configurável por ambiente).
-    pub fn debug_port() -> u16 {
+    /// Port of the DBGp listener.
+    pub fn debug_port(&self) -> u16 {
+        self.port
+    }
+
+    /// The port asked by the environment, or the default.
+    fn configured_port() -> u16 {
         std::env::var("PHPIDE_DBGP_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -232,7 +242,7 @@ impl RunDebugState {
         if self.status.is_active() {
             return Err("a debug session is already active".to_string());
         }
-        let port = Self::debug_port();
+        let port = self.port;
         let mut built = build_command(&config, root, ctx)
             .map_err(|e| format!("{} — {}", e.message, e.action))?;
         // XDEBUG_CONFIG: mescla com o valor existente sem apagar chaves do

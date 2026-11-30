@@ -342,7 +342,9 @@ fn phpantom_is_restarted_after_a_crash() {
         .status
         .lock()
         .unwrap() = phpide_lsp::LspStatus::Failed("killed".into());
-    h.run_steps(2);
+    // One frame: the crash is seen and the restart planned. A second could
+    // come after the 1 s wait on a busy machine, and find it restarted.
+    h.run_steps(1);
     assert!(
         h.state().ws.message.contains("restarting it in 1 s"),
         "{}",

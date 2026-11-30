@@ -606,9 +606,9 @@ impl PhpIdeApp {
     }
 
     pub(crate) fn poll_watcher(&mut self, ctx: &egui::Context) {
-        if let Some((_, rx)) = &self.watcher {
+        if let Some(watcher) = &self.watcher {
             let mut any = false;
-            while rx.try_recv().is_ok() {
+            while watcher.changes.try_recv().is_ok() {
                 any = true;
             }
             if any {
@@ -900,30 +900,88 @@ fn watched_file(path: &Path) -> bool {
     matches!(name, "composer.json" | "bruno.json") || matches!(extension, "bru" | "yml" | "yaml")
 }
 
-pub(crate) fn start_watcher(
-    root: &Path,
-) -> Option<(notify::RecommendedWatcher, mpsc::Receiver<()>)> {
+/// Watches the project for changes made outside the IDE.
+pub(crate) struct ProjectWatcher {
+    _watcher: Box<dyn notify::Watcher + Send>,
+    /// One message per batch of relevant changes.
+    pub(crate) changes: mpsc::Receiver<()>,
+    /// The system's watcher was refused: the project is polled instead.
+    pub(crate) polling: bool,
+}
+
+/// How often the fallback watcher looks at the project.
+const POLL_EVERY: Duration = Duration::from_secs(2);
+
+/// The system's watcher (inotify), or polling when the system refuses it:
+/// the user's inotify instances (128 by default on Linux) can all be taken
+/// by other programs, and the IDE then noticed no change made outside it.
+pub(crate) fn start_watcher(root: &Path) -> Option<ProjectWatcher> {
+    start_watcher_with(root, true)
+}
+
+fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
     let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res {
-            // Reading a file is not a change (and the IDE's own reads would
-            // otherwise trigger endless reloads); Git's metadata is not
-            // project content. composer.json and the files of HTTP
-            // collections (.bru, YAML, bruno.json) count: a change to them
-            // alone has to reach the Composer discovery and the HTTP Client.
-            if matches!(event.kind, notify::EventKind::Access(_)) {
-                return;
-            }
-            let relevant = event.paths.iter().any(|p| {
-                !p.components().any(|c| c.as_os_str() == ".git")
-                    && (p.is_dir() || phpide_php::Php::is_php_file(p) || watched_file(p))
-            });
-            if relevant {
-                let _ = tx.send(());
+    let handler = |tx: mpsc::Sender<()>| {
+        move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res {
+                // Reading a file is not a change (and the IDE's own reads
+                // would otherwise trigger endless reloads); Git's metadata is
+                // not project content. composer.json and the files of HTTP
+                // collections (.bru, YAML, bruno.json) count: a change to
+                // them alone has to reach the Composer discovery and the
+                // HTTP Client.
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    return;
+                }
+                let relevant = event.paths.iter().any(|p| {
+                    !p.components().any(|c| c.as_os_str() == ".git")
+                        && (p.is_dir() || phpide_php::Php::is_php_file(p) || watched_file(p))
+                });
+                if relevant {
+                    let _ = tx.send(());
+                }
             }
         }
-    })
-    .ok()?;
+    };
+    if native {
+        let system = notify::recommended_watcher(handler(tx.clone())).and_then(|mut watcher| {
+            watcher.watch(root, notify::RecursiveMode::Recursive)?;
+            Ok(watcher)
+        });
+        if let Ok(watcher) = system {
+            return Some(ProjectWatcher {
+                _watcher: Box::new(watcher),
+                changes: rx,
+                polling: false,
+            });
+        }
+    }
+    let config = notify::Config::default().with_poll_interval(POLL_EVERY);
+    let mut watcher = notify::PollWatcher::new(handler(tx), config).ok()?;
     watcher.watch(root, notify::RecursiveMode::Recursive).ok()?;
-    Some((watcher, rx))
+    Some(ProjectWatcher {
+        _watcher: Box::new(watcher),
+        changes: rx,
+        polling: true,
+    })
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+
+    /// With the system's watcher refused, a change still arrives, by
+    /// polling.
+    #[test]
+    fn a_refused_system_watcher_falls_back_to_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let watcher = start_watcher_with(dir.path(), false).expect("a watcher");
+        assert!(watcher.polling);
+        std::fs::write(dir.path().join("src/New.php"), "<?php\n").unwrap();
+        watcher
+            .changes
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the change, by polling");
+    }
 }

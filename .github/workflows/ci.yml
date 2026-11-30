@@ -15,7 +15,7 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -24,14 +24,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy (frozen features)
         run: cargo clippy --workspace --all-targets --locked --features phpide-ui/experimental -- -D warnings
+      # Every icon is the Tabler icon its manifest entry names, from the
+      # manifest's version: no hand-edited or mixed-version file.
+      - name: Icons match the Tabler version in the manifest
+        run: bash scripts/update-icons.sh --check
 
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: PHP, Xdebug and Composer for the real-tool tests
@@ -83,7 +87,7 @@ jobs:
           cargo test -p phpide-ui --locked -- --ignored screenshots || true
       - name: Upload snapshot diffs and screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: snapshots
           path: target/snapshots/
@@ -98,7 +102,7 @@ jobs:
     # missing: this job fails if any did. `package` waits for it.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: OpenSSH (tunnel tests run their own sshd)
@@ -144,13 +148,28 @@ jobs:
             exit 1
           fi
 
+  # The TLS bridge of Redis and MongoDB listens on a 127.0.0.1 port on
+  # Windows instead of a Unix socket (L-05): its tests run there for real
+  # (the Linux suite runs the same port path, next to the socket).
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: TLS bridge on Windows
+        shell: bash
+        run: |
+          cargo test -p phpide-db --locked --lib nosql::tls_bridge 2>&1 | tee windows.log \
+            || { bash scripts/ci-test-failures.sh windows.log; exit 1; }
+
   package:
-    needs: [lint, test, database]
+    needs: [lint, test, database, windows]
     runs-on: ubuntu-22.04 # oldest supported glibc for the binary
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0 # the tags, for scripts/release-version.sh
       - uses: dtolnay/rust-toolchain@stable
@@ -191,7 +210,7 @@ jobs:
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$PWD/appimagetool" bash scripts/package-appimage.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: linux-packages
           path: |
@@ -206,7 +225,7 @@ jobs:
     needs: [lint, test]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0 # the tags, for scripts/release-version.sh
       - name: Version
@@ -233,7 +252,7 @@ jobs:
           # from Flathub when it is missing.
           flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
             repo "PHP_IDE-$PHPIDE_VERSION-x86_64.flatpak" io.github.tavaresgerson.PhpIde
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: flatpak
           path: PHP_IDE-*.flatpak
@@ -252,11 +271,11 @@ jobs:
     concurrency:
       group: nightly-release
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: linux-packages
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: flatpak
           path: dist
@@ -301,7 +320,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Text from the tag's message
         run: |
           # checkout leaves a lightweight copy of an annotated tag: fetch it as is.
@@ -309,17 +328,17 @@ jobs:
           title="$(git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents:subject)')"
           echo "TITLE=${title:-$GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents:body)' > "$RUNNER_TEMP/notes.md"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: linux-packages
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: flatpak
           path: dist
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: ${{ env.TITLE }}
           body_path: ${{ runner.temp }}/notes.md

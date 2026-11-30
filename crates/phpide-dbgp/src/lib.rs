@@ -27,7 +27,8 @@ pub mod session;
 pub use breakpoint::{Breakpoint, BreakpointKind, BreakpointStatus, BreakpointStore, SyncEvent};
 pub use engine::{DebugEngine, EngineCommand, EngineEvent, SessionEnd};
 pub use listener::{
-    parse_init, xdebug_env, AcceptOutcome, DebugListener, InitInfo, ListenerConfig, DEFAULT_IDE_KEY,
+    parse_init, wait_port_free, xdebug_env, AcceptOutcome, DebugListener, InitInfo, ListenerConfig,
+    DEFAULT_IDE_KEY,
 };
 pub use mapping::{ConnectionMatch, PathMappings};
 pub use proto::{

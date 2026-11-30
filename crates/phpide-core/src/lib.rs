@@ -1072,7 +1072,9 @@ mod tests {
 
     #[test]
     fn preview_tab_is_reused_until_edited() {
-        let dir = std::env::temp_dir().join(format!("phpide-tabs-{}", std::process::id()));
+        // A folder of its own: the tests of this file run in parallel, and
+        // one sharing it removed b.php under this one.
+        let dir = std::env::temp_dir().join(format!("phpide-tabs-preview-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.php"), "<?php // a").unwrap();
@@ -1130,7 +1132,7 @@ mod tests {
 
     #[test]
     fn tabs_open_next_to_the_active_one_and_the_oldest_closes_first() {
-        let root = std::env::temp_dir().join(format!("phpide-tabs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("phpide-tabs-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         for name in ["a", "b", "c", "d"] {

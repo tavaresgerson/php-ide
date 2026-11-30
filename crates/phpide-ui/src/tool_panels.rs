@@ -81,20 +81,19 @@ fn services(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         (
             "Xdebug Listener",
             if app.debug_listen {
-                format!(
-                    "Listening on port {}",
-                    crate::run_debug::RunDebugState::debug_port()
-                )
+                format!("Listening on port {}", app.rd.debug_port())
             } else {
                 "Stopped".to_string()
             },
         ),
         (
             "File Watcher",
-            if app.watcher.is_some() {
-                "Watching project"
-            } else {
-                "Stopped"
+            match &app.watcher {
+                Some(watcher) if watcher.polling => {
+                    "Polling the project (the system's file watcher was refused)"
+                }
+                Some(_) => "Watching project",
+                None => "Stopped",
             }
             .to_string(),
         ),

@@ -368,7 +368,9 @@ fn real_servers_on_laravel_fixture() {
     let slow = |h: &mut Harness<'static, PhpIdeApp>,
                 what: &str,
                 done: &dyn Fn(&Harness<'static, PhpIdeApp>) -> bool| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // A real server shares the machine with the rest of the suite: on a
+        // busy one a rename of the whole project took over 30 s.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
         while !done(h) {
             h.step();
             assert!(std::time::Instant::now() < deadline, "timed out: {what}");

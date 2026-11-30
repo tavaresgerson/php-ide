@@ -338,7 +338,7 @@ impl PhpIdeApp {
                     self.tw.set_visible(ToolWindow::Debug, true);
                     self.ws.message = format!(
                         "Debug: waiting for Xdebug on 127.0.0.1:{} (IDE key phpide)",
-                        crate::run_debug::RunDebugState::debug_port()
+                        self.rd.debug_port()
                     );
                 }
                 Err(e) => self.ws.message = e,
