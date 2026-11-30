@@ -23,6 +23,15 @@ use phpide_run::php_script::{build_command, BuildContext};
 use phpide_run::phpunit::{TeamCityParser, TestTree};
 use phpide_run::session::SessionId;
 
+/// Runs whose output is TeamCity messages (a test tree): PHPUnit and HTTP
+/// collection runs.
+pub fn is_test_run(kind: &RunKind) -> bool {
+    matches!(
+        kind,
+        RunKind::PhpUnit { .. } | RunKind::HttpCollection { .. }
+    )
+}
+
 /// Estado de debug da IDE (status da sessão DBGp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugStatus {
@@ -283,7 +292,7 @@ impl RunDebugState {
             let Some(session) = self.manager.session(id) else {
                 continue;
             };
-            if !matches!(session.config.kind, RunKind::PhpUnit { .. }) {
+            if !is_test_run(&session.config.kind) {
                 continue;
             }
             let output_len = session.output().len();

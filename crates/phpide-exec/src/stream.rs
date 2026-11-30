@@ -10,7 +10,8 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::Child;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,9 +36,93 @@ pub enum StreamEvent {
 /// e alcança descendentes (grupo de processos, Unix).
 pub struct StreamingChild {
     rx: Receiver<StreamEvent>,
-    child: Arc<Mutex<Child>>,
+    source: Source,
     /// Descrição segura para exibição: programa + args (nunca env).
     pub description: String,
+}
+
+/// What produces the events: a process, or a task in a thread of the IDE
+/// (the HTTP Client's collection runs, Phase 20).
+enum Source {
+    Process(Arc<Mutex<Child>>),
+    Task(Arc<TaskState>),
+}
+
+#[derive(Default)]
+struct TaskState {
+    cancelled: AtomicBool,
+    done: AtomicBool,
+    on_cancel: Mutex<Vec<Box<dyn Fn() + Send>>>,
+}
+
+/// Where a task writes its lines; it asks here whether it was stopped.
+#[derive(Clone)]
+pub struct TaskOutput {
+    tx: Sender<StreamEvent>,
+    state: Arc<TaskState>,
+}
+
+impl TaskOutput {
+    /// A line of output (stdout).
+    pub fn line(&self, line: impl Into<String>) {
+        let _ = self.tx.send(StreamEvent::Line(line.into()));
+    }
+
+    /// A line of errors (stderr).
+    pub fn err_line(&self, line: impl Into<String>) {
+        let _ = self.tx.send(StreamEvent::ErrLine(line.into()));
+    }
+
+    /// Stop was asked for: the task should end soon.
+    pub fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Runs `f` when the task is stopped (to interrupt what it waits on);
+    /// at once if it already was.
+    pub fn on_cancel(&self, f: impl Fn() + Send + 'static) {
+        if self.is_cancelled() {
+            f();
+            return;
+        }
+        if let Ok(mut list) = self.state.on_cancel.lock() {
+            list.push(Box::new(f));
+        }
+    }
+}
+
+/// Runs `task` in a thread as if it were a process: its lines are the
+/// output, its return value the exit code (none when stopped).
+pub fn spawn_task(
+    description: impl Into<String>,
+    task: impl FnOnce(&TaskOutput) -> i32 + Send + 'static,
+) -> StreamingChild {
+    let (tx, rx) = channel::<StreamEvent>();
+    let state = Arc::new(TaskState::default());
+    let output = TaskOutput {
+        tx: tx.clone(),
+        state: state.clone(),
+    };
+    let done = state.clone();
+    let failed = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ide-task".into())
+        .spawn(move || {
+            let code = task(&output);
+            done.done.store(true, Ordering::SeqCst);
+            let code = (!done.cancelled.load(Ordering::SeqCst)).then_some(code);
+            let _ = tx.send(StreamEvent::Exit(code));
+        });
+    if let Err(e) = spawned {
+        state.done.store(true, Ordering::SeqCst);
+        let _ = failed.send(StreamEvent::ErrLine(format!("Could not start: {e}")));
+        let _ = failed.send(StreamEvent::Exit(Some(1)));
+    }
+    StreamingChild {
+        rx,
+        source: Source::Task(state),
+        description: description.into(),
+    }
 }
 
 impl StreamingChild {
@@ -52,16 +137,31 @@ impl StreamingChild {
 
     /// `true` enquanto o processo não foi reaped.
     pub fn is_running(&self) -> bool {
-        self.child
-            .lock()
-            .map(|mut c| c.try_wait().ok().flatten().is_none())
-            .unwrap_or(false)
+        match &self.source {
+            Source::Process(child) => child
+                .lock()
+                .map(|mut c| c.try_wait().ok().flatten().is_none())
+                .unwrap_or(false),
+            Source::Task(state) => !state.done.load(Ordering::SeqCst),
+        }
     }
 
     /// Encerra o grupo de processos (Stop — Ctrl+F2 no painel Run).
     pub fn stop(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            kill_process_tree(&mut child, true);
+        match &self.source {
+            Source::Process(child) => {
+                if let Ok(mut child) = child.lock() {
+                    kill_process_tree(&mut child, true);
+                }
+            }
+            Source::Task(state) => {
+                state.cancelled.store(true, Ordering::SeqCst);
+                if let Ok(list) = state.on_cancel.lock() {
+                    for f in list.iter() {
+                        f();
+                    }
+                }
+            }
         }
     }
 }
@@ -127,7 +227,7 @@ pub fn spawn_stream(spec: CommandSpec) -> Result<StreamingChild, IdeError> {
 
     Ok(StreamingChild {
         rx,
-        child,
+        source: Source::Process(child),
         description,
     })
 }
@@ -175,6 +275,58 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(exit, Some(Some(0)));
         assert!(!child.is_running());
+    }
+
+    fn wait_exit(child: &StreamingChild) -> (Vec<String>, Option<Option<i32>>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lines = Vec::new();
+        while Instant::now() < deadline {
+            for ev in child.drain() {
+                match ev {
+                    StreamEvent::Line(l) => lines.push(l),
+                    StreamEvent::ErrLine(l) => lines.push(format!("err:{l}")),
+                    StreamEvent::Exit(c) => return (lines, Some(c)),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (lines, None)
+    }
+
+    #[test]
+    fn tasks_stream_lines_and_stop_like_processes() {
+        let child = spawn_task("task", |out| {
+            out.line("one");
+            out.err_line("two");
+            3
+        });
+        assert_eq!(
+            wait_exit(&child),
+            (
+                vec!["one".to_string(), "err:two".to_string()],
+                Some(Some(3))
+            )
+        );
+        assert!(!child.is_running());
+
+        let child = spawn_task("long", |out| {
+            let woken = Arc::new(AtomicBool::new(false));
+            let flag = woken.clone();
+            out.on_cancel(move || flag.store(true, Ordering::SeqCst));
+            while !out.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            out.line(if woken.load(Ordering::SeqCst) {
+                "woken"
+            } else {
+                "not woken"
+            });
+            0
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(child.is_running());
+        child.stop();
+        assert_eq!(wait_exit(&child), (vec!["woken".to_string()], Some(None)));
     }
 
     #[test]

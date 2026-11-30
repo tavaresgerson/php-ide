@@ -65,6 +65,7 @@ pub fn kind_label(kind: &RunKind) -> &'static str {
         RunKind::PhpScript { .. } => "PHP Script",
         RunKind::PhpUnit { .. } => "PHPUnit",
         RunKind::ComposerScript { .. } => "Composer Script",
+        RunKind::HttpCollection { .. } => "HTTP Collection",
     }
 }
 
@@ -280,7 +281,7 @@ impl PhpIdeApp {
         self.run_config(config, debug);
     }
 
-    fn add_temporary(&mut self, config: RunConfig) {
+    pub(crate) fn add_temporary(&mut self, config: RunConfig) {
         self.rd.temporary.retain(|c| c.id != config.id);
         if !self.rd.configs.iter().any(|c| c.id == config.id) {
             self.rd.temporary.push(config.clone());
@@ -306,6 +307,11 @@ impl PhpIdeApp {
     /// Runs (or debugs) a configuration in the Run (Debug) tool window.
     pub(crate) fn run_config(&mut self, mut config: RunConfig, debug: bool) {
         self.save_all_quietly();
+        // HTTP collections run in the IDE (no PHP), and have nothing to debug.
+        if matches!(config.kind, RunKind::HttpCollection { .. }) {
+            self.run_http_collection(config);
+            return;
+        }
         let php = match crate::exec::resolve_php(&self.settings) {
             Ok(program) => program,
             Err(e) => {
@@ -404,6 +410,20 @@ impl PhpIdeApp {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
+        let collections: Vec<HttpCollectionChoice> = self
+            .http
+            .collections
+            .iter()
+            .map(|c| HttpCollectionChoice {
+                path: c
+                    .root
+                    .strip_prefix(&root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| c.root.clone()),
+                name: c.name.clone(),
+                environments: c.environments.iter().map(|(n, _)| n.clone()).collect(),
+            })
+            .collect();
         let p = crate::design::current(ctx).palette;
         let mut close = false;
         let mut apply = false;
@@ -480,6 +500,7 @@ impl PhpIdeApp {
                                         ("PHP Script", "php"),
                                         ("PHPUnit", "phpunit"),
                                         ("Composer Script", "composer"),
+                                        ("HTTP Collection", "http"),
                                     ] {
                                         let kind = new_kind(which);
                                         if ListRow::new(label)
@@ -499,6 +520,14 @@ impl PhpIdeApp {
                                                 *script = composer_scripts
                                                     .first()
                                                     .cloned()
+                                                    .unwrap_or_default();
+                                            }
+                                            if let RunKind::HttpCollection { collection, .. } =
+                                                &mut config.kind
+                                            {
+                                                *collection = collections
+                                                    .first()
+                                                    .map(|c| c.path.clone())
                                                     .unwrap_or_default();
                                             }
                                             dialog.configs.push(config);
@@ -533,7 +562,12 @@ impl PhpIdeApp {
                                 ui.set_width(540.0);
                                 match dialog.selected {
                                     Some(at) => {
-                                        config_form(ui, &mut dialog.configs[at], &composer_scripts);
+                                        config_form(
+                                            ui,
+                                            &mut dialog.configs[at],
+                                            &composer_scripts,
+                                            &collections,
+                                        );
                                         let issues = dialog.configs[at].validate(&root);
                                         for issue in issues {
                                             let color = match issue.severity {
@@ -601,6 +635,14 @@ fn new_kind(which: &str) -> RunKind {
         "composer" => RunKind::ComposerScript {
             script: String::new(),
         },
+        "http" => RunKind::HttpCollection {
+            collection: PathBuf::new(),
+            folder: None,
+            environment: None,
+            delay_ms: 0,
+            bail: false,
+            requests: Vec::new(),
+        },
         _ => RunKind::PhpScript {
             file: PathBuf::new(),
             args: Vec::new(),
@@ -615,7 +657,16 @@ pub fn kind_icon(kind: &RunKind) -> phpide_icons::IconId {
         RunKind::PhpScript { .. } => phpide_icons::IconId::FilePhp,
         RunKind::PhpUnit { .. } => phpide_icons::IconId::Test,
         RunKind::ComposerScript { .. } => phpide_icons::IconId::Package,
+        RunKind::HttpCollection { .. } => phpide_icons::IconId::HttpCollection,
     }
+}
+
+/// A collection the HTTP Collection form offers.
+pub(crate) struct HttpCollectionChoice {
+    /// Relative to the project.
+    pub path: PathBuf,
+    pub name: String,
+    pub environments: Vec<String>,
 }
 
 /// One labelled text field bound to a string.
@@ -642,7 +693,12 @@ fn path_field(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, hint:
     }
 }
 
-fn config_form(ui: &mut egui::Ui, config: &mut RunConfig, composer_scripts: &[String]) {
+fn config_form(
+    ui: &mut egui::Ui,
+    config: &mut RunConfig,
+    composer_scripts: &[String],
+    collections: &[HttpCollectionChoice],
+) {
     ui.spacing_mut().item_spacing.y = 6.0;
     field(
         ui,
@@ -783,6 +839,99 @@ fn config_form(ui: &mut egui::Ui, config: &mut RunConfig, composer_scripts: &[St
                 *script = composer_scripts[which.min(composer_scripts.len() - 1)].clone();
             }
         }
+        RunKind::HttpCollection {
+            collection,
+            folder,
+            environment,
+            delay_ms,
+            bail,
+            requests,
+        } => {
+            if collections.is_empty() {
+                let mut text = collection.display().to_string();
+                if field(
+                    ui,
+                    "Collection",
+                    &mut text,
+                    "http/api",
+                    "rc-http-collection",
+                ) {
+                    *collection = PathBuf::from(text.trim());
+                }
+            } else {
+                let mut which = collections
+                    .iter()
+                    .position(|c| &c.path == collection)
+                    .unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([150.0, 20.0], egui::Label::new("Collection"));
+                    let options: Vec<String> = collections
+                        .iter()
+                        .map(|c| format!("{} ({})", c.name, c.path.display()))
+                        .collect();
+                    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                    Select::new("rc-http-collection", &mut which, &options)
+                        .width(300.0)
+                        .show(ui);
+                });
+                let chosen = &collections[which.min(collections.len() - 1)];
+                if &chosen.path != collection {
+                    *collection = chosen.path.clone();
+                    *environment = None;
+                }
+            }
+            path_field(
+                ui,
+                "Folder",
+                folder,
+                "the whole collection",
+                "rc-http-folder",
+            );
+            let envs: Vec<String> = collections
+                .iter()
+                .find(|c| &c.path == collection)
+                .map(|c| c.environments.clone())
+                .unwrap_or_default();
+            let mut labels: Vec<&str> = vec!["No Environment"];
+            labels.extend(envs.iter().map(String::as_str));
+            let mut which = environment
+                .as_ref()
+                .and_then(|e| envs.iter().position(|n| n == e))
+                .map_or(0, |i| i + 1);
+            ui.horizontal(|ui| {
+                ui.add_sized([150.0, 20.0], egui::Label::new("Environment"));
+                Select::new("rc-http-env", &mut which, &labels)
+                    .width(240.0)
+                    .show(ui);
+            });
+            *environment = envs.get(which.wrapping_sub(1)).cloned();
+            let mut delay = if *delay_ms > 0 {
+                delay_ms.to_string()
+            } else {
+                String::new()
+            };
+            if field(ui, "Delay (ms)", &mut delay, "0", "rc-http-delay") {
+                *delay_ms = delay.trim().parse().unwrap_or(0);
+            }
+            Checkbox::new(bail, "Stop at the first failed request").show(ui);
+            if !requests.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.weak(format!("Only {} request(s) that failed", requests.len()));
+                    if Button::new("Run All").show(ui).clicked() {
+                        requests.clear();
+                    }
+                });
+            }
+        }
+    }
+    if matches!(config.kind, RunKind::HttpCollection { .. }) {
+        ui.separator();
+        Checkbox::new(
+            &mut config.allow_multiple_instances,
+            "Allow multiple instances",
+        )
+        .show(ui);
+        return;
     }
     ui.separator();
     path_field(

@@ -1,7 +1,8 @@
 //! The response of a request tab (19.6): status, time and size; the body
 //! pretty-printed (JSON, XML, HTML) with search, raw, as a JSON tree that
-//! folds, or an image; the headers; the cookies; and the timeline (what
-//! was sent, the time of each stage, redirects).
+//! folds, or an image; the headers; the cookies; the assertions, tests,
+//! script errors and console of the request's scripts (Phase 20); and the
+//! timeline (what was sent, the time of each stage, redirects).
 
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use phpide_http::json::Json;
 use phpide_icons::IconId;
 
 use super::request_view::ViewAction;
-use super::tabs::{BodyKind, BodyView, Exchange, Outcome, RequestTab, ResponseSection};
+use super::tabs::{BodyKind, BodyView, Exchange, Outcome, RequestTab, ResponseSection, Results};
 use crate::design::components::{
     Button, ButtonKind, EmptyState, IconButton, Spinner, TextInput, TreeRow,
 };
@@ -88,6 +89,10 @@ pub(crate) fn show(
                         .selectable(true),
                 );
             });
+            if !tab.results.is_empty() {
+                ui.add_space(space::S3);
+                results(ui, tab.id, &tab.results);
+            }
         }
         Some(Outcome::Done(exchange)) => {
             let exchange: &mut Exchange = exchange;
@@ -110,16 +115,41 @@ pub(crate) fn show(
             });
             ui.add_space(space::S2);
             let cookies_set = r.set_cookies().count();
+            let has_results = !tab.results.is_empty();
+            if !has_results && tab.response_section == ResponseSection::Tests {
+                tab.response_section = ResponseSection::Body;
+            }
             ui.horizontal(|ui| {
+                let (passed, total) = tab.results.score();
+                let tests = if total > 0 {
+                    format!("Tests {passed}/{total}")
+                } else {
+                    "Tests".to_string()
+                };
+                let tone = if tab.results.failed() {
+                    p.error
+                } else {
+                    p.success
+                };
                 for (section, label) in [
-                    (ResponseSection::Body, "Body".to_string()),
+                    (ResponseSection::Body, egui::RichText::new("Body")),
                     (
                         ResponseSection::Headers,
-                        format!("Headers {}", r.headers.len()),
+                        egui::RichText::new(format!("Headers {}", r.headers.len())),
                     ),
-                    (ResponseSection::Cookies, format!("Cookies {cookies_set}")),
-                    (ResponseSection::Timeline, "Timeline".to_string()),
+                    (
+                        ResponseSection::Cookies,
+                        egui::RichText::new(format!("Cookies {cookies_set}")),
+                    ),
+                    (
+                        ResponseSection::Tests,
+                        egui::RichText::new(tests).color(tone),
+                    ),
+                    (ResponseSection::Timeline, egui::RichText::new("Timeline")),
                 ] {
+                    if section == ResponseSection::Tests && !has_results {
+                        continue;
+                    }
                     if ui
                         .selectable_label(tab.response_section == section, label)
                         .clicked()
@@ -141,10 +171,80 @@ pub(crate) fn show(
                 ),
                 ResponseSection::Headers => headers(ui, tab.id, &exchange.response.headers),
                 ResponseSection::Cookies => cookies(ui, exchange, jar, actions),
+                ResponseSection::Tests => results(ui, tab.id, &tab.results),
                 ResponseSection::Timeline => timeline(ui, tab.id, exchange),
             }
         }
     }
+}
+
+/// A check (assertion or test) and how it went.
+fn check_row(ui: &mut egui::Ui, passed: bool, name: &str, error: Option<&str>) {
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.horizontal_wrapped(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        let (icon, color) = if passed {
+            (IconId::Success, p.success)
+        } else {
+            (IconId::Error, p.error)
+        };
+        crate::design::components::paint_icon(ui.painter(), rect, icon, color);
+        ui.add(egui::Label::new(egui::RichText::new(name).monospace()).selectable(true));
+        if let Some(error) = error {
+            ui.add(egui::Label::new(egui::RichText::new(error).color(p.error)).selectable(true));
+        }
+    });
+}
+
+/// The assertions, tests, script errors and console of the last send.
+fn results(ui: &mut egui::Ui, id: u64, results: &Results) {
+    let p = crate::design::current(ui.ctx()).palette;
+    let heading = |ui: &mut egui::Ui, text: &str| {
+        ui.add_space(space::S2);
+        ui.label(
+            egui::RichText::new(text)
+                .size(typography::SMALL)
+                .color(p.text_secondary),
+        );
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("http-results", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if !results.errors.is_empty() {
+                heading(ui, "Script errors");
+                for e in &results.errors {
+                    let message = match e.line {
+                        Some(line) => format!("{} (line {line})", e.message),
+                        None => e.message.clone(),
+                    };
+                    check_row(ui, false, &e.label, Some(&message));
+                }
+            }
+            for (title, list) in [("Assertions", &results.asserts), ("Tests", &results.tests)] {
+                if list.is_empty() {
+                    continue;
+                }
+                heading(ui, title);
+                for c in list {
+                    check_row(ui, c.passed, &c.name, c.error.as_deref());
+                }
+            }
+            if !results.logs.is_empty() {
+                heading(ui, "Console");
+                for line in &results.logs {
+                    let color = match line.level.as_str() {
+                        "error" => p.error,
+                        "warn" => p.warning,
+                        _ => p.text_primary,
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&line.text).monospace().color(color))
+                            .selectable(true),
+                    );
+                }
+            }
+        });
 }
 
 fn body(

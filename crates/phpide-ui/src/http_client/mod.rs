@@ -2,12 +2,15 @@
 //! window — collection › folders › requests, found by a background scan
 //! (D9) — and requests opened in tabs in place of the editor, sent in a
 //! thread each, with environments, secrets kept on this machine (D18),
-//! OAuth 2 tokens, cookies, cURL/Postman import and Copy as cURL/PHP.
+//! OAuth 2 tokens, cookies, cURL/Postman import and Copy as cURL/PHP;
+//! scripts, assertions and tests with each send, and collection and folder
+//! runs in the Run tool window (Phase 20).
 
 pub(crate) mod dialogs;
 mod panel;
 pub(crate) mod request_view;
 mod response_view;
+pub(crate) mod run;
 pub(crate) mod tabs;
 
 pub(crate) use panel::show;
@@ -24,6 +27,7 @@ use eframe::egui::{self, Color32};
 use phpide_http::collection::{Collection, Entry, Format};
 use phpide_http::convert::{self, FormPart};
 use phpide_http::cookies::CookieJar;
+use phpide_http::exec::Session;
 use phpide_http::model::{AuthMode, BodyMode, OAuth2};
 use phpide_http::oauth2::{self, Token};
 use phpide_http::secrets::Secrets;
@@ -94,8 +98,9 @@ pub(crate) struct HttpState {
     pub secrets: Secrets,
     /// Cookies of this session, sent back to matching requests.
     pub cookies: Arc<Mutex<CookieJar>>,
-    /// OAuth 2 tokens of this session, by `oauth2::cache_key`.
-    pub tokens: HashMap<String, Token>,
+    /// What requests and runs share while the IDE is open: runtime
+    /// variables, environment values set by scripts, OAuth 2 tokens.
+    pub session: Arc<Mutex<Session>>,
     /// "Get Token" running: its cache key and result.
     pub token_job: Option<(String, mpsc::Receiver<Result<Token, String>>)>,
     /// Verify TLS certificates (this session).
@@ -124,7 +129,7 @@ impl HttpState {
             environments: HashMap::new(),
             secrets: Secrets::load(root),
             cookies: Arc::new(Mutex::new(CookieJar::default())),
-            tokens: HashMap::new(),
+            session: Arc::new(Mutex::new(Session::default())),
             token_job: None,
             verify_tls: true,
             env_dialog: None,
@@ -171,15 +176,15 @@ impl HttpState {
     /// Takes a finished scan, finished requests and tokens.
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         self.poll_scan(ctx);
-        let (running, tokens) = self.tabs.poll();
-        self.tokens.extend(tokens);
-        if running {
+        if self.tabs.poll() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some((key, rx)) = &self.token_job {
             let message = match rx.try_recv() {
                 Ok(Ok(token)) => {
-                    self.tokens.insert(key.clone(), token);
+                    if let Ok(mut session) = self.session.lock() {
+                        session.tokens.insert(key.clone(), token);
+                    }
                     Some("Got a token".to_string())
                 }
                 Ok(Err(e)) => Some(format!("OAuth 2: {e}")),
@@ -487,7 +492,7 @@ fn setup(app: &PhpIdeApp, index: usize) -> Option<tabs::SendSetup> {
         environment: app.http.environments.get(&collection.root).cloned(),
         secrets: app.http.secrets.clone(),
         cookies: app.http.cookies.clone(),
-        tokens: app.http.tokens.clone(),
+        session: app.http.session.clone(),
         verify_tls: app.http.verify_tls,
         collection,
     })
@@ -545,8 +550,13 @@ pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result
     let mut wire = prepared.wire;
     if let Some(cfg) = &prepared.oauth2 {
         let key = oauth2::cache_key(&setup.collection.root, cfg);
-        if let Some(token) = setup.tokens.get(&key) {
-            oauth2::apply(token, cfg, &mut wire);
+        let token = setup
+            .session
+            .lock()
+            .ok()
+            .and_then(|s| s.tokens.get(&key).cloned());
+        if let Some(token) = token {
+            oauth2::apply(&token, cfg, &mut wire);
         }
     }
     let body = &tab.file.value.body;
@@ -644,7 +654,9 @@ pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
 
 pub(crate) fn clear_token(app: &mut PhpIdeApp, index: usize) {
     if let Ok((key, _)) = oauth_config(app, index) {
-        app.http.tokens.remove(&key);
+        if let Ok(mut session) = app.http.session.lock() {
+            session.tokens.remove(&key);
+        }
     }
 }
 

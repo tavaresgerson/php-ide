@@ -91,6 +91,8 @@ pub(crate) enum Action {
     ImportPostman,
     /// New request from a curl command, in this folder.
     CurlRequest(PathBuf),
+    /// Runs a collection or a folder (Run tool window).
+    Run(PathBuf),
 }
 
 fn push(ui: &mut egui::Ui, actions: &mut Vec<Action>, action: Action) {
@@ -184,6 +186,23 @@ fn toolbar(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         {
             actions.push(Action::Refresh);
         }
+        let runnable = selected
+            .as_deref()
+            .filter(|p| {
+                app.http
+                    .kind_of(p)
+                    .is_some_and(|k| matches!(k, Kind::Collection | Kind::Folder))
+            })
+            .map(Path::to_path_buf);
+        if IconButton::new(IconId::Run, "Run Collection or Folder")
+            .enabled(runnable.is_some())
+            .show(ui)
+            .clicked()
+        {
+            if let Some(path) = runnable {
+                actions.push(Action::Run(path));
+            }
+        }
         for (icon, tooltip, up) in [
             (IconId::ChevronUp, "Move Up", true),
             (IconId::ChevronDown, "Move Down", false),
@@ -231,6 +250,15 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
             }
         }
         Kind::Collection | Kind::Folder => {
+            let run = if row.kind == Kind::Collection {
+                "Run Collection"
+            } else {
+                "Run Folder"
+            };
+            if menu_item(ui, Some(IconId::Run), run, "", true).clicked() {
+                push(ui, actions, Action::Run(path.clone()));
+            }
+            menu_separator(ui);
             if menu_item(ui, Some(IconId::HttpRequest), "New Request…", "", true).clicked() {
                 push(
                     ui,
@@ -907,6 +935,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
                 super::dialogs::ImportKind::Postman,
             ));
         }
+        Action::Run(path) => super::run::run_path(app, &path),
         Action::CurlRequest(parent) => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
                 super::dialogs::ImportKind::Curl(parent),

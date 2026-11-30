@@ -88,6 +88,28 @@ pub enum RunKind {
         #[serde(default)]
         coverage: bool,
     },
+    /// HTTP Client (Phase 20): the requests of a Bruno collection or of one
+    /// of its folders, with their scripts, assertions and tests.
+    HttpCollection {
+        /// The collection's folder (relative to the project or absolute).
+        collection: PathBuf,
+        /// A folder of the collection (relative to it); `None` = all of it.
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        /// The environment by name; `None` = no environment.
+        #[serde(default)]
+        environment: Option<String>,
+        /// Milliseconds between requests.
+        #[serde(default)]
+        delay_ms: u64,
+        /// Stop at the first request that fails.
+        #[serde(default)]
+        bail: bool,
+        /// Only these requests (relative to the collection), as Rerun
+        /// Failed runs them; empty = every request.
+        #[serde(default)]
+        requests: Vec<PathBuf>,
+    },
 }
 
 /// Escopo de execução de testes (RUN-TST-001-01).
@@ -283,6 +305,30 @@ impl RunConfig {
                 }
                 _ => {}
             },
+            RunKind::HttpCollection {
+                collection, folder, ..
+            } => {
+                let abs = if collection.is_absolute() {
+                    collection.clone()
+                } else {
+                    root.join(collection)
+                };
+                let is_collection =
+                    abs.join("opencollection.yml").is_file() || abs.join("bruno.json").is_file();
+                if collection.as_os_str().is_empty() || !is_collection {
+                    issues.push(ValidationIssue::error(
+                        "http_collection.collection",
+                        format!("no HTTP collection in {}", abs.display()),
+                    ));
+                } else if let Some(folder) = folder {
+                    if !abs.join(folder).is_dir() {
+                        issues.push(ValidationIssue::error(
+                            "http_collection.folder",
+                            format!("folder not found: {}", abs.join(folder).display()),
+                        ));
+                    }
+                }
+            }
         }
         issues
     }

@@ -1,8 +1,8 @@
 //! The request tab (19.3): method, URL with its variables highlighted (and
 //! their values on hover), Send/Cancel, the environment, and the sections
 //! — query and path parameters, body, headers, auth (inherited, Basic,
-//! Bearer, API Key, OAuth 2), variables, settings and docs. The response
-//! is on the right (`response_view`).
+//! Bearer, API Key, OAuth 2), variables, scripts, assertions, tests,
+//! settings and docs. The response is on the right (`response_view`).
 
 use eframe::egui::{self, Modifiers};
 use phpide_http::convert;
@@ -32,6 +32,7 @@ pub(crate) enum ViewAction {
     Reveal,
     SaveResponse,
     ClearCookies,
+    ClearRuntime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,7 +381,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .unwrap_or_default();
     let secrets = app.http.secrets.clone();
     let verify_tls = &mut app.http.verify_tls;
-    let tokens = app.http.tokens.clone();
+    let session = app.http.session.clone();
+    let tokens = session.lock().map(|s| s.tokens.clone()).unwrap_or_default();
     let root = collection.as_ref().map(|c| c.root.clone());
     let jar: Vec<phpide_http::cookies::Cookie> = app
         .http
@@ -393,8 +395,15 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let vars = match &collection {
         Some(c) => {
             let request = tab.file.value.clone();
-            tab.context(c, environment.as_deref(), &secrets)
-                .vars(&request)
+            let mut ctx = tab.context(c, environment.as_deref(), &secrets).clone();
+            if let Ok(session) = session.lock() {
+                session.apply(
+                    &mut ctx,
+                    &c.root,
+                    environment.as_deref().unwrap_or_default(),
+                );
+            }
+            ctx.vars(&request)
         }
         None => Vars::new(),
     };
@@ -586,8 +595,22 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             tab.file.value.headers.iter().filter(|h| h.enabled).count()
                         }
                         Section::Vars => {
-                            tab.file.value.vars_req.iter().filter(|v| v.enabled).count()
+                            let r = &tab.file.value;
+                            r.vars_req.iter().filter(|v| v.enabled).count()
+                                + r.vars_res.iter().filter(|v| v.enabled).count()
                         }
+                        Section::Script => [&tab.file.value.script_req, &tab.file.value.script_res]
+                            .iter()
+                            .filter(|s| !s.trim().is_empty())
+                            .count(),
+                        Section::Assert => tab
+                            .file
+                            .value
+                            .assertions
+                            .iter()
+                            .filter(|a| a.enabled)
+                            .count(),
+                        Section::Tests => tab.file.value.tests.matches("test(").count(),
                         _ => 0,
                     };
                     let text = if count > 0 {
@@ -625,7 +648,10 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                         fetching_token,
                         &mut actions,
                     ),
-                    Section::Vars => variables(ui, tab, &vars),
+                    Section::Vars => variables(ui, tab, &vars, &mut actions),
+                    Section::Script => scripts(ui, tab),
+                    Section::Assert => assertions(ui, tab),
+                    Section::Tests => tests(ui, tab),
                     Section::Settings => settings(ui, tab, verify_tls),
                     Section::Docs => {
                         label(ui, "Documentation (Markdown) kept in the request file");
@@ -1104,14 +1130,9 @@ fn auth(
     }
 }
 
-fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars) {
-    let id = tab.id;
-    let p = crate::design::current(ui.ctx()).palette;
-    label(ui, "Request variables (before the request)");
-    let mut rows: Vec<KeyValue> = tab
-        .file
-        .value
-        .vars_req
+/// A table of `vars` (name, value, enabled) edited as key/value rows.
+fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Variable>, what: &str) {
+    let mut rows: Vec<KeyValue> = vars
         .iter()
         .map(|v| KeyValue {
             name: v.name.clone(),
@@ -1120,9 +1141,9 @@ fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars) {
             ..KeyValue::default()
         })
         .collect();
-    if kv_table(ui, (id, "vars"), &mut rows, "variable", false) {
-        let old = std::mem::take(&mut tab.file.value.vars_req);
-        tab.file.value.vars_req = rows
+    if kv_table(ui, id, &mut rows, what, false) {
+        let old = std::mem::take(vars);
+        *vars = rows
             .into_iter()
             .enumerate()
             .map(|(i, kv)| {
@@ -1134,8 +1155,170 @@ fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars) {
             })
             .collect();
     }
+}
+
+/// What scripts can use, under the script editors.
+fn script_help(ui: &mut egui::Ui) {
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.add_space(space::S2);
+    ui.label(
+        egui::RichText::new(
+            "Bruno's script API: req, res, bru (getVar/setVar, getEnvVar/setEnvVar, runner…), test, expect (Chai), assert and console. Node.js modules (require) are not available.",
+        )
+        .size(typography::SMALL)
+        .color(p.text_muted),
+    );
+}
+
+fn scripts(ui: &mut egui::Ui, tab: &mut RequestTab) {
+    let id = tab.id;
+    label(
+        ui,
+        "Pre-request — before the request is sent; req changes it",
+    );
+    code_area(
+        ui,
+        &mut tab.file.value.script_req,
+        ("http-script-req", id),
+        "Pre-request script",
+        9,
+    );
+    ui.add_space(space::S4);
+    label(ui, "Post-response — after the response (res)");
+    code_area(
+        ui,
+        &mut tab.file.value.script_res,
+        ("http-script-res", id),
+        "Post-response script",
+        9,
+    );
+    script_help(ui);
+}
+
+fn tests(ui: &mut egui::Ui, tab: &mut RequestTab) {
+    let id = tab.id;
+    label(
+        ui,
+        "Tests — test(name, fn) with expect, after the assertions",
+    );
+    code_area(
+        ui,
+        &mut tab.file.value.tests,
+        ("http-tests", id),
+        "Tests",
+        16,
+    );
+    script_help(ui);
+}
+
+/// Bruno's declarative assertions: expression, operator, value.
+fn assertions(ui: &mut egui::Ui, tab: &mut RequestTab) {
+    let id = tab.id;
+    label(
+        ui,
+        "Assertions on the response: res.status, res.body.id, res('items[0].sku'), res.headers['content-type']…",
+    );
+    let width = ui.available_width();
+    let expr_w = (width * 0.38).clamp(140.0, 340.0);
+    let op_w = 130.0;
+    let value_w = (width - expr_w - op_w - 90.0).max(100.0);
+    let mut remove = None;
+    let list = &mut tab.file.value.assertions;
+    for (i, a) in list.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            tick(ui, &mut a.enabled, &format!("Enable assertion {}", i + 1));
+            TextInput::new(&mut a.expression)
+                .label(format!("Assertion {} expression", i + 1))
+                .hint("res.status")
+                .id(row_ids(("http-assert", id), i).0)
+                .width(expr_w)
+                .show(ui);
+            let (op, mut value) = {
+                let (op, value) = a.operator();
+                (op.to_string(), value.unwrap_or_default().to_string())
+            };
+            let mut index = ASSERT_OPERATORS.iter().position(|o| *o == op).unwrap_or(0);
+            let response = Select::new(("http-assert-op", id, i), &mut index, &ASSERT_OPERATORS)
+                .width(op_w)
+                .show(ui);
+            name(ui, &response, format!("Assertion {} operator", i + 1));
+            let mut changed = response.changed();
+            let operator = ASSERT_OPERATORS[index];
+            if UNARY_ASSERT_OPERATORS.contains(&operator) {
+                ui.add_space(value_w + ui.spacing().item_spacing.x);
+            } else {
+                changed |= TextInput::new(&mut value)
+                    .label(format!("Assertion {} value", i + 1))
+                    .hint("200")
+                    .id(row_ids(("http-assert", id), i).1)
+                    .width(value_w)
+                    .show(ui)
+                    .changed();
+            }
+            if changed {
+                a.value = Assertion::compose(operator, Some(&value))
+                    .trim_end()
+                    .to_string();
+            }
+            if IconButton::new(IconId::Trash, format!("Remove assertion {}", i + 1))
+                .show(ui)
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+    ui.add_space(space::S2);
+    if Button::new("Add Assertion")
+        .icon(IconId::Plus)
+        .kind(ButtonKind::Secondary)
+        .show(ui)
+        .clicked()
+    {
+        list.push(Assertion {
+            expression: "res.status".into(),
+            value: "eq 200".into(),
+            enabled: true,
+            ..Assertion::default()
+        });
+    }
+}
+
+fn variables(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<ViewAction>) {
+    let id = tab.id;
+    let p = crate::design::current(ui.ctx()).palette;
+    label(ui, "Request variables (before the request)");
+    var_table(ui, (id, "vars"), &mut tab.file.value.vars_req, "variable");
+    ui.add_space(space::S4);
+    label(
+        ui,
+        "Post-response variables (expressions on res, set as runtime variables after the response)",
+    );
+    var_table(
+        ui,
+        (id, "vars-res"),
+        &mut tab.file.value.vars_res,
+        "post-response variable",
+    );
     ui.add_space(space::S5);
-    label(ui, "Variables in force (by precedence)");
+    ui.horizontal(|ui| {
+        label(ui, "Variables in force (by precedence)");
+        let runtime = vars
+            .all()
+            .iter()
+            .any(|(_, _, scope)| *scope == phpide_http::vars::Scope::Runtime);
+        if runtime
+            && Button::new("Clear Runtime Variables")
+                .kind(ButtonKind::Ghost)
+                .show(ui)
+                .clicked()
+        {
+            actions.push(ViewAction::ClearRuntime);
+        }
+    });
     egui::Grid::new(("http-vars-grid", id))
         .num_columns(3)
         .spacing([space::S5, space::S2])
@@ -1279,6 +1462,18 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
         ViewAction::ClearCookies => {
             if let Ok(mut jar) = app.http.cookies.lock() {
                 jar.clear();
+            }
+        }
+        ViewAction::ClearRuntime => {
+            let root = app
+                .http
+                .tabs
+                .tabs
+                .get(index)
+                .and_then(|t| app.http.collection_of(&t.path))
+                .map(|c| c.root.clone());
+            if let (Some(root), Ok(mut session)) = (root, app.http.session.lock()) {
+                session.clear_runtime(&root);
             }
         }
     }

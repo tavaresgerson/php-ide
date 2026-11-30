@@ -16,6 +16,9 @@
 //! - [`client`] and [`cookies`]: the HTTP transport.
 //! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in;
 //!   [`json`] formats responses.
+//! - [`script`] and [`exec`]: Bruno's scripts, assertions and tests in
+//!   QuickJS, a request's whole run (scripts, auth, send, checks) and
+//!   [`runner`]'s collection and folder runs.
 //! - [`testing`]: an HTTP server for tests.
 
 pub mod bru;
@@ -24,12 +27,15 @@ pub mod client;
 pub mod collection;
 pub mod convert;
 pub mod cookies;
+pub mod exec;
 pub mod json;
 pub mod model;
 pub mod oauth2;
 pub mod ops;
 pub mod postman;
 pub mod prepare;
+pub mod runner;
+pub mod script;
 pub mod secrets;
 #[doc(hidden)]
 pub mod testing;

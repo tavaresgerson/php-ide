@@ -18,4 +18,4 @@ mod stream;
 
 pub use discover::{discover, ToolInfo, ToolRequest};
 pub use process::{kill_process_tree, run, spawn_job, CommandSpec, Completed};
-pub use stream::{spawn_stream, StreamEvent, StreamingChild};
+pub use stream::{spawn_stream, spawn_task, StreamEvent, StreamingChild, TaskOutput};

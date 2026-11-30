@@ -125,6 +125,46 @@ impl RunManager {
         id
     }
 
+    /// Starts a session for a task of the IDE (Phase 20's HTTP collection
+    /// runs), with the same rules as [`RunManager::start`].
+    pub fn start_task(
+        &mut self,
+        config: RunConfig,
+        description: &str,
+        task: crate::session::TaskStarter,
+    ) -> SessionId {
+        if !config.allow_multiple_instances {
+            if let Some(existing) = self
+                .sessions
+                .iter()
+                .find(|s| s.config.id == config.id && s.state.is_live() && !s.is_stopping())
+            {
+                let id = existing.id;
+                self.log_info(
+                    id,
+                    "start",
+                    "configuration already running — showing its session",
+                );
+                return id;
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.logger.log(
+            Level::Info,
+            Component::Exec,
+            &Correlation::session(id),
+            "run_start",
+            &[(
+                "msg",
+                &redact_text(&format!("{} — {description}", config.name)),
+            )],
+        );
+        self.sessions
+            .push(RunSession::start_task(id, config, description, task));
+        id
+    }
+
     /// Rerun (RUN-001): encerra a sessão e dispara outra com o mesmo spec
     /// e o mesmo plano de artefatos (ex.: Clover de cobertura).
     pub fn rerun(&mut self, id: SessionId) -> Option<SessionId> {
@@ -132,11 +172,15 @@ impl RunManager {
         let spec = session.spec().clone();
         let config = session.config.clone();
         let plan = session.plan.clone();
+        let task = session.task().cloned();
         if session.state.is_live() {
             session.stop();
             session.poll();
         }
         self.log_info(id, "rerun", "running the configuration again");
+        if let Some(task) = task {
+            return Some(self.start_task(config, &spec.program, task));
+        }
         Some(self.start(config, spec, plan))
     }
 
@@ -280,6 +324,57 @@ mod tests {
         let (cfg, spec) = sh_config("s1", "true");
         let third = launch(&mut m, cfg, spec);
         assert_ne!(third, second);
+    }
+
+    #[test]
+    fn tasks_run_stop_and_rerun_like_processes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        let task: crate::session::TaskStarter = Arc::new(move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            phpide_exec::spawn_task("http run", move |out| {
+                out.line(format!("run {n}"));
+                if n == 1 {
+                    while !out.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                0
+            })
+        });
+        let cfg = RunConfig::new(
+            "h1",
+            "API",
+            RunKind::HttpCollection {
+                collection: PathBuf::from("http/api"),
+                folder: None,
+                environment: None,
+                delay_ms: 0,
+                bail: false,
+                requests: vec![],
+            },
+        );
+        let mut m = RunManager::new();
+        let id = m.start_task(cfg.clone(), "http run", task);
+        assert_eq!(
+            m.start_task(cfg, "http run", Arc::new(|| unreachable!())),
+            id
+        );
+        wait_state(&mut m, id, SessionState::Running, Duration::from_secs(5));
+        let again = m.rerun(id).unwrap();
+        wait_state(&mut m, id, SessionState::Stopped, Duration::from_secs(5));
+        wait_state(
+            &mut m,
+            again,
+            SessionState::Finished,
+            Duration::from_secs(5),
+        );
+        assert!(m.session(id).unwrap().output().contains("run 1"));
+        assert!(m.session(again).unwrap().output().contains("run 2"));
+        assert_eq!(m.session(again).unwrap().exit_code, Some(0));
+        assert_eq!(m.session(again).unwrap().command_line(), "http run");
     }
 
     #[test]

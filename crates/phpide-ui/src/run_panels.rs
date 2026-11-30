@@ -115,7 +115,7 @@ fn session_toolbar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let live = session.state.is_live();
     let paused = session.state == SessionState::PausedOutput;
     let pinned = session.pinned;
-    let is_test = matches!(session.config.kind, RunKind::PhpUnit { .. });
+    let is_test = crate::run_debug::is_test_run(&session.config.kind);
     let has_failures = app
         .rd
         .test_trees
@@ -192,6 +192,16 @@ fn rerun_failed(app: &mut PhpIdeApp, id: SessionId) {
     let Some(session) = app.rd.manager.session(id) else {
         return;
     };
+    if matches!(session.config.kind, RunKind::HttpCollection { .. }) {
+        let mut files = Vec::new();
+        collect_failed_files(&tree.roots, &mut files);
+        if let Some(config) =
+            crate::http_client::run::failed_config(&session.config, &app.ws.root, &files)
+        {
+            app.run_config(config, false);
+        }
+        return;
+    }
     let mut names: Vec<String> = Vec::new();
     collect_failed(&tree.roots, &mut names);
     if names.is_empty() {
@@ -216,6 +226,30 @@ fn rerun_failed(app: &mut PhpIdeApp, id: SessionId) {
         runner_options.push(format!("::({})( |$)", alternatives.join("|")));
     }
     app.run_config(config, false);
+}
+
+/// The files of the failed tests (an HTTP run's requests).
+fn collect_failed_files(nodes: &[TestNode], out: &mut Vec<std::path::PathBuf>) {
+    for node in nodes {
+        if node.is_suite {
+            collect_failed_files(&node.children, out);
+        } else if node.status.is_some_and(|s| s.is_failure()) {
+            if let Some((file, _)) = &node.location {
+                if !out.contains(file) {
+                    out.push(file.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Opens a test's location: an HTTP request in its tab, a file at its line.
+fn open_location(app: &mut PhpIdeApp, file: &std::path::Path, line: usize) {
+    if crate::http_client::open_request(app, file) {
+        return;
+    }
+    app.ws.open_file_at(file, line.saturating_sub(1), 0);
+    app.editors.request_focus();
 }
 
 fn collect_failed(nodes: &[TestNode], out: &mut Vec<String>) {
@@ -243,7 +277,7 @@ fn session_content(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         return;
     };
     let p = crate::design::current(ui.ctx()).palette;
-    let is_test = matches!(session.config.kind, RunKind::PhpUnit { .. });
+    let is_test = crate::run_debug::is_test_run(&session.config.kind);
     let state = session.state;
     let exit = session.exit_code;
     let command = session.command_line();
@@ -282,7 +316,13 @@ fn output_view(app: &mut PhpIdeApp, ui: &mut egui::Ui, id: SessionId) {
         return;
     };
     let p = crate::design::current(ui.ctx()).palette;
-    let lines: Vec<String> = session.output().lines().map(String::from).collect();
+    // TeamCity messages make the test tree; the output shows the rest.
+    let lines: Vec<String> = session
+        .output()
+        .lines()
+        .filter(|l| !l.starts_with("##teamcity["))
+        .map(String::from)
+        .collect();
     let font = egui::FontId::monospace(crate::design::tokens::typography::BODY);
     let row_height = ui.ctx().fonts_mut(|f| f.row_height(&font));
     let mut open: Option<(String, usize)> = None;
@@ -491,8 +531,7 @@ fn test_row(app: &mut PhpIdeApp, ui: &mut egui::Ui, node: &TestNode, depth: usiz
     }
     if response.response.double_clicked() {
         if let Some((file, line)) = &node.location {
-            app.ws.open_file_at(file, line.saturating_sub(1), 0);
-            app.editors.request_focus();
+            open_location(app, file, *line);
         }
     }
     if node.is_suite && !collapsed {
@@ -502,8 +541,12 @@ fn test_row(app: &mut PhpIdeApp, ui: &mut egui::Ui, node: &TestNode, depth: usiz
     }
 }
 
-/// `Tests\Unit\UserTest` → `UserTest`.
+/// `Tests\Unit\UserTest` → `UserTest` (names with spaces, as an HTTP
+/// run's checks, stay whole).
 fn short_name(name: &str) -> String {
+    if name.contains(' ') {
+        return name.to_string();
+    }
     name.rsplit('\\').next().unwrap_or(name).to_string()
 }
 
@@ -559,14 +602,17 @@ fn test_details(
             }
         }
     }
+    let mut open_at = None;
     if let Some((file, line)) = &node.location {
         ui.add_space(4.0);
-        if ui
-            .link(format!("{}:{line}", file.display()))
-            .on_hover_text("Go to the test")
-            .clicked()
-        {
-            open = Some((file.display().to_string(), *line));
+        // An HTTP request has no line: its tab opens.
+        let text = if *line == 0 {
+            file.display().to_string()
+        } else {
+            format!("{}:{line}", file.display())
+        };
+        if ui.link(text).on_hover_text("Go to the test").clicked() {
+            open_at = Some((file.clone(), *line));
         }
     }
     if node.message.is_none() && node.details.is_none() && !node.is_suite {
@@ -578,6 +624,9 @@ fn test_details(
     }
     if let Some((path, line)) = open {
         app.open_reported_location(&path, line);
+    }
+    if let Some((file, line)) = open_at {
+        open_location(app, &file, line);
     }
 }
 

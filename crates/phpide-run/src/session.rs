@@ -8,12 +8,18 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use phpide_exec::{spawn_stream, CommandSpec, StreamEvent, StreamingChild};
 
 use crate::config::RunConfig;
 
 /// Identificador estável da sessão (aba/process list).
 pub type SessionId = u64;
+
+/// Starts a session's work in the IDE itself (an HTTP collection run)
+/// instead of a process; kept for Rerun.
+pub type TaskStarter = Arc<dyn Fn() -> StreamingChild + Send + Sync>;
 
 /// Estado observável de uma sessão de execução (NFR-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +69,8 @@ pub struct RunSession {
     pub plan: Option<crate::phpunit::PhpUnitPlan>,
     /// Spec que originou o processo — guardada para Rerun.
     spec: CommandSpec,
+    /// For a task's session: what starts it again (Rerun).
+    task: Option<TaskStarter>,
     child: Option<StreamingChild>,
     pub state: SessionState,
     pub started_at: Instant,
@@ -109,6 +117,7 @@ impl RunSession {
             config,
             plan,
             spec,
+            task: None,
             child,
             state,
             started_at,
@@ -121,6 +130,38 @@ impl RunSession {
         }
     }
 
+    /// A session for a task of the IDE (its output and exit like a
+    /// process's).
+    pub fn start_task(
+        id: SessionId,
+        config: RunConfig,
+        description: &str,
+        task: TaskStarter,
+    ) -> Self {
+        let child = task();
+        RunSession {
+            id,
+            config,
+            plan: None,
+            spec: CommandSpec::new(description, Vec::new()),
+            task: Some(task),
+            child: Some(child),
+            state: SessionState::Starting,
+            started_at: Instant::now(),
+            exit_code: None,
+            pinned: false,
+            failure: None,
+            output: String::new(),
+            truncated: false,
+            stop_requested: false,
+        }
+    }
+
+    /// What starts the session's task again, when it is one.
+    pub fn task(&self) -> Option<&TaskStarter> {
+        self.task.as_ref()
+    }
+
     pub fn title(&self) -> String {
         self.config.name.clone()
     }
@@ -130,7 +171,11 @@ impl RunSession {
         self.child
             .as_ref()
             .map(|c| c.description.clone())
-            .unwrap_or_else(|| format!("{} {}", self.spec.program, self.spec.args.join(" ")))
+            .unwrap_or_else(|| {
+                format!("{} {}", self.spec.program, self.spec.args.join(" "))
+                    .trim_end()
+                    .to_string()
+            })
     }
 
     pub fn output(&self) -> &str {

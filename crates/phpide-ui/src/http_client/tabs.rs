@@ -1,7 +1,8 @@
 //! Request tabs (19.3): a request file open in place of the editor, its
 //! edits (saved with Ctrl+S and when the tab closes, as the IDE never
 //! loses a change), and Send (Ctrl+Enter) in a thread per request (D9),
-//! with Cancel.
+//! with Cancel; the request's scripts, assertions and tests run with it
+//! (Phase 20, `phpide_http::exec`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -11,10 +12,12 @@ use std::time::{Duration, Instant, SystemTime};
 use phpide_http::client::{self, CancelToken, Options, Response, WireRequest};
 use phpide_http::collection::{Collection, File, Format};
 use phpide_http::cookies::CookieJar;
+use phpide_http::exec::{self, Session};
 use phpide_http::json::{self, Json};
 use phpide_http::model::Request;
 use phpide_http::oauth2::{self, Token};
 use phpide_http::prepare::{self, Context};
+use phpide_http::script::{Check, LogLine, ScriptError};
 use phpide_http::vars::Vars;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,17 +28,23 @@ pub(crate) enum Section {
     Headers,
     Auth,
     Vars,
+    Script,
+    Assert,
+    Tests,
     Settings,
     Docs,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 10] = [
         Section::Params,
         Section::Body,
         Section::Headers,
         Section::Auth,
         Section::Vars,
+        Section::Script,
+        Section::Assert,
+        Section::Tests,
         Section::Settings,
         Section::Docs,
     ];
@@ -47,6 +56,9 @@ impl Section {
             Section::Headers => "Headers",
             Section::Auth => "Auth",
             Section::Vars => "Vars",
+            Section::Script => "Script",
+            Section::Assert => "Assert",
+            Section::Tests => "Tests",
             Section::Settings => "Settings",
             Section::Docs => "Docs",
         }
@@ -59,6 +71,7 @@ pub(crate) enum ResponseSection {
     Body,
     Headers,
     Cookies,
+    Tests,
     Timeline,
 }
 
@@ -151,9 +164,40 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
+/// What the request's scripts, assertions and tests did in the last send.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Results {
+    pub asserts: Vec<Check>,
+    pub tests: Vec<Check>,
+    pub logs: Vec<LogLine>,
+    pub errors: Vec<ScriptError>,
+}
+
+impl Results {
+    pub fn is_empty(&self) -> bool {
+        self.asserts.is_empty()
+            && self.tests.is_empty()
+            && self.logs.is_empty()
+            && self.errors.is_empty()
+    }
+
+    /// Passed and all checks (assertions and tests).
+    pub fn score(&self) -> (usize, usize) {
+        let all = self.asserts.iter().chain(&self.tests);
+        let total = self.asserts.len() + self.tests.len();
+        (all.filter(|c| c.passed).count(), total)
+    }
+
+    pub fn failed(&self) -> bool {
+        let (passed, total) = self.score();
+        passed < total || !self.errors.is_empty()
+    }
+}
+
 struct JobResult {
     outcome: Result<Box<Exchange>, String>,
-    token: Option<(String, Token)>,
+    results: Results,
+    warnings: Vec<String>,
 }
 
 pub(crate) struct Running {
@@ -172,6 +216,8 @@ pub(crate) struct RequestTab {
     pub body_view: BodyView,
     pub running: Option<Running>,
     pub outcome: Option<Outcome>,
+    /// The scripts, assertions and tests of the last send.
+    pub results: Results,
     pub warnings: Vec<String>,
     /// Search in the response body.
     pub search: String,
@@ -276,6 +322,7 @@ impl RequestTabs {
             body_view: BodyView::default(),
             running: None,
             outcome: None,
+            results: Results::default(),
             warnings: Vec::new(),
             search: String::new(),
             expanded: HashSet::new(),
@@ -386,9 +433,8 @@ impl RequestTabs {
         }
     }
 
-    /// Finished requests; returns the OAuth 2 tokens they fetched.
-    pub fn poll(&mut self) -> (bool, Vec<(String, Token)>) {
-        let mut tokens = Vec::new();
+    /// Takes finished requests; whether some still run.
+    pub fn poll(&mut self) -> bool {
         let mut running = false;
         for tab in &mut self.tabs {
             let Some(job) = &tab.running else { continue };
@@ -406,8 +452,17 @@ impl RequestTabs {
                         }
                         Err(e) => Outcome::Failed(e),
                     });
+                    // A failed check or script shows itself.
+                    if result.results.failed() {
+                        tab.response_section = ResponseSection::Tests;
+                    } else if tab.response_section == ResponseSection::Tests
+                        && result.results.is_empty()
+                    {
+                        tab.response_section = ResponseSection::Body;
+                    }
+                    tab.results = result.results;
+                    tab.warnings = result.warnings;
                     tab.expanded.clear();
-                    tokens.extend(result.token);
                     tab.running = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => running = true,
@@ -417,7 +472,7 @@ impl RequestTabs {
                 }
             }
         }
-        (running, tokens)
+        running
     }
 }
 
@@ -427,7 +482,8 @@ pub(crate) struct SendSetup {
     pub environment: Option<String>,
     pub secrets: phpide_http::secrets::Secrets,
     pub cookies: Arc<Mutex<CookieJar>>,
-    pub tokens: std::collections::HashMap<String, Token>,
+    /// Runtime variables, environment values set by scripts, tokens.
+    pub session: Arc<Mutex<Session>>,
     pub verify_tls: bool,
 }
 
@@ -437,6 +493,33 @@ pub(crate) fn prepare_tab(
     setup: &SendSetup,
 ) -> Result<(prepare::Prepared, Vars), String> {
     let request = tab.file.value.clone();
+    let mut ctx = tab
+        .context(
+            &setup.collection,
+            setup.environment.as_deref(),
+            &setup.secrets,
+        )
+        .clone();
+    if let Ok(session) = setup.session.lock() {
+        session.apply(
+            &mut ctx,
+            &setup.collection.root,
+            setup.environment.as_deref().unwrap_or_default(),
+        );
+    }
+    let vars = ctx.vars(&request);
+    let prepared = prepare::prepare(&request, &ctx, &vars)?;
+    Ok((prepared, vars))
+}
+
+/// Starts sending the tab's request in a thread: its scripts, auth,
+/// send, assertions and tests.
+pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
+    if tab.running.is_some() {
+        return;
+    }
+    let request = tab.file.value.clone();
+    let path = tab.path.clone();
     let ctx = tab
         .context(
             &setup.collection,
@@ -444,45 +527,43 @@ pub(crate) fn prepare_tab(
             &setup.secrets,
         )
         .clone();
-    let vars = ctx.vars(&request);
-    let prepared = prepare::prepare(&request, &ctx, &vars)?;
-    Ok((prepared, vars))
-}
-
-/// Starts sending the tab's request in a thread.
-pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
-    if tab.running.is_some() {
-        return;
-    }
-    let (prepared, _) = match prepare_tab(tab, &setup) {
-        Ok(p) => p,
-        Err(e) => {
-            tab.outcome = Some(Outcome::Failed(e));
-            return;
-        }
-    };
-    let mut options = prepared.options.clone();
-    options.proxy = client::Proxy::from_env();
-    options.verify_tls = setup.verify_tls;
-    options.user_agent = format!("PHP-IDE/{}", crate::VERSION);
-    let oauth = prepared.oauth2.clone().map(|cfg| {
-        let key = oauth2::cache_key(&setup.collection.root, &cfg);
-        let cached = setup.tokens.get(&key).filter(|t| !t.expired()).cloned();
-        (cfg, key, cached)
-    });
     let cancel = CancelToken::new();
     let (tx, rx) = mpsc::channel();
     let job_cancel = cancel.clone();
-    let wire = prepared.wire;
-    let jar = setup.cookies;
     let spawned = std::thread::Builder::new()
         .name("http-request".into())
         .spawn(move || {
-            let _ = tx.send(run(wire, options, oauth, &jar, &job_cancel));
+            let open = |url: &str| crate::services::desktop::open_url(url);
+            let run = exec::Setup {
+                collection: &setup.collection,
+                environment: setup.environment.as_deref(),
+                flow: exec::script_flow(&setup.collection.root, setup.collection.format),
+                options: options(setup.verify_tls),
+                jar: &setup.cookies,
+                session: &setup.session,
+                cancel: &job_cancel,
+                open_url: &open,
+                runner: false,
+            };
+            let e = exec::execute(&request, &path, &ctx, &run);
+            let outcome = match (e.response, e.sent) {
+                (Some(response), Some(sent)) => Ok(Box::new(Exchange::new(response, sent))),
+                _ if e.skipped => Err("Not sent: a script skipped the request".into()),
+                _ => Err(e.error.unwrap_or_else(|| "The request was not sent".into())),
+            };
+            let _ = tx.send(JobResult {
+                outcome,
+                results: Results {
+                    asserts: e.asserts,
+                    tests: e.tests,
+                    logs: e.logs,
+                    errors: e.script_errors,
+                },
+                warnings: e.warnings,
+            });
         });
     match spawned {
         Ok(_) => {
-            tab.warnings = prepared.warnings;
             tab.running = Some(Running {
                 rx,
                 cancel,
@@ -493,48 +574,14 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
     }
 }
 
-type OAuthJob = (phpide_http::model::OAuth2, String, Option<Token>);
-
-fn run(
-    mut wire: WireRequest,
-    options: Options,
-    oauth: Option<OAuthJob>,
-    jar: &Mutex<CookieJar>,
-    cancel: &CancelToken,
-) -> JobResult {
-    let mut fetched = None;
-    if let Some((cfg, key, cached)) = oauth {
-        let token = match cached {
-            Some(token) => token,
-            None => {
-                let token_options = Options {
-                    timeout: Some(Duration::from_secs(60)),
-                    ..options.clone()
-                };
-                let transport = |w: &WireRequest| client::send(w, &token_options, None, cancel);
-                let open = |url: &str| crate::services::desktop::open_url(url);
-                match oauth2::fetch(&cfg, &open, &transport, cancel) {
-                    Ok(token) => {
-                        fetched = Some((key, token.clone()));
-                        token
-                    }
-                    Err(e) => {
-                        return JobResult {
-                            outcome: Err(format!("OAuth 2: {e}")),
-                            token: None,
-                        }
-                    }
-                }
-            }
-        };
-        oauth2::apply(&token, &cfg, &mut wire);
-    }
-    let outcome = client::send(&wire, &options, Some(jar), cancel)
-        .map(|response| Box::new(Exchange::new(response, wire)))
-        .map_err(|e| e.to_string());
-    JobResult {
-        outcome,
-        token: fetched,
+/// The transport's options for the IDE's requests: the system proxy,
+/// TLS as set, the IDE's User-Agent.
+pub(crate) fn options(verify_tls: bool) -> Options {
+    Options {
+        proxy: client::Proxy::from_env(),
+        verify_tls,
+        user_agent: format!("PHP-IDE/{}", crate::VERSION),
+        ..Options::default()
     }
 }
 
@@ -547,10 +594,7 @@ pub(crate) fn fetch_token(
     std::thread::spawn(move || {
         let options = Options {
             timeout: Some(Duration::from_secs(60)),
-            verify_tls,
-            proxy: client::Proxy::from_env(),
-            user_agent: format!("PHP-IDE/{}", crate::VERSION),
-            ..Options::default()
+            ..options(verify_tls)
         };
         let cancel = CancelToken::new();
         let transport = |w: &WireRequest| client::send(w, &options, None, &cancel);

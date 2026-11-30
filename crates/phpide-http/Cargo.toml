@@ -20,3 +20,5 @@ base64 = "0.22"
 # PKCE (S256) and random values ($guid, boundaries, OAuth 2 state).
 sha2 = "0.10"
 getrandom = "0.3"
+# Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded.
+rquickjs = "0.15"

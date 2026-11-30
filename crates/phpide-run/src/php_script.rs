@@ -128,6 +128,16 @@ pub fn build_command(
             plan = Some(phpunit_plan);
             spec
         }
+        // Runs in the IDE (RunManager::start_task), not as a process.
+        RunKind::HttpCollection { .. } => {
+            return Err(IdeError::new(
+                Component::Exec,
+                "build_command",
+                ErrorKind::InvalidConfig,
+                format!("{} runs in the IDE, not as a command", config.name),
+                "start it from the HTTP Client or the Run tool window",
+            ))
+        }
     };
     for (k, v) in &config.env {
         spec = spec.env(k.clone(), v.clone());

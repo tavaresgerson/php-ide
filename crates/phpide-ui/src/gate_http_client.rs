@@ -200,7 +200,7 @@ fn gate_http_client_against_a_local_api() {
     send(&mut h);
     let (status, _) = response(&h);
     assert_eq!(status, 200);
-    assert_eq!(h.state().http.tokens.len(), 1);
+    assert_eq!(h.state().http.session.lock().unwrap().tokens.len(), 1);
     assert!(h
         .query_all_by_label_contains("Token: test-access-token")
         .next()
