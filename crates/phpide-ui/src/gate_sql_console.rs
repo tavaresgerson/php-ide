@@ -777,6 +777,122 @@ fn console_gate(url: &str, long_query: &str) {
     );
 }
 
+/// Review images of Phase 21 (`target/snapshots/phase21-*.png`): a SQL
+/// Server console with its showplan, a ClickHouse console with its plan
+/// (Auto-commit only) and the data source dialog of Oracle, against the
+/// servers of `scripts/db-test-servers.sh`:
+/// `cargo test -p phpide-ui -- --ignored phase21_screenshots`.
+#[test]
+#[ignore = "writes review images"]
+fn phase21_screenshots() {
+    use crate::design::{install, snapshot, Density, Theme, ThemeId};
+    let (Ok(sqlserver), Ok(clickhouse)) = (
+        std::env::var("PHPIDE_TEST_SQLSERVER_URL"),
+        std::env::var("PHPIDE_TEST_CLICKHOUSE_URL"),
+    ) else {
+        eprintln!("BLOCKED: SQL Server or ClickHouse missing; no Phase 21 screenshots");
+        return;
+    };
+    setup(
+        &sqlserver,
+        &[
+            "DROP TABLE IF EXISTS shots_orders",
+            "CREATE TABLE shots_orders (id INT IDENTITY PRIMARY KEY, city NVARCHAR(40), \
+             total DECIMAL(10,2))",
+            "INSERT INTO shots_orders (city, total) SELECT TOP 200 \
+             CHOOSE(1 + ABS(CHECKSUM(NEWID())) % 4, N'Recife', N'Natal', N'Belém', N'São Paulo'), \
+             ABS(CHECKSUM(NEWID())) % 90000 / 100.0 FROM sys.all_objects",
+        ],
+    );
+    setup(
+        &clickhouse,
+        &[
+            "DROP TABLE IF EXISTS shots_events",
+            "CREATE TABLE shots_events (day Date, kind LowCardinality(String), amount Decimal(10, 2), \
+             INDEX kind_idx kind TYPE set(10) GRANULARITY 2) ENGINE = MergeTree ORDER BY (day, kind)",
+            "INSERT INTO shots_events SELECT toDate('2026-11-01') + number % 30, \
+             ['view', 'click', 'buy'][number % 3 + 1], number % 500 / 4 FROM numbers(100000)",
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut h = harness(&root, Vec::new());
+    let themes = [
+        (ThemeId::Dark, "dark"),
+        (ThemeId::Light, "light"),
+        (ThemeId::HighContrast, "high-contrast"),
+    ];
+    let shoot = |h: &mut Harness<'static, PhpIdeApp>, theme: ThemeId, name: &str| {
+        let ctx = h.ctx.clone();
+        install(&ctx, Theme::new(theme, Density::Comfortable));
+        h.state_mut().editors.clear_layouts();
+        h.run_steps(3);
+        h.state_mut().editors.clear_layouts();
+        let image = snapshot::render(&ctx, egui::vec2(1440.0, 860.0), 8, |ui| {
+            h.state_mut().frame_ui(ui)
+        });
+        image.write_png(&out.join(format!("phase21-{name}.png")));
+    };
+
+    // SQL Server: a T-SQL batch, its result and the XML showplan as a tree.
+    let text = "-- Totals by city\nSELECT city, COUNT(*) AS orders, SUM(total) AS total\n\
+                FROM shots_orders\nGROUP BY city\nORDER BY total DESC;\nGO\n";
+    let (_, path) = console(&mut h, &root, &sqlserver, "orders (SQL Server)", None, text);
+    execute_at(&mut h, &path, "SELECT city");
+    wait_run(&mut h, &path);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("sqlserver-result-{label}"));
+    }
+    let fraction = egui::Id::new(("sql-results-fraction", &path));
+    h.ctx.data_mut(|d| d.insert_temp(fraction, 0.62f32));
+    explain_at(&mut h, &path, "SELECT city", false);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("sqlserver-plan-{label}"));
+    }
+    h.state_mut().db.shutdown();
+
+    // ClickHouse: a result and the plan with the indexes read.
+    let text = "SELECT kind, count() AS events, sum(amount) AS amount\nFROM shots_events\n\
+                WHERE day >= '2026-11-15'\nGROUP BY kind\nORDER BY events DESC;\n";
+    let (_, path) = console(
+        &mut h,
+        &root,
+        &clickhouse,
+        "events (ClickHouse)",
+        None,
+        text,
+    );
+    execute_at(&mut h, &path, "SELECT kind");
+    wait_run(&mut h, &path);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("clickhouse-result-{label}"));
+    }
+    let fraction = egui::Id::new(("sql-results-fraction", &path));
+    h.ctx.data_mut(|d| d.insert_temp(fraction, 0.62f32));
+    explain_at(&mut h, &path, "SELECT kind", false);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("clickhouse-plan-{label}"));
+    }
+    h.state_mut().db.shutdown();
+
+    // The data source dialog of Oracle: service, role and wallet.
+    let ctx = h.ctx.clone();
+    crate::database::apply_explorer(
+        h.state_mut(),
+        &ctx,
+        crate::database::ExplorerAction::New(DriverKind::Oracle),
+    );
+    h.run_steps(3);
+    for (theme, label) in themes {
+        shoot(&mut h, theme, &format!("oracle-dialog-{label}"));
+    }
+    setup(&sqlserver, &["DROP TABLE shots_orders"]);
+    setup(&clickhouse, &["DROP TABLE shots_events"]);
+}
+
 /// The result limit (kept in Settings) and Fetch More, through the window.
 #[test]
 fn fetch_more_and_the_result_limit_through_the_ui() {
