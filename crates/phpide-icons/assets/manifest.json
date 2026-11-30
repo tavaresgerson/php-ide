@@ -1,10 +1,10 @@
 {
   "set": "tabler-icons",
-  "version": "3.2.0",
+  "version": "3.54.0",
   "license": "MIT",
   "url": "https://tabler.io/icons",
-  "copyright": "Copyright (c) 2020-2024 Pawe\u0142 Kuna",
-  "note": "Outline icons from Tabler Icons 3.2.0, stored under semantic file names. Regenerate with scripts/update-icons.sh.",
+  "copyright": "Copyright (c) 2020-2026 Paweł Kuna",
+  "note": "Outline icons from Tabler Icons 3.54.0, stored under semantic file names. Regenerate with scripts/update-icons.sh.",
   "icons": [
     {
       "name": "run",
@@ -478,7 +478,7 @@
     },
     {
       "name": "expand-all",
-      "tabler": "unfold",
+      "tabler": "arrows-move-vertical",
       "file": "assets/expand-all.svg"
     },
     {

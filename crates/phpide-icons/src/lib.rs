@@ -1,5 +1,6 @@
-//! Icon set of PHP IDE: Tabler Icons 3.2.0 (outline, MIT) stored under
-//! semantic file names in `assets/`, plus the file-type mapping.
+//! Icon set of PHP IDE: Tabler Icons (outline, MIT; the version is in
+//! `assets/manifest.json`) stored under semantic file names in `assets/`,
+//! plus the file-type mapping.
 //!
 //! UI code refers to meanings (`IconId::Run`, `IconId::GitBranch`), never to
 //! file names. Each SVG is parsed once into stroke polylines ([`paths`]) that
@@ -176,7 +177,7 @@ icons! {
     Home => "home", "home", "Home";
     Locate => "locate", "current-location", "Select opened file";
     CollapseAll => "collapse-all", "fold", "Collapse all";
-    ExpandAll => "expand-all", "unfold", "Expand all";
+    ExpandAll => "expand-all", "arrows-move-vertical", "Expand all";
     FilePhp => "file-php", "file-type-php", "PHP file";
     FileJs => "file-js", "file-type-js", "JavaScript file";
     FileTs => "file-ts", "file-type-ts", "TypeScript file";
@@ -290,13 +291,17 @@ mod tests {
     #[test]
     fn catalog_assets_are_tabler_svgs_listed_in_the_manifest() {
         let manifest = include_str!("../assets/manifest.json");
-        assert!(manifest.contains("\"version\": \"3.2.0\""));
+        assert!(manifest.contains("\"version\": \"3."));
         assert!(manifest.contains("\"license\": \"MIT\""));
         for id in IconId::catalog() {
             let source = svg(*id);
             assert!(source.starts_with("<svg"), "{}", id.slug());
             assert!(source.contains("viewBox=\"0 0 24 24\""), "{}", id.slug());
             assert!(source.contains("stroke=\"currentColor\""), "{}", id.slug());
+            // The file is the Tabler icon the manifest names, as the npm
+            // package has it (scripts/update-icons.sh), not a hand-made one.
+            let class = format!("icon-tabler-{}\"", id.tabler_name());
+            assert!(source.contains(&class), "{} is not {class}", id.slug());
             let entry = format!(
                 "\"name\": \"{}\",\n      \"tabler\": \"{}\"",
                 id.slug(),
