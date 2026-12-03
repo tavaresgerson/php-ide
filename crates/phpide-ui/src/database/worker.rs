@@ -57,6 +57,13 @@ pub(super) enum Command {
     },
     Commit,
     Rollback,
+    /// Nothing (a held result read to its end).
+    Noop,
+    /// The next `rows` rows of the result run `run` left open (L-17).
+    FetchMore {
+        run: u64,
+        rows: u64,
+    },
     Shutdown,
 }
 
@@ -75,12 +82,25 @@ pub(super) enum Event {
     Count(Result<u64, String>),
     /// Submit of a data tab: the changes saved, or which one failed.
     Applied(Result<usize, ApplyFailure>),
-    /// One statement of a console run.
+    /// One statement of a console run; `held`: its result stays open on
+    /// the server, and FetchMore reads on from where it stopped.
     Statement {
         run: u64,
         index: usize,
         outcome: Result<ExecResult, String>,
         elapsed: Duration,
+        held: bool,
+    },
+    /// Rows of a result left open, and whether they were the last.
+    More {
+        run: u64,
+        outcome: Result<(Vec<Vec<phpide_db::Value>>, bool), String>,
+        elapsed: Duration,
+    },
+    /// The result left open by run `run` was closed (another command came):
+    /// Fetch More runs the query again.
+    Released {
+        run: u64,
     },
     RunDone {
         run: u64,
@@ -119,6 +139,167 @@ pub(super) struct Worker {
     /// The console run asked to stop.
     stop: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
+}
+
+/// The most rows of a change's result (`INSERT … RETURNING`) kept.
+const CHANGE_ROWS: u64 = 1_000_000;
+
+/// Statements whose rows can be read a page at a time and left open: the
+/// ones that only read and give rows.
+fn streams(sql: &str, dialect: phpide_sql::Dialect) -> bool {
+    use phpide_sql::analysis::{first_keyword, is_read_only};
+    is_read_only(sql, dialect)
+        && matches!(
+            first_keyword(sql, dialect).as_deref(),
+            Some("select" | "with" | "values" | "table" | "show" | "describe" | "desc")
+        )
+}
+
+/// What became of a result read by [`read_held`].
+enum Read {
+    /// Every row (or the error) came before a page filled: as `execute`
+    /// gives them.
+    Whole(Result<ExecResult, String>),
+    /// The first page went out, held, with the run's end; what came after
+    /// it (`None`: the window went away).
+    Held(Option<Command>),
+}
+
+/// Reads the rows of `sql` a page at a time (L-17): the first page as its
+/// Statement event (and RunDone), then a page for each FetchMore, the
+/// server's result left open in between. Another command closes it and is
+/// handed back to run.
+#[allow(clippy::too_many_arguments)]
+fn read_held(
+    session: &mut dyn DbSession,
+    sql: &str,
+    (run, index): (u64, usize),
+    max_rows: u64,
+    started: Instant,
+    commands: &mpsc::Receiver<Command>,
+    events: &mpsc::Sender<Event>,
+    stopped: &dyn Fn() -> bool,
+) -> Read {
+    let in_transaction = session.in_transaction();
+    let page = max_rows.max(1) as usize;
+    let mut want = page;
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<phpide_db::Value>> = Vec::new();
+    let mut sent_first = false;
+    let mut asked_at = started;
+    let mut next: Option<Command> = None;
+    let mut gone = false;
+    let result = session.stream(sql, page.clamp(1, 1000), &mut |names, chunk| {
+        if columns.is_empty() {
+            columns = names.to_vec();
+        }
+        rows.extend(chunk);
+        // A page goes out only when a row beyond it came: then there is more.
+        while rows.len() > want {
+            let out: Vec<_> = rows.drain(..want).collect();
+            let event = if sent_first {
+                Event::More {
+                    run,
+                    outcome: Ok((out, false)),
+                    elapsed: asked_at.elapsed(),
+                }
+            } else {
+                Event::Statement {
+                    run,
+                    index,
+                    outcome: Ok(ExecResult::Rows {
+                        columns: columns.clone(),
+                        rows: out,
+                        total: None,
+                    }),
+                    elapsed: started.elapsed(),
+                    held: true,
+                }
+            };
+            let first = !sent_first;
+            sent_first = true;
+            if !send(events, event)
+                || (first
+                    && !send(
+                        events,
+                        Event::RunDone {
+                            run,
+                            cancelled: false,
+                            in_transaction,
+                        },
+                    ))
+            {
+                gone = true;
+                return false;
+            }
+            match commands.recv() {
+                Ok(Command::FetchMore {
+                    run: asked,
+                    rows: more,
+                }) if asked == run => {
+                    want = more.max(1) as usize;
+                    asked_at = Instant::now();
+                }
+                Ok(other) => {
+                    next = Some(other);
+                    return false;
+                }
+                Err(_) => {
+                    gone = true;
+                    return false;
+                }
+            }
+        }
+        !stopped()
+    });
+    if !sent_first {
+        return Read::Whole(match result {
+            // A result without rows says no columns while streaming: read
+            // again (it only reads), for its columns.
+            Ok(_) if columns.is_empty() => session
+                .execute(
+                    sql,
+                    &QueryOptions {
+                        max_rows: Some(max_rows),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| statement_error(&error)),
+            Ok(_) => {
+                let total = (!stopped()).then_some(rows.len() as u64);
+                Ok(ExecResult::Rows {
+                    columns,
+                    rows,
+                    total,
+                })
+            }
+            Err(error) => Err(statement_error(&error)),
+        });
+    }
+    if gone {
+        return Read::Held(None);
+    }
+    let event = match (&next, result) {
+        (Some(_), _) => Event::Released { run },
+        (None, Ok(_)) => Event::More {
+            run,
+            outcome: Ok((rows, true)),
+            elapsed: asked_at.elapsed(),
+        },
+        (None, Err(error)) => Event::More {
+            run,
+            outcome: Err(statement_error(&error)),
+            elapsed: asked_at.elapsed(),
+        },
+    };
+    if !send(events, event) {
+        return Read::Held(None);
+    }
+    match next {
+        Some(next) => Read::Held(Some(next)),
+        // Read to the end: the loop waits for the next command.
+        None => Read::Held(Some(Command::Noop)),
+    }
 }
 
 /// What a console shows for a failed statement: the server's own words
@@ -203,12 +384,24 @@ impl Worker {
                 let dialect = source.driver.dialect();
                 // The schema the session was switched to, for consoles.
                 let mut current_schema: Option<String> = None;
-                while let Ok(command) = command_rx.recv() {
+                // A command that came while a result was held open, run next.
+                let mut deferred: Option<Command> = None;
+                loop {
+                    let command = match deferred.take() {
+                        Some(command) => command,
+                        None => match command_rx.recv() {
+                            Ok(command) => command,
+                            Err(_) => break,
+                        },
+                    };
                     let event = match command {
                         Command::Shutdown => {
                             session.cancel();
                             break;
                         }
+                        // Nothing held any more (closed meanwhile).
+                        Command::FetchMore { run, .. } => Event::Released { run },
+                        Command::Noop => continue,
                         Command::Schemas => Event::Schemas(
                             introspect::list_schemas(&mut *session).map_err(|e| e.to_string()),
                         ),
@@ -271,6 +464,7 @@ impl Worker {
                                         index: 0,
                                         outcome: Err(error),
                                         elapsed: started.elapsed(),
+                                        held: false,
                                     },
                                 );
                             }
@@ -278,6 +472,13 @@ impl Worker {
                                 max_rows: Some(max_rows),
                                 ..Default::default()
                             };
+                            // The rows a change returns (`INSERT … RETURNING`)
+                            // are read whole: they cannot be read again.
+                            let whole = QueryOptions {
+                                max_rows: Some(CHANGE_ROWS),
+                                ..Default::default()
+                            };
+                            let mut held = false;
                             for (index, sql) in statements.iter().enumerate() {
                                 if failed || stopped() {
                                     break;
@@ -293,9 +494,47 @@ impl Worker {
                                 } else {
                                     Ok(())
                                 };
+                                // The last statement's result stays open when
+                                // it reads (L-17): Fetch More goes on from it.
+                                let last = index + 1 == statements.len();
+                                if let (Ok(()), true) = (&opened, last && streams(sql, dialect)) {
+                                    match read_held(
+                                        &mut *session,
+                                        sql,
+                                        (run, index),
+                                        max_rows,
+                                        started,
+                                        &command_rx,
+                                        &event_tx,
+                                        &stopped,
+                                    ) {
+                                        Read::Whole(outcome) => {
+                                            failed = outcome.is_err();
+                                            let event = Event::Statement {
+                                                run,
+                                                index,
+                                                outcome,
+                                                elapsed: started.elapsed(),
+                                                held: false,
+                                            };
+                                            if !send(&event_tx, event) {
+                                                return;
+                                            }
+                                        }
+                                        Read::Held(next) => {
+                                            held = true;
+                                            match next {
+                                                Some(next) => deferred = Some(next),
+                                                None => return,
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let reads = phpide_sql::analysis::is_read_only(sql, dialect);
                                 let outcome = opened.and_then(|()| {
                                     session
-                                        .execute(sql, &options)
+                                        .execute(sql, if reads { &options } else { &whole })
                                         .map_err(|error| statement_error(&error))
                                 });
                                 failed = outcome.is_err();
@@ -304,10 +543,15 @@ impl Worker {
                                     index,
                                     outcome,
                                     elapsed: started.elapsed(),
+                                    held: false,
                                 };
                                 if !send(&event_tx, event) {
                                     return;
                                 }
+                            }
+                            if held {
+                                // RunDone went out with the first page.
+                                continue;
                             }
                             Event::RunDone {
                                 run,

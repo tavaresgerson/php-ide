@@ -810,6 +810,8 @@ impl DatabaseState {
             | Event::Count(_)
             | Event::Applied(_)
             | Event::Statement { .. }
+            | Event::More { .. }
+            | Event::Released { .. }
             | Event::RunDone { .. }
             | Event::Transaction(_)
             | Event::Plan { .. } => {}

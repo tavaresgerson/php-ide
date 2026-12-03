@@ -60,7 +60,10 @@ fn run(state: &mut DatabaseState, path: &Path, statements: &[&str]) {
 
 fn finish(state: &mut DatabaseState, path: &Path) {
     wait_for(state, "the run", |s| {
-        s.sql.files.get(path).is_none_or(|file| !file.is_running())
+        s.sql
+            .files
+            .get(path)
+            .is_none_or(|file| !file.is_running() && file.results.iter().all(|tab| !tab.fetching))
     });
 }
 
@@ -89,10 +92,11 @@ fn last_error(state: &DatabaseState, path: &Path) -> Option<String> {
         .map(|line| line.message.clone())
 }
 
-/// Fetch More reads a query again with more rows, into the same tab; a
-/// statement that writes never runs again.
+/// Fetch More reads on from the query's result, left open on the server
+/// (L-17), into the same tab; a result closed since runs its query again;
+/// the rows a change returns are all read at once.
 #[test]
-fn sqlite_fetch_more_reads_more_of_a_query_and_never_writes_again() {
+fn sqlite_fetch_more_reads_on_from_the_open_result() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("app.db").display());
     let mut setup = phpide_db::drivers::remote::connect(&url).unwrap();
@@ -114,18 +118,22 @@ fn sqlite_fetch_more_reads_more_of_a_query_and_never_writes_again() {
     state.sql.max_rows = 100;
     let rows = |state: &DatabaseState, tab: u64| {
         let tab = state.sql.files[&console].result(tab).unwrap();
-        (tab.rows.len(), tab.complete)
+        (tab.rows.len(), tab.complete, tab.cursor.is_some())
     };
 
     run(&mut state, &console, &["SELECT x FROM big ORDER BY x"]);
     let tab = state.sql.files[&console].results[0].id;
-    assert_eq!(rows(&state, tab), (100, false));
+    assert_eq!(rows(&state, tab), (100, false, true));
+    assert!(
+        !state.sql.files[&console].is_running(),
+        "the console is free"
+    );
     state.fetch_more(&console, tab);
     finish(&mut state, &console);
-    assert_eq!(rows(&state, tab), (200, false));
+    assert_eq!(rows(&state, tab), (200, false, true));
     state.fetch_more(&console, tab);
     finish(&mut state, &console);
-    assert_eq!(rows(&state, tab), (250, true));
+    assert_eq!(rows(&state, tab), (250, true, false));
     {
         let file = &state.sql.files[&console];
         assert_eq!(file.results.len(), 1, "the same tab");
@@ -133,8 +141,11 @@ fn sqlite_fetch_more_reads_more_of_a_query_and_never_writes_again() {
         assert_eq!(file.view, ResultView::Result(tab));
     }
     let log = log_text(&state, &console);
-    assert!(log.contains("Fetched the first 200 rows"), "{log}");
-    assert!(log.contains("Fetched 250 rows"), "{log}");
+    assert!(log.contains("Fetched 100 rows more (200 in all)"), "{log}");
+    assert!(
+        log.contains("Fetched 50 rows more (250 in all, every row)"),
+        "{log}"
+    );
     assert_eq!(
         state.sql.history(&id).search("FROM big").count(),
         1,
@@ -144,23 +155,32 @@ fn sqlite_fetch_more_reads_more_of_a_query_and_never_writes_again() {
     state.fetch_more(&console, tab);
     assert!(!state.sql.files[&console].is_running());
 
-    // The rows of INSERT … RETURNING: reading more would insert again.
+    // Another statement closes the open result: Fetch More runs the query
+    // again, with as many rows more.
+    run(&mut state, &console, &["SELECT x FROM big ORDER BY x"]);
+    let kept = state.sql.files[&console].results[0].id;
+    state.sql.file(&console).results[0].pinned = true;
+    run(&mut state, &console, &["SELECT count(*) FROM big"]);
+    assert_eq!(rows(&state, kept), (100, false, false));
+    state.fetch_more(&console, kept);
+    finish(&mut state, &console);
+    assert_eq!(rows(&state, kept).0, 200);
+    assert!(log_text(&state, &console).contains("Fetched the first 200 rows"));
+    state
+        .sql
+        .file(&console)
+        .results
+        .retain(|tab| tab.id != kept);
+
+    // The rows of INSERT … RETURNING come whole: the change is not run
+    // again to read more.
     run(
         &mut state,
         &console,
         &["INSERT INTO big SELECT x + 1000 FROM big RETURNING x"],
     );
-    let returning = state.sql.files[&console].results[0].id;
-    assert_eq!(rows(&state, returning), (100, false));
-    assert_eq!(count(&mut *setup, "big"), 500);
-    state.fetch_more(&console, returning);
-    assert!(
-        state.status.contains("Only a query that reads"),
-        "{}",
-        state.status
-    );
-    assert!(!state.sql.files[&console].is_running());
-    assert_eq!(rows(&state, returning), (100, false));
+    let returning = state.sql.files[&console].results.last().unwrap().id;
+    assert_eq!(rows(&state, returning), (250, true, false));
     assert_eq!(count(&mut *setup, "big"), 500);
 }
 
@@ -497,6 +517,14 @@ fn remote_console(variable: &str, sleep: &str) {
         (tab.rows.len(), tab.complete)
     };
     assert_eq!(rows(&state), (2, false), "{}", log_text(&state, &console));
+    assert!(
+        state.sql.files[&console]
+            .result(tab)
+            .unwrap()
+            .cursor
+            .is_some(),
+        "the result stays open"
+    );
     for expected in [(4, false), (5, true)] {
         state.fetch_more(&console, tab);
         finish(&mut state, &console);

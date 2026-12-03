@@ -43,6 +43,11 @@ pub(crate) struct ResultTab {
     pub rows: Vec<Vec<Value>>,
     /// Every row was read (otherwise only the first ones: Fetch More).
     pub complete: bool,
+    /// The run whose result stays open on the server: Fetch More reads on
+    /// from it (L-17). `None`: Fetch More runs the query again.
+    pub cursor: Option<u64>,
+    /// Fetch More asked, rows not yet here.
+    pub fetching: bool,
     pub elapsed: Duration,
     /// Kept when the next run starts.
     pub pinned: bool,
@@ -656,10 +661,31 @@ impl DatabaseState {
         );
     }
 
-    /// Fetch More: runs the query of result `id` again and reads as many
-    /// rows more, into the same tab. Only a statement that reads runs
-    /// again: the rows of `INSERT … RETURNING` would come from new inserts.
+    /// Fetch More: reads on from the result left open on the server (L-17);
+    /// a result closed since (another statement ran) runs its query again
+    /// and reads as many rows more, into the same tab — only a statement
+    /// that reads runs again.
     pub(crate) fn fetch_more(&mut self, path: &Path, id: u64) {
+        let limit = self.sql.max_rows;
+        if let Some(file) = self.sql.files.get_mut(path) {
+            let worker = file.worker.as_ref();
+            if let Some(tab) = file
+                .results
+                .iter_mut()
+                .find(|tab| tab.id == id && !tab.complete && tab.cursor.is_some())
+            {
+                if tab.fetching {
+                    return;
+                }
+                let run = tab.cursor.unwrap_or_default();
+                if worker.is_some_and(|worker| worker.send(Command::FetchMore { run, rows: limit }))
+                {
+                    tab.fetching = true;
+                    return;
+                }
+                tab.cursor = None;
+            }
+        }
         let Some(binding) = self.sql_binding(path) else {
             return;
         };
@@ -877,6 +903,7 @@ impl DatabaseState {
                 index,
                 outcome,
                 elapsed,
+                held,
             } => {
                 let next = self.sql.next();
                 let file = self.sql.file(path);
@@ -903,6 +930,7 @@ impl DatabaseState {
                             tab.columns = columns;
                             tab.rows = rows;
                             tab.complete = complete;
+                            tab.cursor = held.then_some(run);
                             tab.elapsed = elapsed;
                         }
                         let fetched = if complete {
@@ -939,6 +967,8 @@ impl DatabaseState {
                             columns,
                             rows,
                             complete,
+                            cursor: held.then_some(run),
+                            fetching: false,
                             elapsed,
                             pinned: false,
                             grid: DataGridState::new(),
@@ -975,6 +1005,51 @@ impl DatabaseState {
                 };
                 self.sql
                     .push_history(&source_id, HistoryEntry::now(&sql, elapsed, summary));
+            }
+            Event::More {
+                run,
+                outcome,
+                elapsed,
+            } => {
+                let file = self.sql.file(path);
+                let Some(tab) = file.results.iter_mut().find(|tab| tab.cursor == Some(run)) else {
+                    return;
+                };
+                tab.fetching = false;
+                let sql = tab.sql.clone();
+                match outcome {
+                    Ok((rows, last)) => {
+                        let count = rows.len() as u64;
+                        tab.rows.extend(rows);
+                        if last {
+                            tab.complete = true;
+                            tab.cursor = None;
+                        }
+                        let total = tab.rows.len() as u64;
+                        let message = format!(
+                            "Fetched {} more ({total} in all{}) in {}",
+                            plural(count, "row", "rows"),
+                            if last { ", every row" } else { "" },
+                            millis(elapsed)
+                        );
+                        file.log(LogKind::Statement, Some(sql), message);
+                    }
+                    Err(error) => {
+                        tab.cursor = None;
+                        file.log(LogKind::Error, Some(sql), error);
+                    }
+                }
+            }
+            Event::Released { run } => {
+                let file = self.sql.file(path);
+                for tab in file
+                    .results
+                    .iter_mut()
+                    .filter(|tab| tab.cursor == Some(run))
+                {
+                    tab.cursor = None;
+                    tab.fetching = false;
+                }
             }
             Event::RunDone {
                 run,
@@ -1042,6 +1117,8 @@ impl DatabaseState {
                             columns: Vec::new(),
                             rows: Vec::new(),
                             complete: true,
+                            cursor: None,
+                            fetching: false,
                             elapsed,
                             pinned: false,
                             grid: DataGridState::new(),

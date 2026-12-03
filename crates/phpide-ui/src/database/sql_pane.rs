@@ -791,10 +791,13 @@ impl PhpIdeApp {
                     if !tab.complete {
                         ui.add_space(space::S4);
                         let reads = phpide_sql::analysis::is_read_only(&tab.sql, dialect);
-                        let fetch = Button::new("Fetch More")
-                            .enabled(reads && !running)
+                        let open = tab.cursor.is_some();
+                        let fetch = Button::new(if tab.fetching { "Fetching…" } else { "Fetch More" })
+                            .enabled(if open { !tab.fetching } else { reads && !running })
                             .show(ui)
-                            .on_hover_text(if reads {
+                            .on_hover_text(if open {
+                                format!("Read {limit} rows more of this result (it stays open on the server)")
+                            } else if reads {
                                 format!("Run the query again and read {limit} rows more")
                             } else {
                                 "Only a query that reads can run again: this one changes data"
