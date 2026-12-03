@@ -24,6 +24,203 @@ const DRIVERS: [DriverKind; 8] = [
     DriverKind::MongoDb,
 ];
 /// Oracle's connection roles (`privilege=` in the URL).
+/// Oracle: where the Instant Client is, or a button that downloads it
+/// (L-38).
+fn oracle_client(ui: &mut egui::Ui, dialog: &mut SourceDialog) {
+    use phpide_db::drivers::{oracle, oracle_client};
+    if let Some(download) = &dialog.oracle_download {
+        match download.try_recv() {
+            Ok(Ok(folder)) => {
+                dialog.oracle_client = Some(Some(folder));
+                dialog.oracle_download = None;
+                dialog.oracle_error = None;
+            }
+            Ok(Err(error)) => {
+                dialog.oracle_download = None;
+                dialog.oracle_error = Some(error);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => dialog.oracle_download = None,
+        }
+    }
+    let found = dialog
+        .oracle_client
+        .get_or_insert_with(oracle::client_folder)
+        .clone();
+    let p = crate::design::current(ui.ctx()).palette;
+    field(ui, "Client", |ui| {
+        ui.horizontal_wrapped(|ui| match &found {
+            Some(folder) => {
+                ui.label(
+                    egui::RichText::new(format!("Instant Client: {}", folder.display()))
+                        .size(typography::SMALL)
+                        .color(p.text_secondary),
+                );
+            }
+            None if dialog.oracle_download.is_some() => {
+                let _ = Spinner::show(ui, 14.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Downloading Instant Client Basic Light from download.oracle.com…",
+                    )
+                    .size(typography::SMALL)
+                    .color(p.text_secondary),
+                );
+            }
+            None => {
+                ui.label(
+                    egui::RichText::new("Oracle Instant Client not found")
+                        .size(typography::SMALL)
+                        .color(p.warning),
+                );
+                if oracle_client::download_url().is_some()
+                    && Button::new("Download Instant Client")
+                        .kind(ButtonKind::Secondary)
+                        .show(ui)
+                        .on_hover_text(
+                            "Oracle's Instant Client Basic Light, under Oracle's license, \
+                                 into the IDE's data folder",
+                        )
+                        .clicked()
+                {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("oracle-client-download".into())
+                        .spawn(move || {
+                            let result = oracle_client::download()
+                                .map_err(|error| format!("{}: {}", error.message, error.action));
+                            let _ = sender.send(result);
+                        });
+                    dialog.oracle_download = Some(receiver);
+                    dialog.oracle_error = None;
+                }
+            }
+        });
+    });
+    if let Some(error) = &dialog.oracle_error {
+        field(ui, "", |ui| {
+            ui.label(
+                egui::RichText::new(error)
+                    .size(typography::SMALL)
+                    .color(p.error),
+            );
+        });
+    }
+}
+
+/// SQL Server logins (L-33): the `authentication` value of each, and
+/// its label. Windows logins only in the IDE on Windows.
+const SQLSERVER_LOGINS: &[(&str, &str)] = &[
+    ("", "SQL Server login"),
+    ("ActiveDirectoryInteractive", "Microsoft Entra ID (browser)"),
+    ("ActiveDirectoryPassword", "Microsoft Entra ID (password)"),
+    (
+        "ActiveDirectoryServicePrincipal",
+        "Microsoft Entra ID (service principal)",
+    ),
+    ("ActiveDirectoryAzCli", "Microsoft Entra ID (Azure CLI)"),
+    (
+        "ActiveDirectoryAccessToken",
+        "Microsoft Entra ID (access token)",
+    ),
+    #[cfg(windows)]
+    ("integrated", "Windows (the user logged in)"),
+    #[cfg(windows)]
+    ("windows", "Windows (DOMAIN\\user and password)"),
+];
+
+/// The SQL Server login: how, and the Entra ID tenant.
+fn sqlserver_login(ui: &mut egui::Ui, dialog: &mut SourceDialog, changed: &mut bool) {
+    let current = dialog
+        .source
+        .options
+        .get("authentication")
+        .cloned()
+        .unwrap_or_default();
+    let mut index = SQLSERVER_LOGINS
+        .iter()
+        .position(|(value, _)| value.eq_ignore_ascii_case(&current))
+        .unwrap_or(0);
+    field(ui, "Authentication", |ui| {
+        let labels: Vec<&str> = SQLSERVER_LOGINS.iter().map(|(_, label)| *label).collect();
+        if Select::new(("db-dialog", "authentication"), &mut index, &labels)
+            .width(280.0)
+            .show(ui)
+            .changed()
+        {
+            let value = SQLSERVER_LOGINS[index].0;
+            if value.is_empty() {
+                dialog.source.options.remove("authentication");
+            } else {
+                dialog
+                    .source
+                    .options
+                    .insert("authentication".into(), value.into());
+            }
+            *changed = true;
+        }
+    });
+    let value = SQLSERVER_LOGINS[index].0;
+    if value.starts_with("ActiveDirectory") && value != "ActiveDirectoryAccessToken" {
+        field(ui, "Tenant", |ui| {
+            let mut tenant = dialog
+                .source
+                .options
+                .get("tenant")
+                .cloned()
+                .unwrap_or_default();
+            let hint = if value == "ActiveDirectoryServicePrincipal" {
+                "contoso.onmicrosoft.com or the tenant id (required)"
+            } else {
+                "organizations (optional)"
+            };
+            let response = TextInput::new(&mut tenant)
+                .label("Tenant")
+                .hint(hint)
+                .id_salt(("db-dialog", "tenant"))
+                .show(ui);
+            if response.changed() {
+                if tenant.trim().is_empty() {
+                    dialog.source.options.remove("tenant");
+                } else {
+                    dialog.source.options.insert("tenant".into(), tenant);
+                }
+                *changed = true;
+            }
+        });
+        let note = match value {
+            "ActiveDirectoryInteractive" => {
+                "The browser opens to sign in; the user (optional) is suggested there."
+            }
+            "ActiveDirectoryServicePrincipal" => {
+                "User: the application (client) id; password: its secret."
+            }
+            "ActiveDirectoryAzCli" => "Uses the Azure CLI's login (run az login first).",
+            _ => {
+                "User name@domain and password, of an account without multi-factor authentication."
+            }
+        };
+        field(ui, "", |ui| {
+            ui.label(
+                egui::RichText::new(note)
+                    .size(crate::design::tokens::typography::SMALL)
+                    .color(crate::design::current(ui.ctx()).palette.text_muted),
+            );
+        });
+    } else if value == "ActiveDirectoryAccessToken" {
+        field(ui, "", |ui| {
+            ui.label(
+                egui::RichText::new("Paste the access token in the password field.")
+                    .size(crate::design::tokens::typography::SMALL)
+                    .color(crate::design::current(ui.ctx()).palette.text_muted),
+            );
+        });
+    }
+}
+
 const ORACLE_ROLES: [&str; 8] = [
     "Normal",
     "SYSDBA",
@@ -53,6 +250,11 @@ pub(crate) struct SourceDialog {
     error: Option<String>,
     /// `.env (Laravel)` when the settings came from the project.
     origin: Option<String>,
+    /// Oracle: the Instant Client found (`None`: not looked for yet).
+    oracle_client: Option<Option<std::path::PathBuf>>,
+    /// Oracle: the Instant Client download running (L-38).
+    oracle_download: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    oracle_error: Option<String>,
 }
 
 impl SourceDialog {
@@ -74,6 +276,9 @@ impl SourceDialog {
             test: None,
             error: None,
             origin: None,
+            oracle_client: None,
+            oracle_download: None,
+            oracle_error: None,
             source,
         }
     }
@@ -315,52 +520,58 @@ fn body(
             )
         });
         match dialog.source.driver {
-            DriverKind::SqlServer => field(ui, "Instance", |ui| {
-                let mut instance = dialog
-                    .source
-                    .options
-                    .get("instance")
-                    .cloned()
-                    .unwrap_or_default();
-                let response = TextInput::new(&mut instance)
-                    .label("Instance")
-                    .hint("Named instance (optional)")
-                    .id_salt(("db-dialog", "instance"))
-                    .show(ui);
-                if response.changed() {
-                    if instance.trim().is_empty() {
-                        dialog.source.options.remove("instance");
-                    } else {
-                        dialog.source.options.insert("instance".into(), instance);
+            DriverKind::SqlServer => {
+                sqlserver_login(ui, dialog, &mut changed);
+                field(ui, "Instance", |ui| {
+                    let mut instance = dialog
+                        .source
+                        .options
+                        .get("instance")
+                        .cloned()
+                        .unwrap_or_default();
+                    let response = TextInput::new(&mut instance)
+                        .label("Instance")
+                        .hint("Named instance (optional)")
+                        .id_salt(("db-dialog", "instance"))
+                        .show(ui);
+                    if response.changed() {
+                        if instance.trim().is_empty() {
+                            dialog.source.options.remove("instance");
+                        } else {
+                            dialog.source.options.insert("instance".into(), instance);
+                        }
+                        changed = true;
                     }
-                    changed = true;
-                }
-            }),
-            DriverKind::Oracle => field(ui, "Role", |ui| {
-                let current = dialog
-                    .source
-                    .options
-                    .get("privilege")
-                    .map(|role| role.to_ascii_uppercase());
-                let mut index = current
-                    .and_then(|role| ORACLE_ROLES.iter().position(|known| *known == role))
-                    .unwrap_or(0);
-                if Select::new(("db-dialog", "privilege"), &mut index, &ORACLE_ROLES)
-                    .width(140.0)
-                    .show(ui)
-                    .changed()
-                {
-                    if index == 0 {
-                        dialog.source.options.remove("privilege");
-                    } else {
-                        dialog
-                            .source
-                            .options
-                            .insert("privilege".into(), ORACLE_ROLES[index].to_ascii_lowercase());
+                })
+            }
+            DriverKind::Oracle => {
+                oracle_client(ui, dialog);
+                field(ui, "Role", |ui| {
+                    let current = dialog
+                        .source
+                        .options
+                        .get("privilege")
+                        .map(|role| role.to_ascii_uppercase());
+                    let mut index = current
+                        .and_then(|role| ORACLE_ROLES.iter().position(|known| *known == role))
+                        .unwrap_or(0);
+                    if Select::new(("db-dialog", "privilege"), &mut index, &ORACLE_ROLES)
+                        .width(140.0)
+                        .show(ui)
+                        .changed()
+                    {
+                        if index == 0 {
+                            dialog.source.options.remove("privilege");
+                        } else {
+                            dialog.source.options.insert(
+                                "privilege".into(),
+                                ORACLE_ROLES[index].to_ascii_lowercase(),
+                            );
+                        }
+                        changed = true;
                     }
-                    changed = true;
-                }
-            }),
+                })
+            }
             _ => {}
         }
         field(ui, "User", |ui| {

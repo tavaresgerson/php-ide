@@ -1,9 +1,10 @@
 //! Oracle (Phase 21) through ODPI-C (the `oracle` crate): the Oracle Client
 //! library (Instant Client) is loaded when the first connection opens, from
-//! `PHPIDE_ORACLE_CLIENT` if set, else from where Oracle installs it
+//! `PHPIDE_ORACLE_CLIENT` if set, else the one the IDE downloaded
+//! ([`super::oracle_client`]), else from where Oracle installs it
 //! (`/opt/oracle/instantclient*`, `/usr/lib/oracle/*/client64/lib`), else
 //! from the system's library path. Without it the driver says what to
-//! install.
+//! install; a client installed later is found without restarting the IDE.
 //!
 //! - URL: `oracle://user:password@host:1521/service_name` (Easy Connect);
 //!   `sslmode` `require`, `verify-ca` and `verify-full` use TCPS (port 2484
@@ -25,7 +26,7 @@
 //! [`begin`]: DbSession::begin
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use oracle::sql_type::OracleType;
 use oracle::{Connection, Connector, Privilege, SqlValue, Statement};
@@ -74,8 +75,9 @@ fn client_missing(detail: String) -> IdeError {
         "oracle.client",
         ErrorKind::NotFound,
         "the Oracle Client library (Instant Client) was not found",
-        "install Oracle Instant Client (Basic or Basic Light) in /opt/oracle, or set \
-         PHPIDE_ORACLE_CLIENT to its folder, and open the data source again",
+        "download it from the data source's settings (Download Instant Client), or \
+         install Oracle Instant Client in /opt/oracle or set PHPIDE_ORACLE_CLIENT to its \
+         folder, and open the data source again",
     )
     .with_detail(detail)
 }
@@ -121,10 +123,14 @@ fn oracle_error(operation: &str, cause: oracle::Error) -> IdeError {
 }
 
 /// Where the Oracle Client library is: the `PHPIDE_ORACLE_CLIENT` folder,
-/// else the newest Instant Client where Oracle's instructions put it.
-fn client_folder() -> Option<PathBuf> {
+/// else the one the IDE downloaded, else the newest Instant Client where
+/// Oracle's instructions put it.
+pub fn client_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("PHPIDE_ORACLE_CLIENT").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(folder));
+    }
+    if let Some(folder) = super::oracle_client::installed() {
+        return Some(folder);
     }
     let mut found: Vec<PathBuf> = Vec::new();
     let mut look = |parent: &Path, prefix: &str, below: &str| {
@@ -152,15 +158,25 @@ fn client_folder() -> Option<PathBuf> {
     found.pop()
 }
 
-/// Loads the client library once per process, from [`client_folder`].
+/// Loads the client library once per process, from [`client_folder`]; a
+/// failure is tried again next time (the client may have been installed
+/// since).
 fn init_client() -> Result<(), IdeError> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    INIT.get_or_init(|| {
+    static LOADED: Mutex<bool> = Mutex::new(false);
+    let mut loaded = LOADED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *loaded {
+        return Ok(());
+    }
+    let folder = client_folder();
+    super::oracle_client::preload(folder.as_deref());
+    let result = (|| {
         let mut params = oracle::InitParams::new();
         params
             .default_driver_name("PHP IDE")
             .map_err(|cause| cause.to_string())?;
-        if let Some(folder) = client_folder() {
+        if let Some(folder) = folder {
             params
                 .oracle_client_lib_dir(folder)
                 .map_err(|cause| cause.to_string())?;
@@ -173,9 +189,9 @@ fn init_client() -> Result<(), IdeError> {
                 Err(cause.to_string())
             }
         })
-    })
-    .clone()
-    .map_err(|detail| {
+    })();
+    *loaded = result.is_ok();
+    result.map_err(|detail| {
         if detail.contains("DPI-1047") || detail.contains("DPI-1072") {
             client_missing(detail)
         } else {

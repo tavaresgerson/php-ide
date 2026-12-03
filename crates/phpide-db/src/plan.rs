@@ -1090,8 +1090,117 @@ pub fn parse_clickhouse(raw: &str) -> Result<Plan, String> {
     })
 }
 
-/// With `analyze` a statement that only reads runs and is timed as a
-/// whole; anything else is not run, as there is no transaction to undo it.
+/// One step of a ClickHouse query as `system.processors_profile_log`
+/// tells it: its name and description (the plan node's), its own time
+/// (µs, every processor) and the rows it gave on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickHouseStep {
+    pub step: u64,
+    pub name: String,
+    pub description: String,
+    pub own_us: f64,
+    pub rows: f64,
+}
+
+/// The steps from the processors' rows: `plan_step`, `plan_step_name`,
+/// `plan_step_description`, `id`, `parent_ids` (`[1,2]`), `elapsed_us`,
+/// `output_rows`. A step's rows are those of its processors that hand them
+/// to another step's.
+pub fn clickhouse_steps(rows: &[Vec<Value>]) -> Vec<ClickHouseStep> {
+    let number = |value: Option<&Value>| value_number(value).unwrap_or(0.0);
+    let ids = |value: Option<&Value>| -> Vec<String> {
+        value
+            .map(Value::display)
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect()
+    };
+    let step_of: std::collections::HashMap<String, u64> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get(3).map(Value::display).unwrap_or_default(),
+                number(row.first()) as u64,
+            )
+        })
+        .collect();
+    let mut steps: Vec<ClickHouseStep> = Vec::new();
+    for row in rows {
+        let step = number(row.first()) as u64;
+        if step == 0 {
+            continue;
+        }
+        let leaves_the_step = ids(row.get(4))
+            .iter()
+            .all(|parent| step_of.get(parent) != Some(&step));
+        let index = match steps.iter().position(|known| known.step == step) {
+            Some(index) => index,
+            None => {
+                steps.push(ClickHouseStep {
+                    step,
+                    name: row.get(1).map(Value::display).unwrap_or_default(),
+                    description: row.get(2).map(Value::display).unwrap_or_default(),
+                    own_us: 0.0,
+                    rows: 0.0,
+                });
+                steps.len() - 1
+            }
+        };
+        steps[index].own_us += number(row.get(5));
+        if leaves_the_step {
+            steps[index].rows += number(row.get(6));
+        }
+    }
+    steps
+}
+
+/// Puts the steps' times and rows on the plan's nodes (by name and
+/// description, in order); each node's time is its own and its children's.
+/// Whether every node found its step.
+pub fn apply_clickhouse_steps(root: &mut PlanNode, steps: &[ClickHouseStep]) -> bool {
+    let mut used = vec![false; steps.len()];
+    fn walk(node: &mut PlanNode, steps: &[ClickHouseStep], used: &mut [bool]) -> bool {
+        let mut all = true;
+        for child in &mut node.children {
+            all &= walk(child, steps, used);
+        }
+        let found = steps.iter().enumerate().position(|(index, step)| {
+            !used[index] && {
+                let operation = if step.description.is_empty() {
+                    step.name.clone()
+                } else {
+                    format!("{} ({})", step.name, step.description)
+                };
+                operation == node.operation
+            }
+        });
+        let own = match found {
+            Some(index) => {
+                used[index] = true;
+                node.actual_rows = Some(steps[index].rows);
+                node.loops = Some(1.0);
+                steps[index].own_us / 1000.0
+            }
+            None => {
+                all = false;
+                0.0
+            }
+        };
+        let below: f64 = node.children.iter().filter_map(|child| child.time_ms).sum();
+        node.time_ms = Some(own + below);
+        all
+    }
+    walk(root, steps, &mut used)
+}
+
+/// With `analyze` a statement that only reads runs; the time and rows of
+/// each step come from `system.processors_profile_log` (needs
+/// `SYSTEM FLUSH LOGS` and the system logs; without them, the whole
+/// query's time). Anything else is not run, as there is no transaction to
+/// undo it.
 fn clickhouse_plan(
     session: &mut dyn DbSession,
     body: &str,
@@ -1112,15 +1221,71 @@ fn clickhouse_plan(
         );
         return Ok(plan);
     }
+    let marker = format!(
+        "phpide-analyze-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or_default()
+    );
+    let plain = QueryOptions::default();
+    let profiled = session
+        .execute("SET log_processors_profiles = 1", &plain)
+        .is_ok();
     let started = std::time::Instant::now();
-    let result = session.execute(body, &QueryOptions::default())?;
+    let result = session.execute(&format!("/* {marker} */ {body}"), &plain);
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    if profiled {
+        let _ = session.execute("SET log_processors_profiles = 0", &plain);
+    }
+    let result = result?;
     plan.analyzed = true;
-    plan.execution_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-    plan.root.actual_rows = Some(match result {
+    plan.execution_ms = Some(elapsed);
+    let whole_rows = match result {
         ExecResult::Rows { rows, .. } => rows.len() as f64,
         ExecResult::Affected { count, .. } => count as f64,
-    });
-    plan.note = Some("ClickHouse gives no times per step: the time is the whole query's".into());
+    };
+    let steps = profiled
+        .then(|| -> Result<Vec<ClickHouseStep>, IdeError> {
+            session.execute("SYSTEM FLUSH LOGS", &plain)?;
+            let id = first_text(
+                session,
+                &format!(
+                    "SELECT query_id FROM system.query_log WHERE type = 'QueryFinish' \
+                     AND query LIKE '%{marker}%' AND query NOT LIKE '%system.query_log%' \
+                     ORDER BY event_time_microseconds DESC LIMIT 1"
+                ),
+            )?;
+            let (_, rows) = rows_of(
+                session,
+                &format!(
+                    "SELECT plan_step, plan_step_name, plan_step_description, id, parent_ids, \
+                     elapsed_us, output_rows FROM system.processors_profile_log \
+                     WHERE query_id = '{}'",
+                    id.replace('\'', "")
+                ),
+            )?;
+            Ok(clickhouse_steps(&rows))
+        })
+        .and_then(Result::ok)
+        .filter(|steps| !steps.is_empty());
+    match steps {
+        Some(steps) => {
+            if !apply_clickhouse_steps(&mut plan.root, &steps) {
+                plan.note =
+                    Some("Some steps have no times: the server ran them under another name".into());
+            }
+        }
+        None => {
+            plan.root.actual_rows = Some(whole_rows);
+            plan.note = Some(
+                "No times per step: they come from system.processors_profile_log, which needs \
+                 SYSTEM FLUSH LOGS and the system logs; the time is the whole query's"
+                    .into(),
+            );
+        }
+    }
     Ok(plan)
 }
 
@@ -1443,6 +1608,60 @@ mod tests {
         assert_eq!((join.cost, join.rows), (Some(8.0), Some(100.0)));
         assert_eq!(join.time_ms, Some(2.0));
         assert_eq!(join.actual_rows, Some(50.0));
+    }
+
+    #[test]
+    fn clickhouse_steps_put_times_on_the_plan() {
+        let raw = r#"[{"Plan": {"Node Type": "Expression", "Description": "Project names",
+          "Plans": [{"Node Type": "Aggregating", "Plans": [{"Node Type": "ReadFromMergeTree",
+            "Description": "default.pp"}]}]}}]"#;
+        let mut plan = parse_clickhouse(raw).unwrap();
+        let row = |step: i64,
+                   name: &str,
+                   description: &str,
+                   id: &str,
+                   parents: &str,
+                   us: i64,
+                   rows: i64| {
+            vec![
+                Value::Int(step),
+                Value::Text(name.into()),
+                Value::Text(description.into()),
+                Value::Text(id.into()),
+                Value::Text(parents.into()),
+                Value::Int(us),
+                Value::Int(rows),
+            ]
+        };
+        let steps = clickhouse_steps(&[
+            row(0, "", "", "1", "[]", 5, 7),
+            row(30, "Expression", "Project names", "2", "[1]", 2000, 7),
+            row(20, "Aggregating", "", "3", "[4]", 3000, 99),
+            row(20, "Aggregating", "", "4", "[2]", 1000, 7),
+            row(
+                10,
+                "ReadFromMergeTree",
+                "default.pp",
+                "5",
+                "[3]",
+                4000,
+                100000,
+            ),
+        ]);
+        assert_eq!(steps.len(), 3);
+        assert!(apply_clickhouse_steps(&mut plan.root, &steps));
+        let read = &plan.root.children[0].children[0];
+        assert_eq!(
+            (read.time_ms, read.actual_rows),
+            (Some(4.0), Some(100000.0))
+        );
+        let aggregate = &plan.root.children[0];
+        // Its own 4 ms and the read's; its rows are those leaving the step.
+        assert_eq!(
+            (aggregate.time_ms, aggregate.actual_rows),
+            (Some(8.0), Some(7.0))
+        );
+        assert_eq!(plan.root.time_ms, Some(10.0));
     }
 
     #[test]

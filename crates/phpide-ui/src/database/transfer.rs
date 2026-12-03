@@ -1493,7 +1493,15 @@ impl DumpDialog {
         }
     }
 
+    /// The IDE makes the dump itself (SQL Server, Oracle, ClickHouse: L-40).
+    pub(crate) fn builtin(&self) -> bool {
+        phpide_db::sqldump::supported(self.source.driver)
+    }
+
     fn tool(&self, root: &Path) -> Option<Tool> {
+        if self.builtin() {
+            return None;
+        }
         if self.restore {
             let path = resolve(root, &self.path);
             Tool::restore(self.source.driver, &path)
@@ -1608,6 +1616,10 @@ impl DumpDialog {
 
     /// Remakes the command line when an input changed (an edited line stays).
     fn remake(&mut self, root: &Path) {
+        if self.builtin() {
+            self.command.clear();
+            return;
+        }
         let inputs = format!(
             "{:?}|{}|{}|{}|{}|{}|{}|{}",
             self.found.as_ref().map(|found| &found.path),
@@ -1647,6 +1659,9 @@ impl DumpDialog {
         if self.restore && !resolve(root, &self.path).is_file() {
             return Some("The file does not exist".into());
         }
+        if self.builtin() {
+            return None;
+        }
         if self.found.is_none() {
             return Some(match &self.detected_for {
                 Some((_, tool)) if self.detector.is_none() => format!(
@@ -1667,7 +1682,92 @@ impl DumpDialog {
         None
     }
 
+    /// The IDE's own dump or restore, on a connection of the job's own.
+    fn start_builtin(&mut self, ctx: &egui::Context, root: &Path, secrets: &SharedSecrets) {
+        self.output.clear();
+        self.exit = None;
+        let source = self.source.clone();
+        let root = root.to_path_buf();
+        let secrets = secrets.clone();
+        let file = resolve(&root, &self.path);
+        let restore = self.restore;
+        let options = phpide_db::sqldump::DumpOptions {
+            schema: self.schema.clone(),
+            tables: self.table.clone().into_iter().collect(),
+            content: Content::ALL[self.content.min(2)],
+            clean: self.clean,
+        };
+        let all_or_nothing = self.single_transaction;
+        self.job = Some(Job::spawn(ctx, "db-dump", move |send, cancel| {
+            let result = (|| -> Result<i32, String> {
+                let mut session = connect(&source, &root, &secrets)?;
+                if restore {
+                    let script = std::fs::read_to_string(&file)
+                        .map_err(|error| format!("{}: {error}", file.display()))?;
+                    let mut last = std::time::Instant::now();
+                    let report = phpide_db::sqldump::restore(
+                        &mut *session,
+                        &script,
+                        all_or_nothing,
+                        &mut |at, total, first| {
+                            if at == 1 || at == total || last.elapsed().as_millis() > 300 {
+                                last = std::time::Instant::now();
+                                send(JobEvent::Line(format!("[{at}/{total}] {first}"), false));
+                            }
+                            !cancel.load(Ordering::SeqCst)
+                        },
+                    )
+                    .map_err(|error| error_text(&error))?;
+                    send(JobEvent::Line(
+                        format!("{} statement(s) run", report.statements),
+                        false,
+                    ));
+                } else {
+                    let partial = file.with_extension("partial");
+                    let mut out = std::io::BufWriter::new(
+                        std::fs::File::create(&partial)
+                            .map_err(|error| format!("{}: {error}", partial.display()))?,
+                    );
+                    let mut last = String::new();
+                    let report =
+                        phpide_db::sqldump::dump(&mut *session, &options, &mut out, &mut |step| {
+                            // One line per object; row counts replace each other.
+                            let head = step.split(':').next().unwrap_or(step).to_string();
+                            if head != last {
+                                last = head;
+                                send(JobEvent::Line(step.to_string(), false));
+                            }
+                            !cancel.load(Ordering::SeqCst)
+                        });
+                    drop(out);
+                    let report = match report {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&partial);
+                            return Err(error_text(&error));
+                        }
+                    };
+                    std::fs::rename(&partial, &file)
+                        .map_err(|error| format!("{}: {error}", file.display()))?;
+                    send(JobEvent::Line(
+                        format!(
+                            "{} object(s), {} row(s) of {} table(s)",
+                            report.objects, report.rows, report.tables
+                        ),
+                        false,
+                    ));
+                }
+                Ok(0)
+            })();
+            send(JobEvent::Finished(result));
+        }));
+    }
+
     fn start(&mut self, ctx: &egui::Context, root: &Path, secrets: &SharedSecrets) {
+        if self.builtin() {
+            self.start_builtin(ctx, root, secrets);
+            return;
+        }
         let Some(base) = self.base.clone() else {
             return;
         };
@@ -1788,6 +1888,7 @@ fn dump_dialog(
     }
     let p = crate::design::current(ctx).palette;
     let postgres = dialog.source.driver == DriverKind::PostgreSql;
+    let builtin = dialog.builtin();
     let can_start = dialog.problem(root).is_none();
     let label = if dialog.restore { "Restore" } else { "Dump" };
     let mut keep = true;
@@ -1854,18 +1955,46 @@ fn dump_dialog(
                         Checkbox::new(&mut dialog.clean, "Drop objects first").show(ui);
                         ui.add_space(space::S4);
                     }
-                    if dialog.restore && postgres {
+                    let transactions = postgres
+                        || (builtin && dialog.source.driver != DriverKind::ClickHouse);
+                    if dialog.restore && transactions {
                         Checkbox::new(&mut dialog.single_transaction, "All or nothing").show(ui);
                     }
                 });
-                field(ui, "Tools folder", |ui| {
-                    TextInput::new(&mut dialog.folder)
-                        .label("Tools folder")
-                        .hint("empty: the PATH (e.g. /usr/lib/postgresql/17/bin)")
-                        .id_salt("db-dump-folder")
-                        .show(ui);
-                });
+                if !builtin {
+                    field(ui, "Tools folder", |ui| {
+                        TextInput::new(&mut dialog.folder)
+                            .label("Tools folder")
+                            .hint("empty: the PATH (e.g. /usr/lib/postgresql/17/bin)")
+                            .id_salt("db-dump-folder")
+                            .show(ui);
+                    });
+                }
             });
+            if builtin {
+                note(
+                    ui,
+                    if dialog.restore {
+                        "The IDE runs the script's statements in order, on its own connection."
+                    } else {
+                        "Made by the IDE (no server tools): an SQL script with the structure and the rows as INSERTs."
+                    },
+                    false,
+                );
+                match (dialog.restore, dialog.source.driver) {
+                    (true, DriverKind::Oracle) => note(
+                        ui,
+                        "Oracle commits each CREATE and DROP: \"All or nothing\" undoes only the rows.",
+                        false,
+                    ),
+                    (true, DriverKind::ClickHouse) => note(
+                        ui,
+                        "ClickHouse has no transactions: what ran before a failure stays.",
+                        false,
+                    ),
+                    _ => {}
+                }
+            }
             // The tool and its fit with the server.
             match (&dialog.found, &dialog.detector) {
                 (_, Some(_)) => {
@@ -1893,20 +2022,21 @@ fn dump_dialog(
             if let Some(error) = &dialog.detect_error {
                 note(ui, &format!("Could not read the server's version: {error}"), true);
             }
-            if phpide_core::host::sandboxed() {
+            if phpide_core::host::sandboxed() && !builtin {
                 note(
                     ui,
                     "The tool runs on this computer (outside the Flatpak): the file must be in your home folder.",
                     false,
                 );
             }
-            if dialog.source.ssh.is_some() {
+            if dialog.source.ssh.is_some() && !builtin {
                 note(
                     ui,
                     "Through the SSH tunnel: the host and port become the tunnel's local end when it runs.",
                     false,
                 );
             }
+            if !builtin {
             ui.add_space(space::S3);
             ui.horizontal(|ui| {
                 ui.label(
@@ -1938,6 +2068,7 @@ fn dump_dialog(
                 dialog.edited = true;
             }
             note(ui, "The password goes in a file only you can read, removed when the tool ends.", false);
+            }
             if !dialog.output.is_empty() || running || dialog.exit.is_some() {
                 ui.add_space(space::S3);
                 egui::Frame::new()
@@ -1975,6 +2106,7 @@ fn dump_dialog(
                     false,
                 ),
                 Some(Ok(code)) => note(ui, &format!("The tool failed (exit {code}): see its output above."), true),
+                Some(Err(error)) if builtin => note(ui, error, true),
                 Some(Err(error)) => note(ui, &format!("Could not run it: {error}"), true),
                 None => {
                     if !running {
@@ -2112,7 +2244,9 @@ impl super::DatabaseState {
         let Some(source) = self.source(id).cloned() else {
             return;
         };
-        if tools::Tool::dump(source.driver).is_none() {
+        if tools::Tool::dump(source.driver).is_none()
+            && !phpide_db::sqldump::supported(source.driver)
+        {
             self.status = "SQLite files are copied as they are: there is nothing to dump".into();
             return;
         }

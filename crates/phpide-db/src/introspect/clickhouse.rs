@@ -449,6 +449,18 @@ mod tests {
         let analyzed = crate::plan::explain(s, query, true).unwrap();
         assert!(analyzed.analyzed && analyzed.execution_ms.is_some());
         assert_eq!(analyzed.root.actual_rows, Some(3.0));
+        // Each step's time and rows (L-36), from the processors' log.
+        assert_eq!(analyzed.note, None, "{analyzed:#?}");
+        let read = analyzed
+            .root
+            .walk()
+            .into_iter()
+            .map(|(_, node)| node)
+            .find(|node| node.operation.starts_with("ReadFromMergeTree"))
+            .unwrap();
+        assert_eq!(read.actual_rows, Some(989.0), "{read:?}");
+        assert!(read.time_ms.is_some());
+        assert!(analyzed.by_time());
         let change = crate::plan::explain(
             s,
             "INSERT INTO phpide_x.events (id, at) SELECT 1, now()",

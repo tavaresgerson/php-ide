@@ -8,13 +8,18 @@
 //!   there is nothing to fall back from).
 //! - A server-side session (`session_id`) keeps `USE`, `SET` and temporary
 //!   tables between statements, as a connection would. An expired session
-//!   (an hour idle) is replaced by a new one.
+//!   (an hour idle) is made again with the `USE` and `SET` run before
+//!   (temporary tables are gone with it).
 //! - Rows come as `TabSeparatedWithNamesAndTypes`, which keeps bytes and
-//!   gives each column's type; a statement with a `FORMAT` of its own shows
-//!   its output as text lines.
+//!   gives each column's type; `Array`, `Tuple`, `Map` and `Nested` values
+//!   become JSON documents, and go back with `JSONExtract`. A statement with
+//!   a `FORMAT` of its own shows its output, in that format, as lines.
 //! - Cancel closes the socket and kills the query on the server
 //!   (`KILL QUERY`, by its `query_id`).
-//! - No transactions; rows are not edited in place (inserted only).
+//! - No transactions. A row of the data editor is changed with a mutation
+//!   (`ALTER TABLE … UPDATE`) and deleted with `DELETE FROM`, both waited
+//!   for; the row is found by the values of its columns, and nothing changes
+//!   unless exactly one row matches (L-36).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -70,6 +75,9 @@ struct Running {
 pub struct ClickHouseSession {
     endpoint: Endpoint,
     session_id: String,
+    /// `USE` and `SET` statements run, in order, to make again a session
+    /// the server let expire (L-37).
+    replay: Vec<(String, String)>,
     running: Arc<Mutex<Running>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -477,17 +485,22 @@ impl Driver for ClickHouseDriver {
     }
 
     fn connect(&self, url: &str) -> Result<Box<dyn DbSession>, IdeError> {
-        crate::tls::install_provider();
-        let endpoint = endpoint(url)?;
-        let session = ClickHouseSession {
-            endpoint,
-            session_id: next_id("session"),
-            running: Arc::new(Mutex::new(Running::default())),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-        session.start()?;
-        Ok(Box::new(session))
+        open(url).map(|session| Box::new(session) as Box<dyn DbSession>)
     }
+}
+
+fn open(url: &str) -> Result<ClickHouseSession, IdeError> {
+    crate::tls::install_provider();
+    let endpoint = endpoint(url)?;
+    let session = ClickHouseSession {
+        endpoint,
+        session_id: next_id("session"),
+        replay: Vec::new(),
+        running: Arc::new(Mutex::new(Running::default())),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    session.start()?;
+    Ok(session)
 }
 
 /// `Nullable(T)`, `LowCardinality(T)` → `T`.
@@ -563,11 +576,179 @@ fn value(field: &[u8], ty: &str) -> Value {
         "Time" | "Time64" => Value::Time(text()),
         "DateTime" | "DateTime64" => Value::Timestamp(text()),
         "JSON" | "Object" => Value::Json(text()),
+        // Composite values as JSON documents (L-37): arrays and tuples as
+        // arrays, maps as objects.
+        "Array" | "Tuple" | "Map" | "Nested" => match composite_json(&text()) {
+            Some(json) => Value::Json(json.to_string()),
+            None => Value::Text(text()),
+        },
         "String" | "FixedString" => match String::from_utf8(bytes) {
             Ok(text) => Value::Text(text),
             Err(invalid) => Value::Bytes(invalid.into_bytes()),
         },
         _ => Value::Text(text()),
+    }
+}
+
+/// A ClickHouse value written as a literal (`['a','b']`, `(1,'x')`,
+/// `{'k':1}`, `NULL`, numbers) as JSON.
+pub fn composite_json(text: &str) -> Option<serde_json::Value> {
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl Reader<'_> {
+        fn skip(&mut self) {
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                self.at += 1;
+            }
+        }
+        fn eat(&mut self, byte: u8) -> bool {
+            self.skip();
+            if self.bytes.get(self.at) == Some(&byte) {
+                self.at += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn list(&mut self, close: u8) -> Option<Vec<serde_json::Value>> {
+            let mut items = Vec::new();
+            if self.eat(close) {
+                return Some(items);
+            }
+            loop {
+                items.push(self.value()?);
+                if self.eat(close) {
+                    return Some(items);
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+            }
+        }
+        fn string(&mut self) -> Option<String> {
+            let mut out = Vec::new();
+            loop {
+                let byte = *self.bytes.get(self.at)?;
+                self.at += 1;
+                match byte {
+                    b'\'' => return String::from_utf8(out).ok(),
+                    b'\\' => {
+                        let escaped = *self.bytes.get(self.at)?;
+                        self.at += 1;
+                        out.push(match escaped {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'r' => b'\r',
+                            b'0' => 0,
+                            b'b' => 8,
+                            b'f' => 12,
+                            other => other,
+                        });
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        fn value(&mut self) -> Option<serde_json::Value> {
+            use serde_json::Value as J;
+            self.skip();
+            match *self.bytes.get(self.at)? {
+                b'[' => {
+                    self.at += 1;
+                    self.list(b']').map(J::Array)
+                }
+                b'(' => {
+                    self.at += 1;
+                    self.list(b')').map(J::Array)
+                }
+                b'{' => {
+                    self.at += 1;
+                    let mut map = serde_json::Map::new();
+                    if self.eat(b'}') {
+                        return Some(J::Object(map));
+                    }
+                    loop {
+                        let key = match self.value()? {
+                            J::String(key) => key,
+                            other => other.to_string(),
+                        };
+                        if !self.eat(b':') {
+                            return None;
+                        }
+                        map.insert(key, self.value()?);
+                        if self.eat(b'}') {
+                            return Some(J::Object(map));
+                        }
+                        if !self.eat(b',') {
+                            return None;
+                        }
+                    }
+                }
+                b'\'' => {
+                    self.at += 1;
+                    self.string().map(J::String)
+                }
+                _ => {
+                    let start = self.at;
+                    while self.bytes.get(self.at).is_some_and(|b| {
+                        !matches!(b, b',' | b']' | b')' | b'}' | b':') && !b.is_ascii_whitespace()
+                    }) {
+                        self.at += 1;
+                    }
+                    let word = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+                    Some(match word {
+                        "NULL" | "null" => J::Null,
+                        "true" => J::Bool(true),
+                        "false" => J::Bool(false),
+                        number if !number.contains(['.', 'e', 'E']) => {
+                            match number.parse::<i64>() {
+                                Ok(int) => J::from(int),
+                                Err(_) => match number.parse::<u64>() {
+                                    Ok(big) => J::from(big),
+                                    // Int128 and wider: as text, exact.
+                                    Err(_) => J::String(number.to_string()),
+                                },
+                            }
+                        }
+                        number => match number.parse::<f64>() {
+                            Ok(float) if float.is_finite() => J::from(float),
+                            // nan, inf: as text.
+                            _ => J::String(number.to_string()),
+                        },
+                    })
+                }
+            }
+        }
+    }
+    let mut reader = Reader {
+        bytes: text.as_bytes(),
+        at: 0,
+    };
+    let value = reader.value()?;
+    reader.skip();
+    (reader.at == reader.bytes.len()).then_some(value)
+}
+
+/// A value for a column of type `ty`: a JSON document as the column's own
+/// value (`JSONExtract`), anything else as its literal.
+fn literal_for(value: &Value, ty: Option<&str>) -> String {
+    match (value, ty) {
+        (Value::Json(json), Some(ty))
+            if !matches!(base_type(ty).split('(').next(), Some("JSON" | "Object")) =>
+        {
+            format!(
+                "JSONExtract({}, {})",
+                crate::grid::sql_literal(DriverKind::ClickHouse, &Value::Text(json.clone())),
+                crate::grid::sql_literal(DriverKind::ClickHouse, &Value::Text(ty.to_string()))
+            )
+        }
+        (value, _) => crate::grid::sql_literal(DriverKind::ClickHouse, value),
     }
 }
 
@@ -611,6 +792,9 @@ impl ClickHouseSession {
         ];
         if let Some(id) = query_id {
             params.push(("query_id", id.to_string()));
+            // A session the server let expire is said so (and made again
+            // with its USE and SET), not quietly replaced by a bare one.
+            params.push(("session_check", "1".to_string()));
         }
         params
     }
@@ -627,6 +811,9 @@ impl ClickHouseSession {
                     renewed = true;
                     self.session_id = next_id("session");
                     self.start()?;
+                    for (_, statement) in self.replay.clone() {
+                        self.endpoint.text(&statement, &self.params(None))?;
+                    }
                 }
                 // A query stopped a moment ago still holds the session
                 // while the server winds it down.
@@ -637,8 +824,66 @@ impl ClickHouseSession {
                         return Err(cancelled_error());
                     }
                 }
+                Ok(ran) => {
+                    self.remember(sql);
+                    return Ok(ran);
+                }
                 other => return other,
             }
+        }
+    }
+
+    /// Keeps a `USE` or `SET` for a session made again; a later one for
+    /// the same thing takes the place of the earlier.
+    fn remember(&mut self, sql: &str) {
+        use phpide_sql::analysis::first_keyword;
+        let dialect = phpide_sql::Dialect::ClickHouse;
+        let key = match first_keyword(sql, dialect).as_deref() {
+            Some("use") => "use".to_string(),
+            Some("set") => {
+                let names: Vec<String> = sql
+                    .trim()
+                    .trim_end_matches(';')
+                    .get(3..)
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|part| {
+                        part.split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                format!("set {}", names.join(","))
+            }
+            _ => return,
+        };
+        self.replay.retain(|(known, _)| *known != key);
+        self.replay
+            .push((key, sql.trim().trim_end_matches(';').to_string()));
+    }
+
+    /// The types of a table's columns.
+    fn column_types(
+        &mut self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let text = |name: &str| {
+            crate::grid::sql_literal(DriverKind::ClickHouse, &Value::Text(name.into()))
+        };
+        let database = schema.map_or_else(|| "currentDatabase()".to_string(), text);
+        let sql = format!(
+            "SELECT name, type FROM system.columns WHERE database = {database} AND table = {}",
+            text(table)
+        );
+        match self.execute(&sql, &QueryOptions::default()) {
+            Ok(ExecResult::Rows { rows, .. }) => rows
+                .iter()
+                .filter_map(|row| Some((row.first()?.display(), row.get(1)?.display())))
+                .collect(),
+            _ => Default::default(),
         }
     }
 
@@ -817,13 +1062,49 @@ fn stop(endpoint: &Endpoint, running: &Mutex<Running>) {
     }
 }
 
-fn unsupported(what: &str) -> IdeError {
-    error(
-        "clickhouse.edit",
-        ErrorKind::InvalidInput,
-        format!("ClickHouse {what}"),
-        "change the rows with ALTER TABLE … UPDATE/DELETE in a console",
-    )
+/// `column = value` (or `isNull`) for each key column.
+fn row_condition(key: &[(String, Value)]) -> String {
+    key.iter()
+        .map(|(column, value)| {
+            let column = crate::grid::quote_ident(DriverKind::ClickHouse, column);
+            match value {
+                Value::Null => format!("isNull({column})"),
+                value => format!(
+                    "{column} = {}",
+                    crate::grid::sql_literal(DriverKind::ClickHouse, value)
+                ),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+impl ClickHouseSession {
+    /// How many rows match `condition` in `table`; an edit goes on only
+    /// when it is one.
+    fn matching(&mut self, table: &str, condition: &str) -> Result<u64, IdeError> {
+        let read = self.execute(
+            &format!("SELECT count() FROM {table} WHERE {condition}"),
+            &QueryOptions::default(),
+        )?;
+        let count = match read {
+            ExecResult::Rows { rows, .. } => rows
+                .first()
+                .and_then(|row| row.first())
+                .map(|value| value.display().parse::<u64>().unwrap_or(0))
+                .unwrap_or(0),
+            ExecResult::Affected { .. } => 0,
+        };
+        if count > 1 {
+            return Err(error(
+                "clickhouse.edit",
+                ErrorKind::InvalidInput,
+                format!("{count} rows have these values: the change would reach them all"),
+                "change them with ALTER TABLE … UPDATE/DELETE in a console",
+            ));
+        }
+        Ok(count)
+    }
 }
 
 impl DbSession for ClickHouseSession {
@@ -941,8 +1222,48 @@ impl DbSession for ClickHouseSession {
         Ok(())
     }
 
-    fn update_row(&mut self, _: &RowUpdate) -> Result<u64, IdeError> {
-        Err(unsupported("rows are not updated one by one"))
+    fn update_row(&mut self, update: &RowUpdate) -> Result<u64, IdeError> {
+        if update.key.is_empty() || update.changes.is_empty() {
+            return Err(error(
+                "clickhouse.update",
+                ErrorKind::InvalidInput,
+                "a key and at least one change are required",
+                "report this",
+            ));
+        }
+        let kind = DriverKind::ClickHouse;
+        let table = crate::grid::qualified(kind, update.schema.as_deref(), &update.table);
+        // The row as it was read: its key and the old values changed.
+        let mut found: Vec<(String, Value)> = update.key.clone();
+        for change in &update.changes {
+            if !found.iter().any(|(column, _)| *column == change.column) {
+                found.push((change.column.clone(), change.old.clone()));
+            }
+        }
+        let condition = row_condition(&found);
+        if self.matching(&table, &condition)? == 0 {
+            return Ok(0);
+        }
+        let types = self.column_types(update.schema.as_deref(), &update.table);
+        let sets = update
+            .changes
+            .iter()
+            .map(|change| {
+                format!(
+                    "{} = {}",
+                    crate::grid::quote_ident(kind, &change.column),
+                    literal_for(&change.new, types.get(&change.column).map(String::as_str))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.execute(
+            &format!(
+                "ALTER TABLE {table} UPDATE {sets} WHERE {condition} SETTINGS mutations_sync = 2"
+            ),
+            &QueryOptions::default(),
+        )?;
+        Ok(1)
     }
 
     fn insert_row(&mut self, insert: &RowInsert) -> Result<u64, IdeError> {
@@ -953,10 +1274,19 @@ impl DbSession for ClickHouseSession {
             .map(|(column, _)| crate::grid::quote_ident(self.kind(), column))
             .collect::<Vec<_>>()
             .join(", ");
+        let types = if insert
+            .values
+            .iter()
+            .any(|(_, value)| matches!(value, Value::Json(_)))
+        {
+            self.column_types(insert.schema.as_deref(), &insert.table)
+        } else {
+            Default::default()
+        };
         let values = insert
             .values
             .iter()
-            .map(|(_, value)| crate::grid::sql_literal(self.kind(), value))
+            .map(|(column, value)| literal_for(value, types.get(column).map(String::as_str)))
             .collect::<Vec<_>>()
             .join(", ");
         match self.execute(
@@ -968,8 +1298,39 @@ impl DbSession for ClickHouseSession {
         }
     }
 
-    fn delete_row(&mut self, _: &RowDelete) -> Result<u64, IdeError> {
-        Err(unsupported("rows are not deleted one by one"))
+    fn delete_row(&mut self, delete: &RowDelete) -> Result<u64, IdeError> {
+        if delete.key.is_empty() {
+            return Err(error(
+                "clickhouse.delete",
+                ErrorKind::InvalidInput,
+                "a delete needs the row's values",
+                "report this",
+            ));
+        }
+        let table = crate::grid::qualified(
+            DriverKind::ClickHouse,
+            delete.schema.as_deref(),
+            &delete.table,
+        );
+        let condition = row_condition(&delete.key);
+        if self.matching(&table, &condition)? == 0 {
+            return Ok(0);
+        }
+        // A lightweight delete, waited for (`ALTER TABLE … DELETE` where the
+        // table does not take it).
+        let light = self.execute(
+            &format!("DELETE FROM {table} WHERE {condition} SETTINGS lightweight_deletes_sync = 2"),
+            &QueryOptions::default(),
+        );
+        if light.is_err() {
+            self.execute(
+                &format!(
+                    "ALTER TABLE {table} DELETE WHERE {condition} SETTINGS mutations_sync = 2"
+                ),
+                &QueryOptions::default(),
+            )?;
+        }
+        Ok(1)
     }
 
     fn stream(&mut self, sql: &str, batch: usize, sink: &mut RowSink<'_>) -> Result<u64, IdeError> {
@@ -1016,7 +1377,37 @@ mod tests {
             value(b"2024-01-01 10:00:00.500", "DateTime64(3)"),
             Value::Timestamp("2024-01-01 10:00:00.500".into())
         );
-        assert_eq!(value(b"[1,2]", "Array(UInt8)"), Value::Text("[1,2]".into()));
+        assert_eq!(value(b"[1,2]", "Array(UInt8)"), Value::Json("[1,2]".into()));
+        assert_eq!(
+            value(b"(1,'x')", "Tuple(UInt8, String)"),
+            Value::Json("[1,\"x\"]".into())
+        );
+    }
+
+    #[test]
+    fn composite_values_read_as_json() {
+        let json = |text: &str| composite_json(text).map(|value| value.to_string());
+        assert_eq!(
+            json("['a','it\\'s',NULL]").as_deref(),
+            Some("[\"a\",\"it's\",null]")
+        );
+        assert_eq!(
+            json("{'k':[1,2.5],'n':(true,'\\n')}").as_deref(),
+            Some("{\"k\":[1,2.5],\"n\":[true,\"\\n\"]}")
+        );
+        assert_eq!(json("{1:'one'}").as_deref(), Some("{\"1\":\"one\"}"));
+        assert_eq!(
+            json("[18446744073709551615,170141183460469231731687303715884105727]").as_deref(),
+            Some("[18446744073709551615,\"170141183460469231731687303715884105727\"]")
+        );
+        assert_eq!(json("[]").as_deref(), Some("[]"));
+        assert_eq!(json("['open"), None);
+        assert_eq!(json("[1] x"), None);
+        assert_eq!(
+            literal_for(&Value::Json("[\"x\"]".into()), Some("Array(String)")),
+            "JSONExtract('[\"x\"]', 'Array(String)')"
+        );
+        assert_eq!(literal_for(&Value::Int(1), Some("UInt8")), "1");
     }
 
     #[test]
@@ -1146,7 +1537,7 @@ mod tests {
         );
         assert_eq!(rows[0][4], Value::Date("2024-02-29".into()));
         assert_eq!(rows[0][5], Value::Bool(true));
-        assert_eq!(rows[0][6], Value::Text("['a','b']".into()));
+        assert_eq!(rows[0][6], Value::Json("[\"a\",\"b\"]".into()));
         assert_eq!(rows[0][7], Value::Decimal("18446744073709551615".into()));
         assert_eq!(rows[1][1], Value::Null);
 
@@ -1181,8 +1572,93 @@ mod tests {
             ],
         };
         assert_eq!(s.insert_row(&insert).unwrap(), 1);
+        // A document goes into a composite column as its value (L-37).
+        let with_tags = RowInsert {
+            schema: Some("phpide".into()),
+            table: "phpide_gate".into(),
+            values: vec![
+                ("id".into(), Value::Int(9)),
+                ("tags".into(), Value::Json("[\"x\",\"y\"]".into())),
+            ],
+        };
+        assert_eq!(s.insert_row(&with_tags).unwrap(), 1);
+        let ExecResult::Rows { rows, .. } =
+            run(&mut s, "SELECT tags FROM phpide_gate WHERE id = 9")
+        else {
+            panic!("tags")
+        };
+        assert_eq!(rows[0][0], Value::Json("[\"x\",\"y\"]".into()));
+        run(&mut s, "DELETE FROM phpide_gate WHERE id = 9");
         assert!(s.begin().is_err());
         assert!(!s.in_transaction());
+
+        // Rows changed and deleted from the data editor (L-36): found by
+        // their values, only when one row matches.
+        let row3 = |name: &str| {
+            vec![
+                ("id".to_string(), Value::Int(3)),
+                ("name".to_string(), Value::Text(name.into())),
+            ]
+        };
+        let rename = |old: &str, new: &str| RowUpdate {
+            schema: Some("phpide".into()),
+            table: "phpide_gate".into(),
+            key: row3(old),
+            changes: vec![ColumnUpdate {
+                column: "amount".into(),
+                old: Value::Decimal("1.5".into()),
+                new: Value::Decimal(new.into()),
+            }],
+        };
+        assert_eq!(s.update_row(&rename("it's", "2.25")).unwrap(), 1);
+        // Read again: what was there before is gone (a stale edit).
+        assert_eq!(s.update_row(&rename("it's", "9")).unwrap(), 0);
+        let ExecResult::Rows { rows, .. } = s
+            .execute(
+                "SELECT amount FROM phpide_gate WHERE id = 3",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+        else {
+            panic!("rows")
+        };
+        assert_eq!(rows[0][0].display(), "2.25");
+        s.execute(
+            "INSERT INTO phpide_gate (id, name, amount) VALUES (4, 'twin', 1), (4, 'twin', 1)",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let twins = RowDelete {
+            schema: Some("phpide".into()),
+            table: "phpide_gate".into(),
+            key: vec![
+                ("id".into(), Value::Int(4)),
+                ("name".into(), Value::Text("twin".into())),
+            ],
+        };
+        let error = s.delete_row(&twins).unwrap_err();
+        assert!(error.message.contains("2 rows"), "{error:?}");
+        let gone = RowDelete {
+            schema: Some("phpide".into()),
+            table: "phpide_gate".into(),
+            key: row3("it's"),
+        };
+        assert_eq!(s.delete_row(&gone).unwrap(), 1);
+        let ExecResult::Rows { rows, .. } = s
+            .execute(
+                "SELECT count() FROM phpide_gate WHERE id = 3",
+                &QueryOptions::default(),
+            )
+            .unwrap()
+        else {
+            panic!("rows")
+        };
+        assert_eq!(rows[0][0].display(), "0");
+        s.execute(
+            "DELETE FROM phpide_gate WHERE id = 4",
+            &QueryOptions::default(),
+        )
+        .unwrap();
 
         // A result cut at max_rows; then cancel of a long query.
         let big = "SELECT number FROM system.numbers LIMIT 10000000";
@@ -1229,5 +1705,38 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("UNKNOWN_TABLE"), "{error:?}");
         run(&mut s, "DROP TABLE phpide_gate");
+    }
+
+    /// A session the server let expire comes back with its USE and SET
+    /// (L-37).
+    #[test]
+    fn an_expired_session_comes_back_as_it_was() {
+        let Ok(url) = std::env::var("PHPIDE_TEST_CLICKHOUSE_URL") else {
+            eprintln!("BLOCKED: PHPIDE_TEST_CLICKHOUSE_URL missing; the session was not checked");
+            return;
+        };
+        let mut s = open(&url).unwrap();
+        let plain = QueryOptions::default();
+        s.execute("CREATE DATABASE IF NOT EXISTS phpide_replay", &plain)
+            .unwrap();
+        s.execute("USE phpide_replay", &plain).unwrap();
+        s.execute("SET max_threads = 3", &plain).unwrap();
+        s.execute("SET max_threads = 2, max_block_size = 1234", &plain)
+            .unwrap();
+        assert_eq!(s.replay.len(), 3);
+        // The server forgot the session.
+        s.session_id = next_id("session");
+        let ExecResult::Rows { rows, .. } = s
+            .execute(
+                "SELECT currentDatabase(), getSetting('max_threads'), getSetting('max_block_size')",
+                &plain,
+            )
+            .unwrap()
+        else {
+            panic!("rows")
+        };
+        let row: Vec<String> = rows[0].iter().map(Value::display).collect();
+        assert_eq!(row, ["phpide_replay", "2", "1234"]);
+        s.execute("DROP DATABASE phpide_replay", &plain).unwrap();
     }
 }

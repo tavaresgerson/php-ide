@@ -10,6 +10,11 @@
 //!   `verify-full` check it (`verify-ca` without the name: one handshake
 //!   first finds a name the certificate is for, see `tds_tls`);
 //!   `sslcert`/`sslkey` (with `sslpassword`) send a client certificate.
+//! - `authentication`: `sql` (the default, a SQL Server login), the
+//!   Microsoft Entra ID ones (`ActiveDirectoryInteractive`, `…Password`,
+//!   `…ServicePrincipal`, `…AzCli`/`…Default`, `…AccessToken`, see
+//!   [`super::entra`]), and on Windows `windows` (a domain user and
+//!   password, `DOMAIN\user`) and `integrated` (the user logged in).
 //! - Each statement is a batch of its own; statements that change rows
 //!   (`INSERT`, `UPDATE`, `DELETE`, `MERGE` without `OUTPUT`) go as RPC
 //!   calls, so the server reports the rows affected.
@@ -170,8 +175,10 @@ fn config_error(message: impl Into<String>, action: &str) -> IdeError {
 }
 
 /// The client settings of a data source URL, where to open the socket,
-/// and the TLS options.
-fn config(url: &str) -> Result<(Config, NetUrl, TlsOptions), IdeError> {
+/// the TLS options, and the Entra ID login whose token `connect` gets.
+fn config(
+    url: &str,
+) -> Result<(Config, NetUrl, TlsOptions, Option<super::entra::Login>), IdeError> {
     let (url, tls) = TlsOptions::from_url(url)?;
     let parts = NetUrl::parse(&url)?;
     let mut config = Config::new();
@@ -186,16 +193,45 @@ fn config(url: &str) -> Result<(Config, NetUrl, TlsOptions), IdeError> {
         config.database(&parts.database);
     }
     config.application_name("PHP IDE");
-    match parts.param("authentication") {
-        Some("sql") | None => {
+    let mut entra = None;
+    match parts.param("authentication").map(str::to_ascii_lowercase).as_deref() {
+        Some("sql") | Some("sqlpassword") | Some("") | None => {
             config.authentication(AuthMethod::sql_server(&parts.user, &parts.password));
         }
-        Some(other) => {
+        #[cfg(windows)]
+        Some("windows" | "ntlm") => {
+            config.authentication(AuthMethod::windows(&parts.user, &parts.password));
+        }
+        #[cfg(windows)]
+        Some("integrated" | "activedirectoryintegrated") => {
+            config.authentication(AuthMethod::Integrated);
+        }
+        #[cfg(not(windows))]
+        Some(other @ ("windows" | "ntlm" | "integrated" | "activedirectoryintegrated")) => {
             return Err(config_error(
-                format!("authentication={other} is not supported"),
-                "use a SQL Server login (authentication=sql, the default)",
+                format!("authentication={other} (a Windows login) works in the IDE on Windows"),
+                "use a SQL Server login or Microsoft Entra ID (ActiveDirectoryInteractive, …Password, …AzCli)",
             ))
         }
+        Some(other) => match super::entra::Method::parse(other) {
+            Some(method) => {
+                entra = Some(super::entra::Login {
+                    method,
+                    user: parts.user.clone(),
+                    password: parts.password.clone(),
+                    tenant: parts.param("tenant").unwrap_or_default().to_string(),
+                    client_id: parts.param("clientid").unwrap_or_default().to_string(),
+                });
+            }
+            None => {
+                return Err(config_error(
+                    format!("authentication={other} is not supported"),
+                    "use sql, ActiveDirectoryInteractive, ActiveDirectoryPassword, \
+                     ActiveDirectoryServicePrincipal, ActiveDirectoryAzCli or \
+                     ActiveDirectoryAccessToken",
+                ))
+            }
+        },
     }
     match (&tls.client_cert, &tls.client_key) {
         // A key with a password goes decrypted, in a private file, while
@@ -229,7 +265,7 @@ fn config(url: &str) -> Result<(Config, NetUrl, TlsOptions), IdeError> {
             }
         }
     }
-    Ok((config, parts, tls))
+    Ok((config, parts, tls, entra))
 }
 
 fn silent() -> IdeError {
@@ -282,7 +318,11 @@ async fn open(mut config: Config, parts: &NetUrl) -> Result<Conn, tiberius::erro
 fn connect(url: &str) -> Result<(Conn, tokio::runtime::Runtime), IdeError> {
     // The client builds its TLS settings with the process's provider.
     crate::tls::install_provider();
-    let (mut config, parts, tls) = config(url)?;
+    let (mut config, parts, tls, entra) = config(url)?;
+    if let Some(login) = &entra {
+        let token = super::entra::token(login, &super::entra::send, &super::entra::open_browser)?;
+        config.authentication(AuthMethod::aad_token(token));
+    }
     let runtime = runtime()?;
     let _key = match (&tls.client_cert, &tls.client_key, &tls.key_password) {
         (Some(cert), Some(key), Some(password)) => {
@@ -1120,13 +1160,34 @@ mod tests {
 
     #[test]
     fn options_from_the_url() {
-        let (_, parts, _) = config("sqlserver://sa:pw@db:1433/app?sslmode=require").unwrap();
+        let (_, parts, _, entra) = config("sqlserver://sa:pw@db:1433/app?sslmode=require").unwrap();
+        assert_eq!(entra, None);
         assert_eq!(
             (parts.host.as_str(), parts.database.as_str()),
             ("db", "app")
         );
         assert!(config("sqlserver://sa@db/app?sslcert=/c.pem").is_err());
         assert!(config("sqlserver://sa@db/app?authentication=kerberos").is_err());
+        let (_, _, _, entra) = config(
+            "sqlserver://ana%40contoso.com:pw@x.database.windows.net/app\
+             ?authentication=ActiveDirectoryPassword&tenant=contoso.com",
+        )
+        .unwrap();
+        let entra = entra.expect("an Entra ID login");
+        assert_eq!(entra.method, super::super::entra::Method::Password);
+        assert_eq!(
+            (
+                entra.user.as_str(),
+                entra.password.as_str(),
+                entra.tenant.as_str()
+            ),
+            ("ana@contoso.com", "pw", "contoso.com")
+        );
+        #[cfg(not(windows))]
+        assert!(config("sqlserver://d%5Cu:pw@db/app?authentication=windows")
+            .unwrap_err()
+            .message
+            .contains("on Windows"));
     }
 
     fn server(variable: &str, what: &str) -> Option<String> {

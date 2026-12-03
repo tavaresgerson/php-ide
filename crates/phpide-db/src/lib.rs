@@ -17,6 +17,7 @@ pub mod introspect;
 pub mod nosql;
 pub mod plan;
 pub mod secrets;
+pub mod sqldump;
 pub mod statements;
 pub mod tls;
 pub mod tools;
@@ -26,10 +27,12 @@ pub mod value;
 
 pub mod drivers {
     pub mod clickhouse;
+    pub mod entra;
     pub mod fake;
     pub mod mysql;
     pub(crate) mod net;
     pub mod oracle;
+    pub mod oracle_client;
     pub mod postgres;
     pub mod remote;
     pub mod sqlite;

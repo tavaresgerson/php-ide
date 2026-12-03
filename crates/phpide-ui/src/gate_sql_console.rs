@@ -1230,7 +1230,7 @@ fn gate_sql_console_clickhouse() {
     );
     assert!(!console_file(&h, &path).manual);
 
-    // The data editor reads the table and says why it edits nothing.
+    // The data editor reads the table, and may change its rows.
     let schema = h.state().db.catalogs[&id]
         .list
         .as_ref()
@@ -1251,10 +1251,10 @@ fn gate_sql_console_clickhouse() {
     assert_eq!(h.state().db.tabs.active_tab().unwrap().error, None);
     h.run_steps(3);
     assert_eq!(h.state().db.tabs.active_tab().unwrap().page_rows(), 30);
+    // The rows are edited too (L-36): found by their values.
     assert!(
-        h.query_by_label_contains("Read-only: ClickHouse changes rows")
-            .is_some(),
-        "the reason is shown"
+        h.query_by_label_contains("Read-only").is_none(),
+        "the table is editable"
     );
     let unnamed = crate::gate_a11y::unnamed(&h);
     assert!(unnamed.is_empty(), "unnamed controls: {unnamed:?}");

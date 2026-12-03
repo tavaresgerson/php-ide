@@ -697,8 +697,43 @@ fn table_info(app: &mut PhpIdeApp, index: usize) -> TableInfo {
     let meta = app.db.table_meta(index);
     let key = if read_only {
         Err("the data source is read-only".to_string())
+    } else if tab.data.is_none() {
+        Err("loading".to_string())
     } else if kind == DriverKind::ClickHouse {
-        Err("ClickHouse changes rows with ALTER TABLE … UPDATE or DELETE, not one at a time".into())
+        // No unique keys: a row is found by the values of its plain columns
+        // (the driver changes nothing unless exactly one row matches, L-36).
+        match meta {
+            None if loaded => Err("the table is not in the catalog; refresh the schema".into()),
+            None => Err("reading the table's columns…".to_string()),
+            Some(table) if table.kind != phpide_db::introspect::TableKind::Table => {
+                Err(format!("a {} is read-only here", table.kind.label()))
+            }
+            Some(table) => {
+                let plain = |type_name: &str| {
+                    let inner = type_name
+                        .strip_prefix("Nullable(")
+                        .or_else(|| type_name.strip_prefix("LowCardinality("))
+                        .unwrap_or(type_name);
+                    ![
+                        "Array", "Map", "Tuple", "Nested", "JSON", "Object", "Float", "Variant",
+                        "Dynamic",
+                    ]
+                    .iter()
+                    .any(|prefix| inner.starts_with(prefix))
+                };
+                let key: Vec<usize> = table
+                    .columns
+                    .iter()
+                    .filter(|column| column.generated.is_none() && plain(&column.type_name))
+                    .filter_map(|column| position(&column.name))
+                    .collect();
+                if key.is_empty() {
+                    Err("no column finds a row again".into())
+                } else {
+                    Ok(key)
+                }
+            }
+        }
     } else if tab.data.is_none() {
         Err("loading".to_string())
     } else {
