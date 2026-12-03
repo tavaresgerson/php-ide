@@ -85,6 +85,23 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
 /// Connects with the TLS options of the URL (see [`crate::tls`]).
 /// `hostaddr` (the local end of an SSH tunnel) is where the connection
 /// goes; the host of the URL stays the name that TLS checks.
+/// The address of `host` that accepts a connection, when it is not the
+/// first one the name resolves to (`None` otherwise, or for an address).
+fn answering_address(host: &str, port: u16) -> Option<String> {
+    use std::net::ToSocketAddrs;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let addresses: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    if addresses.len() < 2 {
+        return None;
+    }
+    let answering = addresses.iter().position(|address| {
+        std::net::TcpStream::connect_timeout(address, std::time::Duration::from_secs(3)).is_ok()
+    })?;
+    (answering > 0).then(|| addresses[answering].ip().to_string())
+}
+
 fn connect(url: &str) -> Result<Conn, IdeError> {
     crate::tls::install_provider();
     let (url, tls) = TlsOptions::from_url(url)?;
@@ -92,6 +109,10 @@ fn connect(url: &str) -> Result<Conn, IdeError> {
     let opts = Opts::from_url(&url).map_err(|error| db_error("mysql.url", error))?;
     let name = opts.get_ip_or_hostname().into_owned();
     let port = opts.get_tcp_port();
+    // The `mysql` crate tries only the first address of a name: where
+    // `localhost` is `::1` first and the server listens on 127.0.0.1, the
+    // one that answers is taken (as `hostaddr`: TLS still checks the name).
+    let address = address.or_else(|| answering_address(&name, port));
     let opts: Opts = match &address {
         Some(address) => OptsBuilder::from_opts(opts)
             .ip_or_hostname(Some(address.clone()))

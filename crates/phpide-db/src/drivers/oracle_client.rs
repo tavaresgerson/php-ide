@@ -326,7 +326,11 @@ pub fn preload(folder: Option<&Path>) {
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        prepare(folder);
+        // Only the IDE's own client is changed; one installed by hand finds
+        // its libraries as Oracle's instructions set up (ldconfig).
+        if install_dir().is_some_and(|ours| folder.starts_with(ours)) {
+            prepare(folder);
+        }
         // The versioned name (the one the client asks for) first.
         names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         for prefix in ["libclntshcore.so", "libnnz"] {
