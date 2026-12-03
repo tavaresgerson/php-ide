@@ -15,11 +15,15 @@
 //! so no other local user can borrow the connection or its client
 //! certificate; elsewhere (Windows) a `127.0.0.1` port, as the SSH tunnels.
 //!
-//! Before the client connects, one handshake with the server finds out
-//! whether it speaks TLS (`prefer`) and reports what is wrong (a certificate
-//! for another name, an unknown CA, a refused client certificate) in so many
+//! Before the first connection to a server, one handshake finds out whether
+//! it speaks TLS (`prefer`) and reports what is wrong (a certificate for
+//! another name, an unknown CA, a refused client certificate) in so many
 //! words, where the library would say "connection closed" (or, MongoDB, wait
-//! for its server selection timeout).
+//! for its server selection timeout). The answer is kept for the IDE's
+//! session (`PROBED`): later connections go straight to the server, and a
+//! bridged connection that fails asks again next time. Only a server that
+//! asked for a client certificate gets the short wait for a late refusal
+//! (TLS 1.3 sends it after the handshake).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -29,7 +33,7 @@ use std::time::Duration;
 
 use phpide_core::{Component, ErrorKind, IdeError};
 use rustls::pki_types::ServerName;
-use rustls::{AlertDescription, CertificateError, ClientConfig, ClientConnection};
+use rustls::{AlertDescription, ClientConfig, ClientConnection};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Runtime;
 use tokio::task::{AbortHandle, JoinSet};
@@ -67,6 +71,8 @@ struct Target {
     config: Arc<ClientConfig>,
     /// Whether the handshake offers a client certificate.
     client_certificate: bool,
+    /// Its entry in `PROBED`, dropped when a connection fails.
+    probe_key: String,
     /// The last failure of a bridged connection.
     failure: Mutex<Option<IdeError>>,
 }
@@ -77,6 +83,7 @@ impl Target {
     }
 
     fn note(&self, error: IdeError) {
+        forget(&self.probe_key);
         if let Ok(mut failure) = self.failure.lock() {
             *failure = Some(error);
         }
@@ -148,6 +155,7 @@ fn check(endpoint: &Endpoint) -> Result<Option<Arc<Target>>, IdeError> {
         root_cert: endpoint.ca.as_ref().map(PathBuf::from),
         client_cert: endpoint.cert.as_ref().map(PathBuf::from),
         client_key: endpoint.key.as_ref().map(PathBuf::from),
+        key_password: endpoint.key_password.clone(),
     };
     let config = Arc::new(options.client_config()?);
     let name = ServerName::try_from(endpoint.server_name.clone()).map_err(|_| {
@@ -164,19 +172,85 @@ fn check(endpoint: &Endpoint) -> Result<Option<Arc<Target>>, IdeError> {
         name,
         config,
         client_certificate: endpoint.cert.is_some(),
+        probe_key: probe_key(endpoint),
         failure: Mutex::new(None),
     });
     let prefer = endpoint.tls == TlsMode::Prefer;
+    let key = probe_key(endpoint);
+    match probed(&key) {
+        Some(true) => return Ok(Some(target)),
+        Some(false) if prefer => return Ok(None),
+        _ => {}
+    }
     // A TLS hello to a Redis without TLS gets no answer (it waits for the
     // end of the line); a plain PING tells them apart at once.
     if prefer && endpoint.kind == DriverKind::Redis && answers_plain_ping(&target)? {
+        remember(&key, Some(false));
         return Ok(None);
     }
     match probe(&target) {
-        Ok(()) => Ok(Some(target)),
-        Err(Probe::NotTls(_)) if prefer => Ok(None),
-        Err(Probe::NotTls(error) | Probe::Failed(error)) => Err(error),
+        Ok(_) => {
+            remember(&key, Some(true));
+            Ok(Some(target))
+        }
+        Err(Probe::NotTls(_)) if prefer => {
+            remember(&key, Some(false));
+            Ok(None)
+        }
+        Err(Probe::NotTls(error) | Probe::Failed(error)) => {
+            remember(&key, None);
+            Err(error)
+        }
     }
+}
+
+/// What the probe found for each endpoint (`true`: TLS, `false`: plain),
+/// with when; kept for the IDE's session.
+static PROBED: OnceLock<Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>> =
+    OnceLock::new();
+
+/// A plain answer is asked again after a while: the server may have turned
+/// TLS on (a TLS one that fails is asked again at once, see `forget`).
+const PLAIN_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Everything that changes the probe's answer.
+fn probe_key(endpoint: &Endpoint) -> String {
+    format!(
+        "{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+        endpoint.kind,
+        endpoint.host,
+        endpoint.port,
+        endpoint.server_name,
+        endpoint.tls,
+        endpoint.ca,
+        endpoint.cert,
+        endpoint.key,
+        endpoint.key_password.is_some()
+    )
+}
+
+fn probed(key: &str) -> Option<bool> {
+    let table = PROBED.get_or_init(Default::default).lock().ok()?;
+    let (tls, at) = *table.get(key)?;
+    (tls || at.elapsed() < PLAIN_FOR).then_some(tls)
+}
+
+fn remember(key: &str, found: Option<bool>) {
+    if let Ok(mut table) = PROBED.get_or_init(Default::default).lock() {
+        match found {
+            Some(tls) => {
+                table.insert(key.to_string(), (tls, std::time::Instant::now()));
+            }
+            None => {
+                table.remove(key);
+            }
+        }
+    }
+}
+
+/// Probes the endpoint again next time (a bridged connection failed).
+fn forget(key: &str) {
+    remember(key, None);
 }
 
 enum Probe {
@@ -225,16 +299,49 @@ fn answers_plain_ping(target: &Target) -> Result<bool, IdeError> {
     Ok(matches!(tcp.read(&mut first), Ok(1) if matches!(first[0], b'+' | b'-')))
 }
 
-/// One handshake with the server (then closed).
-fn probe(target: &Target) -> Result<(), Probe> {
+/// Whether the server asked for a client certificate: the resolver is
+/// asked only then.
+#[derive(Debug)]
+struct Asked {
+    inner: Arc<dyn rustls::client::ResolvesClientCert>,
+    asked: std::sync::atomic::AtomicBool,
+}
+
+impl rustls::client::ResolvesClientCert for Asked {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.asked.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner.resolve(root_hint_subjects, sigschemes)
+    }
+
+    fn has_certs(&self) -> bool {
+        self.inner.has_certs()
+    }
+}
+
+/// One handshake with the server (then closed); whether the server asked
+/// for a client certificate.
+fn probe(target: &Target) -> Result<bool, Probe> {
     let mut tcp = tcp_connect(target).map_err(Probe::Failed)?;
-    let mut tls = ClientConnection::new(target.config.clone(), target.name.clone())
+    let asked = Arc::new(Asked {
+        inner: target.config.client_auth_cert_resolver.clone(),
+        asked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut config = (*target.config).clone();
+    config.client_auth_cert_resolver = asked.clone();
+    let mut tls = ClientConnection::new(Arc::new(config), target.name.clone())
         .map_err(|error| Probe::Failed(tls_failure(&error, target)))?;
     while tls.is_handshaking() {
         tls.complete_io(&mut tcp)
             .map_err(|error| classify(&error, target))?;
     }
-    if tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
+    // Only a server that asked for a client certificate can refuse it, and
+    // with TLS 1.3 the refusal comes after the handshake.
+    let may_refuse = asked.asked.load(std::sync::atomic::Ordering::Relaxed);
+    if may_refuse && tls.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
         let _ = tcp.set_read_timeout(Some(LATE_ALERT));
         loop {
             match tls.complete_io(&mut tcp) {
@@ -257,7 +364,7 @@ fn probe(target: &Target) -> Result<(), Probe> {
     }
     tls.send_close_notify();
     let _ = tls.complete_io(&mut tcp);
-    Ok(())
+    Ok(may_refuse)
 }
 
 fn classify(error: &io::Error, target: &Target) -> Probe {
@@ -296,42 +403,10 @@ fn rustls_error(error: &io::Error) -> Option<&rustls::Error> {
 
 /// What a TLS error means for the user.
 fn tls_failure(error: &rustls::Error, target: &Target) -> IdeError {
-    let name = target.name.to_str();
-    let (kind, message, action) = match error {
-        rustls::Error::InvalidCertificate(
-            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-        ) => (
-            ErrorKind::PermissionDenied,
-            format!("the server certificate is not for the name {name}"),
-            "connect by the name in the certificate, or use sslmode=verify-ca",
-        ),
-        rustls::Error::InvalidCertificate(
-            CertificateError::UnknownIssuer | CertificateError::BadSignature,
-        ) => (
-            ErrorKind::PermissionDenied,
-            format!("the certificate of {name} is not signed by a trusted CA"),
-            "set the CA file (sslrootcert) to the server's CA",
-        ),
-        rustls::Error::InvalidCertificate(
-            CertificateError::Expired | CertificateError::ExpiredContext { .. },
-        ) => (
-            ErrorKind::PermissionDenied,
-            format!("the certificate of {name} has expired"),
-            "renew the server certificate",
-        ),
-        rustls::Error::InvalidCertificate(_) => (
-            ErrorKind::PermissionDenied,
-            format!("the certificate of {name} was not accepted"),
-            "check the server certificate and the CA file",
-        ),
-        rustls::Error::AlertReceived(alert) => return refused(target, Some(*alert)),
-        _ => (
-            ErrorKind::Io,
-            format!("TLS with {} failed", target.shown()),
-            "check the TLS settings of the data source",
-        ),
-    };
-    bridge_error("handshake", kind, message, action).with_detail(error.to_string())
+    match error {
+        rustls::Error::AlertReceived(alert) => refused(target, Some(*alert)),
+        other => crate::tls::explain(other, target.name.to_str().as_ref(), &target.shown()),
+    }
 }
 
 /// The server ended the handshake: about the client certificate, mostly.
@@ -675,6 +750,7 @@ mod tests {
             name: ServerName::try_from("localhost").unwrap(),
             config: Arc::new(options.client_config().unwrap()),
             client_certificate: false,
+            probe_key: format!("test-{port}"),
             failure: Mutex::new(None),
         })
     }
@@ -802,6 +878,45 @@ mod tests {
         reports_what_failed(LocalKind::Port);
     }
 
+    /// A server that does not ask for a client certificate cannot refuse
+    /// one: no wait for a late alert (L-04). The answer is kept (L-03): the
+    /// server served one connection and went, and the endpoint still
+    /// speaks TLS until a connection fails.
+    #[test]
+    fn the_probe_waits_only_when_asked_and_is_remembered() {
+        let (port, server) = tls_echo_server();
+        assert!(!probe(&target_at(port)).unwrap_or_else(|_| panic!("handshake")));
+        server.join().unwrap();
+
+        let (port, server) = tls_echo_server();
+        let endpoint = Endpoint {
+            kind: DriverKind::Redis,
+            host: "127.0.0.1".into(),
+            server_name: "localhost".into(),
+            port,
+            user: String::new(),
+            password: None,
+            database: "0".into(),
+            tls: TlsMode::Require,
+            ca: None,
+            cert: None,
+            key: None,
+            key_password: None,
+            options: Default::default(),
+        };
+        assert!(speaks_tls(&endpoint).unwrap());
+        server.join().unwrap();
+        assert!(speaks_tls(&endpoint).unwrap(), "remembered");
+        let bridge = open(&endpoint).unwrap().expect("TLS");
+        let mut client = connect_local(bridge.local());
+        let mut buffer = [0u8; 1];
+        assert_eq!(client.read(&mut buffer).unwrap(), 0);
+        assert!(bridge.failure().is_some());
+        // The failed connection made the next one ask again.
+        let error = speaks_tls(&endpoint).unwrap_err();
+        assert!(error.message.contains("cannot connect"), "{error:?}");
+    }
+
     #[test]
     fn a_closed_port_says_so() {
         // A port nobody listens on (bound, then released).
@@ -822,6 +937,7 @@ mod tests {
             ca: None,
             cert: None,
             key: None,
+            key_password: None,
             options: Default::default(),
         };
         let error = open(&endpoint).unwrap_err();

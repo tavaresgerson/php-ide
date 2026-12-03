@@ -74,6 +74,8 @@ pub struct Endpoint {
     /// Client certificate (PEM chain) and its key, for servers that ask.
     pub cert: Option<String>,
     pub key: Option<String>,
+    /// The password of an encrypted client key (`sslpassword`).
+    pub key_password: Option<String>,
     /// Other URL parameters (MongoDB passes them on: `authSource`,
     /// `replicaSet`…).
     pub options: BTreeMap<String, String>,
@@ -86,6 +88,7 @@ pub(crate) fn open(url: &str, kind: DriverKind) -> Result<(Endpoint, Option<SshT
         source.apply_url(url, std::path::Path::new(""))?;
         source.host
     };
+    let key_password = crate::tls::TlsOptions::from_url(url)?.1.key_password;
     let (url, tunnel) = crate::tunnel::open_for_url(url)?;
     let mut source = DataSource::new("", kind);
     let password = source.apply_url(&url, std::path::Path::new(""))?;
@@ -111,6 +114,7 @@ pub(crate) fn open(url: &str, kind: DriverKind) -> Result<(Endpoint, Option<SshT
         ca: source.tls.ca.clone(),
         cert: source.tls.cert.clone(),
         key: source.tls.key.clone(),
+        key_password,
         options: source.options.clone(),
     };
     if kind == DriverKind::MongoDb {
@@ -137,6 +141,7 @@ fn mongo_tls_options(endpoint: &mut Endpoint) {
     let any_name = yes(take("tlsAllowInvalidHostnames")) == Some(true);
     let ca = take("tlsCAFile");
     let pair = take("tlsCertificateKeyFile");
+    let pair_password = take("tlsCertificateKeyFilePassword");
     match enabled {
         Some(true) if matches!(endpoint.tls, TlsMode::Disable | TlsMode::Prefer) => {
             endpoint.tls = if insecure {
@@ -157,6 +162,9 @@ fn mongo_tls_options(endpoint: &mut Endpoint) {
     if endpoint.cert.is_none() && endpoint.key.is_none() {
         endpoint.key = pair.clone();
         endpoint.cert = pair;
+    }
+    if endpoint.key_password.is_none() {
+        endpoint.key_password = pair_password;
     }
 }
 
@@ -609,6 +617,21 @@ mod server_tests {
         // verify-full, by the certificate's name.
         redis_ping(&with(&redis_url, &full));
         mongo_ok(&with(&mongo_url, &full));
+        // The client key encrypted, in both PEM forms, with its password.
+        let mongo_plain = mongo_url.replace(&client("client.crt", "client.key"), "x=1");
+        for key in ["client-enc.key", "client-legacy.key"] {
+            let encrypted = with(
+                &mongo_plain.replace("x=1", &client("client.crt", key)),
+                &format!("{full}&sslpassword=gate"),
+            );
+            mongo_ok(&encrypted);
+            let without = mongo_plain.replace("x=1", &client("client.crt", key));
+            let error = mongo::connect(&with(&without, &full)).err().unwrap();
+            assert!(
+                error.message.contains("protected by a password"),
+                "{error:?}"
+            );
+        }
         // Big values both ways through the bridge, and a connection the
         // server closes.
         let mut session = redis::connect(&with(&redis_url, &full)).unwrap();

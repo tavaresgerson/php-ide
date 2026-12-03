@@ -172,6 +172,10 @@ fn client_options(endpoint: &Endpoint) -> Result<(ClientOptions, Option<TlsBridg
             (None, None) => {}
             (Some(cert), Some(key)) if cert == key => {
                 tls.cert_key_file_path = Some(PathBuf::from(cert));
+                tls.tls_certificate_key_file_password = endpoint
+                    .key_password
+                    .as_ref()
+                    .map(|password| password.as_bytes().to_vec());
             }
             _ => {
                 return Err(nosql_error(

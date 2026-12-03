@@ -498,6 +498,23 @@ fn body(
                 }
             });
         }
+        // An encrypted client key (PKCS#8 or OpenSSL's traditional form):
+        // its password stays in the local file, next to the user's.
+        if !oracle && dialog.source.tls.key.is_some() {
+            field(ui, "Key password", |ui| {
+                let mut password = dialog.source.tls.key_password.clone().unwrap_or_default();
+                let response = TextInput::new(&mut password)
+                    .label("Key password")
+                    .hint("Only for an encrypted key")
+                    .password(true)
+                    .id_salt(("db-dialog", "key-password"))
+                    .show(ui);
+                if response.changed() {
+                    dialog.source.tls.key_password = (!password.is_empty()).then_some(password);
+                    changed = true;
+                }
+            });
+        }
 
         section(ui, "SSH tunnel");
         ui.horizontal(|ui| {

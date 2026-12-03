@@ -77,23 +77,66 @@ fn db_error(operation: &str, error: impl std::fmt::Display) -> IdeError {
 }
 
 /// Connects with the TLS options of the URL (see [`crate::tls`]).
+/// `hostaddr` (the local end of an SSH tunnel) is where the connection
+/// goes; the host of the URL stays the name that TLS checks.
 fn connect(url: &str) -> Result<Conn, IdeError> {
     crate::tls::install_provider();
     let (url, tls) = TlsOptions::from_url(url)?;
+    let (url, address) = take_param(&url, "hostaddr");
     let opts = Opts::from_url(&url).map_err(|error| db_error("mysql.url", error))?;
+    let name = opts.get_ip_or_hostname().into_owned();
+    let port = opts.get_tcp_port();
+    let opts: Opts = match &address {
+        Some(address) => OptsBuilder::from_opts(opts)
+            .ip_or_hostname(Some(address.clone()))
+            .into(),
+        None => opts,
+    };
     if tls.mode == TlsMode::Disable {
         return Conn::new(opts).map_err(|error| db_error("mysql.connect", error));
+    }
+    // The `mysql` crate checks the name it connects to: through a tunnel
+    // that is 127.0.0.1. For verify-full the IDE checks the server's own
+    // name in a handshake of its own first, and the connection checks the
+    // chain.
+    if let (Some(address), TlsMode::VerifyFull) = (&address, tls.mode) {
+        check_server_name(address, port, &name, &tls)?;
     }
     // Same checks as the PostgreSQL driver: nothing for prefer/require, the
     // chain for verify-ca, chain and host name for verify-full.
     let mut ssl = SslOpts::default()
         .with_danger_accept_invalid_certs(!tls.mode.verifies())
-        .with_danger_skip_domain_validation(tls.mode != TlsMode::VerifyFull);
+        .with_danger_skip_domain_validation(tls.mode != TlsMode::VerifyFull || address.is_some());
     if let Some(root) = tls.root_cert.clone() {
         ssl = ssl.with_root_cert_path(Some(root));
     }
+    // An encrypted key goes to the crate decrypted, in a private file that
+    // lives until the handshake is over.
+    let mut _decrypted_key = None;
     match (tls.client_cert.clone(), tls.client_key.clone()) {
         (Some(cert), Some(key)) => {
+            let decrypted = crate::tls::read_private_key(&key, tls.key_password.as_deref())?;
+            let key = if tls.key_password.is_some() {
+                let path = crate::tools::secret_path("mysql-key");
+                let file = crate::tools::SecretFile::write(
+                    &path,
+                    &crate::tls::private_key_pem(&decrypted),
+                )
+                .map_err(|error| {
+                    IdeError::new(
+                        Component::Db,
+                        "mysql.tls",
+                        ErrorKind::Io,
+                        "cannot prepare the client key",
+                        "check the free space of ~/.cache",
+                    )
+                    .with_detail(error.to_string())
+                })?;
+                _decrypted_key = Some(file);
+                path
+            } else {
+                key
+            };
             ssl = ssl.with_client_identity(Some(ClientIdentity::new(cert, key)));
         }
         (None, None) => {}
@@ -116,6 +159,144 @@ fn connect(url: &str) -> Result<Conn, IdeError> {
         }
         other => other.map_err(|error| db_error("mysql.connect", error)),
     }
+}
+
+/// The URL without the query parameter `name`, and its value.
+fn take_param(url: &str, name: &str) -> (String, Option<String>) {
+    let Some((base, query)) = url.split_once('?') else {
+        return (url.to_string(), None);
+    };
+    let mut value = None;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| match pair.split_once('=') {
+            Some((key, found)) if key == name => {
+                value = Some(found.to_string());
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let url = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (url, value)
+}
+
+/// verify-full by another address than the server's name: MySQL's
+/// SSLRequest, then a TLS handshake that checks the certificate against
+/// `name` (and offers the client certificate), then closed.
+fn check_server_name(
+    address: &str,
+    port: u16,
+    name: &str,
+    tls: &TlsOptions,
+) -> Result<(), IdeError> {
+    use std::io::{Read, Write};
+    let shown = format!("{name}:{port}");
+    let failed = |message: String, action: &str, detail: String| {
+        IdeError::new(Component::Db, "mysql.tls", ErrorKind::Io, message, action)
+            .with_detail(detail)
+    };
+    let unreachable = |detail: String| {
+        failed(
+            format!("cannot connect to MySQL at {shown}"),
+            "check host, port and that MySQL/MariaDB accepts connections",
+            detail,
+        )
+    };
+    let timeout = std::time::Duration::from_secs(10);
+    let mut tcp = std::net::ToSocketAddrs::to_socket_addrs(&(address, port))
+        .map_err(|error| unreachable(error.to_string()))?
+        .find_map(|socket| std::net::TcpStream::connect_timeout(&socket, timeout).ok())
+        .ok_or_else(|| unreachable(format!("no answer at {address}:{port}")))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    // The server's greeting: protocol 10, its version, and the capability
+    // flags that say whether it does TLS.
+    let mut header = [0u8; 4];
+    tcp.read_exact(&mut header)
+        .map_err(|error| unreachable(error.to_string()))?;
+    let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    let mut greeting = vec![0u8; length];
+    tcp.read_exact(&mut greeting)
+        .map_err(|error| unreachable(error.to_string()))?;
+    if greeting.first() == Some(&0xff) {
+        let text = String::from_utf8_lossy(greeting.get(3..).unwrap_or_default()).into_owned();
+        return Err(failed(
+            format!("MySQL at {shown} refused the connection"),
+            "check the server's settings for this client",
+            text,
+        ));
+    }
+    const CLIENT_SSL: u32 = 0x0800;
+    let capabilities = greeting
+        .iter()
+        .skip(1)
+        .position(|byte| *byte == 0)
+        .map(|end| 1 + end + 1 + 4 + 8 + 1)
+        .and_then(|at| greeting.get(at..at + 2))
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]) as u32)
+        .ok_or_else(|| unreachable("not a MySQL greeting".into()))?;
+    if capabilities & CLIENT_SSL == 0 {
+        return Err(IdeError::new(
+            Component::Db,
+            "mysql.tls",
+            ErrorKind::InvalidConfig,
+            format!("MySQL at {shown} does not offer TLS"),
+            "turn TLS on in the server, or use sslmode=disable (or prefer)",
+        ));
+    }
+    // SSLRequest: capabilities, maximum packet, character set, 23 zeros.
+    const CLIENT_LONG_PASSWORD: u32 = 0x0001;
+    const CLIENT_PROTOCOL_41: u32 = 0x0200;
+    const CLIENT_SECURE_CONNECTION: u32 = 0x8000;
+    let flags = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SSL | CLIENT_SECURE_CONNECTION;
+    let mut request = vec![32u8, 0, 0, 1];
+    request.extend_from_slice(&flags.to_le_bytes());
+    request.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    request.push(45); // utf8mb4
+    request.extend_from_slice(&[0u8; 23]);
+    tcp.write_all(&request)
+        .map_err(|error| unreachable(error.to_string()))?;
+    let server_name = rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|_| {
+        IdeError::new(
+            Component::Db,
+            "mysql.tls",
+            ErrorKind::InvalidConfig,
+            format!("not a valid server name for TLS: {name}"),
+            "check the host of the data source",
+        )
+    })?;
+    let mut connection =
+        rustls::ClientConnection::new(std::sync::Arc::new(tls.client_config()?), server_name)
+            .map_err(|error| {
+                failed(
+                    format!("TLS with {shown} failed"),
+                    "check the TLS settings of the data source",
+                    error.to_string(),
+                )
+            })?;
+    while connection.is_handshaking() {
+        if let Err(error) = connection.complete_io(&mut tcp) {
+            let tls_error = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+            return Err(match tls_error {
+                Some(tls_error) => crate::tls::explain(tls_error, name, &shown),
+                None => failed(
+                    format!("TLS with {shown} failed"),
+                    "check the TLS settings of the data source",
+                    error.to_string(),
+                ),
+            });
+        }
+    }
+    connection.send_close_notify();
+    let _ = connection.complete_io(&mut tcp);
+    Ok(())
 }
 
 impl Driver for MysqlDriver {

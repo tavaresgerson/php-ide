@@ -34,6 +34,7 @@ pub mod drivers {
     pub mod remote;
     pub mod sqlite;
     pub mod sqlserver;
+    mod tds_tls;
 }
 
 pub use console::{ConsoleSession, History};

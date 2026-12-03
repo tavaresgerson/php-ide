@@ -12,7 +12,7 @@
 #   phpide-pg      PostgreSQL 17, no TLS           127.0.0.1:55432
 #   phpide-pg-tls  PostgreSQL 17, TLS (test CA)    127.0.0.1:55433
 #   phpide-mysql   MySQL 8.4, its own TLS certs    127.0.0.1:53306
-#   phpide-mariadb MariaDB 11.4 (LTS)              127.0.0.1:53307
+#   phpide-mariadb MariaDB 11.4 (LTS), TLS (test CA) 127.0.0.1:53307
 #   phpide-redis   Redis 7, password "gate"        127.0.0.1:56379
 #   phpide-redis-tls Redis 7, TLS only (test CA)   127.0.0.1:56380
 #                  (a client certificate is optional, checked if sent)
@@ -37,12 +37,15 @@
 # and the servers' dump and restore tools (target/db-test/tools/*), run in
 # their images.
 #
-# The TLS certificate (PostgreSQL, Redis and MongoDB) is issued by a
+# The TLS certificate (PostgreSQL, MariaDB, Redis, MongoDB, SQL Server and
+# ClickHouse) is issued by a
 # throwaway CA for the name "localhost" only, so verify-full passes for
 # localhost and fails for 127.0.0.1 (verify-ca passes for both). Next to the
 # CA ($PHPIDE_TEST_TLS_CA): client.crt/client.key, a client certificate of
 # the same CA (client.pem: both in one file), and stranger.crt/stranger.key,
-# one of another CA, which the servers refuse.
+# one of another CA, which the servers refuse; client-enc.key (PKCS#8) and
+# client-legacy.key (traditional PEM) are client.key encrypted with the
+# password "gate".
 #
 # A container whose settings changed in this script is created again.
 set -euo pipefail
@@ -65,6 +68,7 @@ env_lines() {
 export PHPIDE_TEST_POSTGRES_URL=postgresql://postgres:gate@127.0.0.1:55432/phpide
 export PHPIDE_TEST_MYSQL_URL=mysql://root@127.0.0.1:53306/phpide
 export PHPIDE_TEST_MARIADB_URL=mysql://root@127.0.0.1:53307/phpide
+export PHPIDE_TEST_MARIADB_TLS_URL=mysql://root@localhost:53307/phpide
 export PHPIDE_TEST_POSTGRES_TLS_URL=postgresql://postgres:gate@localhost:55433/phpide
 export PHPIDE_TEST_TLS_CA=$DIR/ca.crt
 export PHPIDE_TEST_MYSQL_CA=$DIR/mysql-ca.pem
@@ -139,6 +143,16 @@ client_certificates() {
   chmod 644 "$DIR"/*.crt "$DIR"/*.key "$DIR/client.pem"
 }
 
+# The client key encrypted with a password, in both PEM forms.
+encrypted_keys() {
+  [ -f "$DIR/client-legacy.key" ] && return
+  openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$DIR/client.key" -out "$DIR/client-enc.key" \
+    -passout pass:gate 2>/dev/null
+  openssl rsa -aes256 -traditional -in "$DIR/client.key" -out "$DIR/client-legacy.key" \
+    -passout pass:gate 2>/dev/null
+  chmod 644 "$DIR/client-enc.key" "$DIR/client-legacy.key"
+}
+
 # MongoDB takes the certificate and its key in one file.
 mongo_pem() {
   [ -f "$DIR/server.pem" ] || cat "$DIR/server.crt" "$DIR/server.key" > "$DIR/server.pem"
@@ -201,6 +215,7 @@ wait_for() {
 up() {
   certificates
   client_certificates
+  encrypted_keys
   start phpide-pg -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=phpide -p 127.0.0.1:55432:5432 "$PG_IMAGE"
   # The key must belong to the server user with mode 0600: copy it in first.
   start phpide-pg-tls -e POSTGRES_PASSWORD=gate -e POSTGRES_DB=phpide -p 127.0.0.1:55433:5432 \
@@ -211,7 +226,8 @@ up() {
         -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key'
   start phpide-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=phpide -p 127.0.0.1:53306:3306 "$MYSQL_IMAGE"
   start phpide-mariadb -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_DATABASE=phpide \
-    -p 127.0.0.1:53307:3306 "$MARIADB_IMAGE"
+    -p 127.0.0.1:53307:3306 -v "$DIR:/certs:ro" "$MARIADB_IMAGE" \
+    --ssl-cert=/certs/server.crt --ssl-key=/certs/server.key --ssl-ca=/certs/ca.crt
   start phpide-redis -p 127.0.0.1:56379:6379 "$REDIS_IMAGE" redis-server --requirepass gate
   start phpide-redis-tls -p 127.0.0.1:56380:6379 -v "$DIR:/certs:ro" "$REDIS_IMAGE" \
     redis-server --requirepass gate --port 0 --tls-port 6379 --tls-auth-clients optional \

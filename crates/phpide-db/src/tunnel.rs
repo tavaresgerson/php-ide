@@ -12,10 +12,10 @@
 //! - `sshoption`: a raw `-o` option, repeatable (`sshoption=ProxyJump=bastion`).
 //!
 //! The database host and port of the URL are as seen from the SSH server.
-//! The driver then connects to a free local port. PostgreSQL keeps the host
-//! name for TLS (`hostaddr`); the MySQL driver cannot, so `verify-full` over a
-//! tunnel is refused for MySQL (use `verify-ca`: the tunnel already
-//! authenticates the SSH server).
+//! The driver then connects to a free local port. PostgreSQL, MySQL, SQL
+//! Server and ClickHouse keep the host name for TLS (`hostaddr`: the socket
+//! goes to the tunnel, the certificate is checked for the name); Redis and
+//! MongoDB do the same through the TLS bridge.
 
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use phpide_core::{Component, ErrorKind, IdeError};
 
 use crate::contracts::*;
-use crate::tls::{TlsMode, TlsOptions};
 
 /// How long `ssh` gets to authenticate and open the forward.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -363,14 +362,6 @@ pub fn open_for_url(url: &str) -> Result<(String, Option<SshTunnel>), IdeError> 
     };
     let (kind, _) = parse_url(&url)?;
     let (host, port) = endpoint(&url, kind)?;
-    if kind == DriverKind::MySql && TlsOptions::from_url(&url)?.1.mode == TlsMode::VerifyFull {
-        return Err(tunnel_error(
-            "tls",
-            ErrorKind::InvalidConfig,
-            "verify-full cannot check the MySQL server name through an SSH tunnel",
-            "use sslmode=verify-ca: the tunnel already authenticates the SSH server",
-        ));
-    }
     let tunnel = SshTunnel::open(&config, &host, port, OPEN_TIMEOUT)?;
     let url = through(&url, kind, tunnel.local_port())?;
     Ok((url, Some(tunnel)))
@@ -469,7 +460,10 @@ fn through(url: &str, kind: DriverKind, local_port: u16) -> Result<String, IdeEr
     };
     Ok(match kind {
         // Keep the name for TLS; connect to the local end.
-        DriverKind::PostgreSql | DriverKind::SqlServer | DriverKind::ClickHouse => {
+        DriverKind::PostgreSql
+        | DriverKind::MySql
+        | DriverKind::SqlServer
+        | DriverKind::ClickHouse => {
             let separator = if rest.contains('?') { '&' } else { '?' };
             format!("{scheme}://{userinfo}{host}:{local_port}{rest}{separator}hostaddr=127.0.0.1")
         }
@@ -597,15 +591,9 @@ mod tests {
                 41000
             )
             .unwrap(),
-            "mysql://u@127.0.0.1:41000/app?x=1"
+            "mysql://u@db.internal:41000/app?x=1&hostaddr=127.0.0.1"
         );
         assert!(endpoint("sqlite:///tmp/x.db", DriverKind::Sqlite).is_err());
-    }
-
-    #[test]
-    fn mysql_verify_full_through_a_tunnel_is_refused_before_ssh_runs() {
-        let error = open_for_url("mysql://db/app?sslmode=verify-full&sshhost=bastion").unwrap_err();
-        assert_eq!(error.kind, ErrorKind::InvalidConfig);
     }
 
     #[test]
@@ -776,6 +764,17 @@ mod tests {
             "true"
         );
         drop(tls);
+
+        // MySQL/MariaDB TLS through the tunnel checks the server's own name.
+        if let Ok(mariadb_tls) = std::env::var("PHPIDE_TEST_MARIADB_TLS_URL") {
+            let url = with(
+                &mariadb_tls,
+                &format!("sslmode=verify-full&sslrootcert={ca}&{ssh}"),
+            );
+            let mut mariadb = remote::connect(&url).unwrap();
+            assert!(!first(&mut mariadb, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").is_empty());
+            drop(mariadb);
+        }
 
         // MySQL through the tunnel, with a cancel that also goes through it.
         let mut mysql = remote::connect(&with(&my, &ssh)).unwrap();

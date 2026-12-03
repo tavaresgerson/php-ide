@@ -136,6 +136,10 @@ pub struct TlsSettings {
     pub cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The password of an encrypted key: in the local file, next to the
+    /// user and the password, never in the shared one.
+    #[serde(skip)]
+    pub key_password: Option<String>,
 }
 
 impl TlsSettings {
@@ -350,6 +354,11 @@ impl DataSource {
                         params.push((name.into(), value.clone()));
                     }
                 }
+                if let Some(key_password) = &self.tls.key_password {
+                    if credentials && self.tls.key.is_some() && !key_password.is_empty() {
+                        params.push(("sslpassword".into(), key_password.clone()));
+                    }
+                }
                 if let Some(ssh) = &self.ssh {
                     params.push(("sshhost".into(), ssh.host.clone()));
                     if let Some(port) = ssh.port {
@@ -447,7 +456,11 @@ impl DataSource {
             None => (String::new(), None),
         };
         let mut options = BTreeMap::new();
-        let mut tls = TlsSettings::default();
+        let mut tls = TlsSettings {
+            // Not in a URL that the dialog writes: kept as it was.
+            key_password: self.tls.key_password.clone(),
+            ..TlsSettings::default()
+        };
         let mut ssh: Option<SshSettings> = None;
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -464,6 +477,8 @@ impl DataSource {
                 "sslrootcert" => tls.ca = Some(value),
                 "sslcert" => tls.cert = Some(value),
                 "sslkey" => tls.key = Some(value),
+                // A secret: in the local file only (see `TlsSettings`).
+                "sslpassword" => tls.key_password = Some(value),
                 "sshhost" => ssh.get_or_insert_with(SshSettings::default).host = value,
                 "sshport" => {
                     let port = value.parse().map_err(|_| {
@@ -627,13 +642,19 @@ struct LocalSource {
     user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<String>,
+    /// The password of the TLS client key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_secret: Option<String>,
 }
 
 impl LocalSource {
     fn is_empty(&self) -> bool {
-        self.user.is_empty() && self.password.is_none() && self.legacy_secret.is_none()
+        self.user.is_empty()
+            && self.password.is_none()
+            && self.key_password.is_none()
+            && self.legacy_secret.is_none()
     }
 }
 
@@ -869,6 +890,7 @@ fn read_files(root: &Path) -> Result<Vec<DataSource>, IdeError> {
         for source in &mut list {
             if let Some(entry) = local.sources.get(&source.id) {
                 source.user.clone_from(&entry.user);
+                source.tls.key_password.clone_from(&entry.key_password);
                 if entry.legacy_secret.is_some() {
                     source.legacy_secret.clone_from(&entry.legacy_secret);
                 }
@@ -999,6 +1021,11 @@ fn write_files(root: &Path, list: &[DataSource]) -> Result<(), IdeError> {
                             .sources
                             .get(&source.id)
                             .and_then(|entry| entry.password.clone()),
+                        key_password: source
+                            .tls
+                            .key_password
+                            .clone()
+                            .filter(|password| !password.is_empty()),
                         legacy_secret: source.legacy_secret.clone(),
                     },
                 )
@@ -1360,6 +1387,25 @@ mod tests {
             ignore.contains("/.phpide/datasources.local.json"),
             "{ignore}"
         );
+
+        // The password of an encrypted client key: local file and the
+        // connection URL only, never the shared file nor the shown URL.
+        pg.tls.key = Some("/keys/client.key".into());
+        pg.tls.key_password = Some("k3y pass".into());
+        store.save(pg.clone()).unwrap();
+        let shared = std::fs::read_to_string(dir.path().join(SHARED_FILE)).unwrap();
+        assert!(!shared.contains("k3y"), "{shared}");
+        let local = std::fs::read_to_string(dir.path().join(LOCAL_FILE)).unwrap();
+        assert!(local.contains("\"key_password\": \"k3y pass\""), "{local}");
+        let reloaded = DataSourceStore::for_project(dir.path());
+        let again = reloaded.find(&pg.id).unwrap();
+        assert_eq!(again.tls.key_password.as_deref(), Some("k3y pass"));
+        assert!(!again.url(dir.path()).contains("sslpassword"));
+        assert!(connection_url(again, dir.path(), &secrets)
+            .unwrap()
+            .contains("sslpassword=k3y%20pass"));
+        pg.tls = TlsSettings::default();
+        store.save(pg.clone()).unwrap();
 
         // Saving the data source again (another window, too) keeps it.
         pg.color = Some(SourceColor::Red);

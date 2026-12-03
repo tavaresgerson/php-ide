@@ -368,7 +368,7 @@ pub fn secret_folder() -> PathBuf {
     cache.join("phpide").join("run")
 }
 
-fn secret_path(stem: &str) -> PathBuf {
+pub(crate) fn secret_path(stem: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

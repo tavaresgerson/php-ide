@@ -7,9 +7,9 @@
 //!   the `ssl*` options of [`crate::tls`]: `disable` sends nothing
 //!   encrypted, `prefer` encrypts what the server accepts, `require`
 //!   encrypts without checking the certificate, `verify-ca` and
-//!   `verify-full` check it (with the name: the client has no way to check
-//!   only the chain); `sslcert`/`sslkey` send a client certificate. SQL
-//!   Server logins only (L-33).
+//!   `verify-full` check it (`verify-ca` without the name: one handshake
+//!   first finds a name the certificate is for, see `tds_tls`);
+//!   `sslcert`/`sslkey` (with `sslpassword`) send a client certificate.
 //! - Each statement is a batch of its own; statements that change rows
 //!   (`INSERT`, `UPDATE`, `DELETE`, `MERGE` without `OUTPUT`) go as RPC
 //!   calls, so the server reports the rows affected.
@@ -169,8 +169,9 @@ fn config_error(message: impl Into<String>, action: &str) -> IdeError {
     )
 }
 
-/// The client settings of a data source URL, and where to open the socket.
-fn config(url: &str) -> Result<(Config, NetUrl), IdeError> {
+/// The client settings of a data source URL, where to open the socket,
+/// and the TLS options.
+fn config(url: &str) -> Result<(Config, NetUrl, TlsOptions), IdeError> {
     let (url, tls) = TlsOptions::from_url(url)?;
     let parts = NetUrl::parse(&url)?;
     let mut config = Config::new();
@@ -197,8 +198,13 @@ fn config(url: &str) -> Result<(Config, NetUrl), IdeError> {
         }
     }
     match (&tls.client_cert, &tls.client_key) {
-        (Some(cert), Some(key)) => config.client_certificate(cert.clone(), key.clone()),
-        (None, None) => {}
+        // A key with a password goes decrypted, in a private file, while
+        // the connection opens (`connect`).
+        (Some(cert), Some(key)) if tls.key_password.is_none() => {
+            crate::tls::read_private_key(key, None)?;
+            config.client_certificate(cert.clone(), key.clone())
+        }
+        (Some(_), Some(_)) | (None, None) => {}
         _ => {
             return Err(config_error(
                 "sslcert and sslkey go together",
@@ -223,7 +229,28 @@ fn config(url: &str) -> Result<(Config, NetUrl), IdeError> {
             }
         }
     }
-    Ok((config, parts))
+    Ok((config, parts, tls))
+}
+
+fn silent() -> IdeError {
+    IdeError::new(
+        Component::Db,
+        "sqlserver.connect",
+        ErrorKind::Io,
+        "SQL Server did not answer in 30 s",
+        "check host, port and the network",
+    )
+}
+
+/// The socket to the server: its port, or the named instance's (SQL
+/// Browser) when there is no port.
+async fn socket(config: &Config, parts: &NetUrl) -> Result<TcpStream, tiberius::error::Error> {
+    if parts.port.is_none() && parts.param("instance").is_some() {
+        use tiberius::SqlBrowser;
+        TcpStream::connect_named(config).await
+    } else {
+        Ok(TcpStream::connect((parts.connect_host(), parts.port.unwrap_or(1433))).await?)
+    }
 }
 
 /// Opens the connection (following an Azure SQL redirect once).
@@ -255,20 +282,49 @@ async fn open(mut config: Config, parts: &NetUrl) -> Result<Conn, tiberius::erro
 fn connect(url: &str) -> Result<(Conn, tokio::runtime::Runtime), IdeError> {
     // The client builds its TLS settings with the process's provider.
     crate::tls::install_provider();
-    let (config, parts) = config(url)?;
+    let (mut config, parts, tls) = config(url)?;
     let runtime = runtime()?;
+    let _key = match (&tls.client_cert, &tls.client_key, &tls.key_password) {
+        (Some(cert), Some(key), Some(password)) => {
+            let key = crate::tls::read_private_key(key, Some(password))?;
+            // The client library goes by the extension.
+            let path = crate::tools::secret_path("sqlserver-key").with_extension("pem");
+            let file = crate::tools::SecretFile::write(&path, &crate::tls::private_key_pem(&key))
+                .map_err(|error| {
+                IdeError::new(
+                    Component::Db,
+                    "sqlserver.tls",
+                    ErrorKind::Io,
+                    "cannot prepare the client key",
+                    "check the free space of ~/.cache",
+                )
+                .with_detail(error.to_string())
+            })?;
+            config.client_certificate(cert.clone(), path);
+            Some(file)
+        }
+        _ => None,
+    };
+    if tls.mode == TlsMode::VerifyCa {
+        let tcp = runtime.block_on(async {
+            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, socket(&config, &parts))
+                .await
+                .map_err(|_| silent())?
+                .map_err(|error| db_error("sqlserver.connect", error))?;
+            let std = tcp.into_std().and_then(|tcp| {
+                tcp.set_nonblocking(false)?;
+                Ok(tcp)
+            });
+            std.map_err(|error| db_error("sqlserver.connect", error.into()))
+        })?;
+        let shown = format!("{}:{}", parts.host, parts.port.unwrap_or(1433));
+        let name = super::tds_tls::certificate_name(tcp, &parts.host, &shown, &tls)?;
+        config.hostname_in_certificate(name);
+    }
     let client = runtime.block_on(async {
         let mut client = tokio::time::timeout(CONNECT_TIMEOUT, open(config, &parts))
             .await
-            .map_err(|_| {
-                IdeError::new(
-                    Component::Db,
-                    "sqlserver.connect",
-                    ErrorKind::Io,
-                    "SQL Server did not answer in 30 s",
-                    "check host, port and the network",
-                )
-            })?
+            .map_err(|_| silent())?
             .map_err(|error| db_error("sqlserver.connect", error))?;
         drain(&mut client, SESSION_OPTIONS)
             .await
@@ -1064,7 +1120,7 @@ mod tests {
 
     #[test]
     fn options_from_the_url() {
-        let (_, parts) = config("sqlserver://sa:pw@db:1433/app?sslmode=require").unwrap();
+        let (_, parts, _) = config("sqlserver://sa:pw@db:1433/app?sslmode=require").unwrap();
         assert_eq!(
             (parts.host.as_str(), parts.database.as_str()),
             ("db", "app")
@@ -1352,6 +1408,52 @@ mod tests {
             .replace("@localhost:", "@127.0.0.1:");
         assert!(SqlServerDriver.test(&by_address).is_err());
         assert!(SqlServerDriver.test(&with("sslmode=verify-full")).is_err());
+        // verify-full through an SSH tunnel: the name, at the tunnel's end.
+        let tunnel = with(&format!(
+            "sslmode=verify-full&sslrootcert={ca}&hostaddr=127.0.0.1"
+        ));
+        assert_eq!(encrypted(tunnel), Value::Text("TRUE".into()));
+
+        // verify-ca checks the chain, not the name (L-35): by address, and
+        // by another name reached at an address (as through a tunnel).
+        let ca_only = with(&format!("sslmode=verify-ca&sslrootcert={ca}"));
+        assert_eq!(
+            encrypted(ca_only.replace("@localhost:", "@127.0.0.1:")),
+            Value::Text("TRUE".into())
+        );
+        assert_eq!(
+            encrypted(ca_only.replace("@localhost:", "@db.invalid:") + "&hostaddr=127.0.0.1"),
+            Value::Text("TRUE".into())
+        );
+        // Not from a CA it trusts (the system's): refused, and why.
+        let error = SqlServerDriver
+            .test(&with("sslmode=verify-ca").replace("@localhost:", "@127.0.0.1:"))
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").to_lowercase().contains("certificate"),
+            "{error:?}"
+        );
+
+        // A client key with a password (L-06): read with it, refused
+        // without.
+        let folder = std::path::Path::new(&ca).parent().unwrap().to_path_buf();
+        let client = |key: &str, password: &str| {
+            format!(
+                "{ca_only}&sslcert={}&sslkey={}{password}",
+                folder.join("client.crt").display(),
+                folder.join(key).display()
+            )
+        };
+        if folder.join("client-enc.key").exists() {
+            assert_eq!(
+                encrypted(client("client-enc.key", "&sslpassword=gate")),
+                Value::Text("TRUE".into())
+            );
+            let error = SqlServerDriver
+                .test(&client("client-legacy.key", ""))
+                .unwrap_err();
+            assert!(error.message.contains("password"), "{error:?}");
+        }
     }
 
     #[test]
