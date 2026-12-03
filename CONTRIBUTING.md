@@ -4,7 +4,9 @@
 
 - Rust stable with `rustfmt` and `clippy`.
 - Node.js 22 with npm, then `npm ci --prefix third_party` for intelephense
-  (`node_modules` is local and not versioned).
+  and the frontend gates' servers: typescript-language-server with
+  TypeScript 5.9, TypeScript 7 (as `typescript7`), the vscode HTML/CSS/ESLint
+  servers, ESLint and Biome (`node_modules` is local and not versioned).
 - PHP CLI, Xdebug and PHPUnit for the run/debug/test gates. On
   Debian/Ubuntu: `sudo apt-get install -y php-cli php-xdebug phpunit`.
 - `Cargo.lock` is versioned; `cargo build --locked` reproduces the same
@@ -77,8 +79,9 @@ comes from the tags (`scripts/release-version.sh`):
    screenshot for visual changes and a measurement for performance claims.
 3. Small commits. Extract code from `main.rs` without behavior changes
    first, then change the behavior or the visuals.
-4. Frozen features stay behind `crate::scope::EXPERIMENTAL`; do not expose
-   them in the default build.
+4. Frozen features (now only the Welcome screen's Plugins and Learn tabs)
+   stay behind `crate::scope::EXPERIMENTAL`; do not expose them in the
+   default build.
 5. No placeholder presented as a working feature: hide it until it works.
 6. UI text is in English.
 

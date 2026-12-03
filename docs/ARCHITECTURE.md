@@ -117,10 +117,33 @@ Still synchronous on the UI thread: opening and saving a file, reading
 ## Scope flag
 
 `phpide-ui/src/scope.rs` exposes `EXPERIMENTAL`, set by the `experimental`
-Cargo feature. Frozen tool windows return `false` from
-`ToolWindow::is_available`, so `ToolWindows::set_visible` refuses to open
-them from shortcuts, menus or rails. Frozen code stays compiled and is
-checked in CI with `--features phpide-ui/experimental`.
+Cargo feature. Only the Plugins and Learn tabs of the Welcome screen are
+frozen behind it now; the frontend language servers and the Services tool
+window left it in December 2026, and Remote Host, Deployment and the Remote
+Development tab were removed. Frozen code stays compiled and is checked in
+CI with `--features phpide-ui/experimental`.
+
+## Frontend language servers
+
+`fe_servers.rs` detects what the project uses (`detect`): the TypeScript of
+its `node_modules` (7 and later run `tsc --lsp --stdio`, the native
+executable when it is there; older versions run typescript-language-server
+with the project's `tsserver.js`), the vscode HTML and CSS servers, and the
+linters and formatters it configures and installs (ESLint, Biome, Oxlint,
+Oxfmt, dprint). Each server has a role per file: one language server, any
+number of linters, one formatter (Biome, Oxfmt or dprint when configured,
+the language server otherwise, nobody when Prettier formats the project).
+Each server's diagnostics are kept apart and merged per file, so a linter
+does not erase TypeScript's errors. The frontend clients are started with
+`InitOptions::frontend`: they also get pulled diagnostics
+(`textDocument/diagnostic`, which TypeScript 7 and ESLint use), file
+watchers registered at run time (fed by the project watcher), file
+operations (`workspace/willRenameFiles`, applied before a move in the
+Project view) and dynamic formatting registration (Biome). The features
+route by file (`app_lsp::running_client`, `ServerRef`); follow-ups
+(resolve, commands) go back to the server that answered. Actions on save
+live in `save_actions.rs`; the settings page in `settings_frontend.rs`; the
+Services tool window in `services_panel.rs`.
 
 ## Settings and data
 

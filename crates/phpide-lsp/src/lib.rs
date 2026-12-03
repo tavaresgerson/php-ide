@@ -8,6 +8,7 @@
 pub mod edits;
 pub mod engine;
 pub mod fixture;
+pub mod glob;
 pub mod snippet;
 pub mod sync;
 
@@ -203,6 +204,22 @@ pub struct ServerCapabilities {
     pub inlay_hint_provider: bool,
     /// The server accepts `workspace/didChangeWorkspaceFolders`.
     pub workspace_folders_changes: bool,
+    pub folding_range_provider: bool,
+    pub linked_editing_range_provider: bool,
+    /// Characters that trigger `textDocument/onTypeFormatting` (empty: none).
+    pub on_type_formatting_triggers: Vec<String>,
+    /// Diagnostics are pulled (`textDocument/diagnostic`), not published.
+    pub diagnostic_provider: bool,
+    /// A change to one file can change the diagnostics of the others.
+    pub diagnostic_inter_file: bool,
+    /// The server updates imports before a file is renamed
+    /// (`workspace/willRenameFiles`).
+    pub will_rename_files: bool,
+    /// The kinds of code action the server declares (`source.fixAll.eslint`…).
+    pub code_action_kinds: Vec<String>,
+    /// TypeScript 7's Go to Source Definition
+    /// (`custom/textDocument/sourceDefinition`).
+    pub source_definition: bool,
     /// `serverInfo` of the `initialize` result.
     pub server_name: String,
     pub server_version: String,
@@ -281,6 +298,26 @@ impl ServerCapabilities {
                     && !folders["changeNotifications"].is_null()
                     && folders["changeNotifications"] != Value::Bool(false)
             },
+            folding_range_provider: provider(&caps["foldingRangeProvider"]),
+            linked_editing_range_provider: provider(&caps["linkedEditingRangeProvider"]),
+            on_type_formatting_triggers: {
+                let on_type = &caps["documentOnTypeFormattingProvider"];
+                on_type["firstTriggerCharacter"]
+                    .as_str()
+                    .map(String::from)
+                    .into_iter()
+                    .chain(strings(&on_type["moreTriggerCharacter"]))
+                    .collect()
+            },
+            diagnostic_provider: caps["diagnosticProvider"].is_object(),
+            diagnostic_inter_file: caps["diagnosticProvider"]["interFileDependencies"]
+                .as_bool()
+                .unwrap_or(false),
+            will_rename_files: caps["workspace"]["fileOperations"]["willRename"].is_object(),
+            code_action_kinds: strings(&caps["codeActionProvider"]["codeActionKinds"]),
+            source_definition: caps["experimental"]["customSourceDefinitionProvider"]
+                .as_bool()
+                .unwrap_or(false),
             server_name: result["serverInfo"]["name"]
                 .as_str()
                 .unwrap_or_default()
@@ -321,6 +358,33 @@ pub struct Shared {
     pub finished: Mutex<Vec<(String, String)>>,
     /// `workspace/*/refresh` requests the UI has not handled yet.
     pub refreshes: Mutex<Vec<String>>,
+    /// The settings answered to `workspace/configuration`, by section.
+    pub settings: Mutex<Value>,
+    /// File watchers the server registered (`workspace/didChangeWatchedFiles`).
+    pub watchers: Mutex<Vec<FileWatcher>>,
+    /// Latest pull of each document: an older answer that arrives late is
+    /// dropped.
+    pub pulls: Mutex<HashMap<PathBuf, u64>>,
+    /// Web pages the server asked to open (`eslint/openDoc`).
+    pub open_urls: Mutex<Vec<String>>,
+}
+
+/// A watcher a server registered: files matching `glob` (absolute, with `/`)
+/// whose change is one of `kind` (1 created, 2 changed, 4 deleted).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileWatcher {
+    pub registration: String,
+    pub glob: String,
+    pub kind: u8,
+}
+
+/// A change to a file on disk, as `workspace/didChangeWatchedFiles` reports
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChange {
+    Created = 1,
+    Changed = 2,
+    Deleted = 3,
 }
 
 /// One piece of work the server reports with `$/progress`.
@@ -357,6 +421,10 @@ pub struct InitOptions {
     pub extra_folders: Vec<PathBuf>,
     /// `initializationOptions` (PHPantom: `indexing.exclude/extensions`).
     pub initialization_options: Value,
+    /// A frontend server (TypeScript, linters, formatters): the client also
+    /// offers pulled diagnostics, file watchers, file operations and the
+    /// dynamic registration of formatting.
+    pub frontend: bool,
 }
 
 impl Shared {
@@ -541,7 +609,7 @@ impl LspClient {
             json!({
                 "textDocument": {
                     "uri": path_to_uri(path),
-                    "languageId": "php",
+                    "languageId": language_id(path),
                     "version": version,
                     "text": text
                 }
@@ -792,7 +860,16 @@ fn initialize_params(root: &Path, options: &InitOptions) -> Value {
                 "codeLens": {},
                 "selectionRange": {},
                 "documentLink": { "tooltipSupport": true },
-                "inlayHint": {}
+                "inlayHint": {},
+                "foldingRange": { "lineFoldingOnly": true },
+                "linkedEditingRange": {},
+                "onTypeFormatting": {},
+                "semanticTokens": {
+                    "requests": { "full": true },
+                    "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                    "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS,
+                    "formats": ["relative"]
+                }
             },
             "workspace": {
                 "configuration": true,
@@ -812,7 +889,208 @@ fn initialize_params(root: &Path, options: &InitOptions) -> Value {
     if !options.initialization_options.is_null() {
         params["initializationOptions"] = options.initialization_options.clone();
     }
+    if options.frontend {
+        let caps = &mut params["capabilities"];
+        caps["textDocument"]["diagnostic"] =
+            json!({ "dynamicRegistration": false, "relatedDocumentSupport": false });
+        caps["textDocument"]["formatting"] = json!({ "dynamicRegistration": true });
+        caps["textDocument"]["rangeFormatting"] = json!({ "dynamicRegistration": true });
+        caps["workspace"]["didChangeWatchedFiles"] =
+            json!({ "dynamicRegistration": true, "relativePatternSupport": true });
+        caps["workspace"]["fileOperations"] = json!({ "willRename": true, "didRename": true });
+        caps["workspace"]["diagnostics"] = json!({ "refreshSupport": true });
+    }
     params
+}
+
+/// The standard semantic token types and modifiers the client understands.
+const SEMANTIC_TOKEN_TYPES: [&str; 23] = [
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+    "decorator",
+];
+const SEMANTIC_TOKEN_MODIFIERS: [&str; 10] = [
+    "declaration",
+    "definition",
+    "readonly",
+    "static",
+    "deprecated",
+    "abstract",
+    "async",
+    "modification",
+    "documentation",
+    "defaultLibrary",
+];
+
+/// The `languageId` of a document, by its extension (PHP when unknown).
+pub fn language_id(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "vue" => "vue",
+        _ => "php",
+    }
+}
+
+/// `FormattingOptions`.
+fn formatting_options(tab_size: usize, insert_spaces: bool) -> Value {
+    json!({
+        "tabSize": tab_size,
+        "insertSpaces": insert_spaces,
+        "trimTrailingWhitespace": true,
+        "insertFinalNewline": true
+    })
+}
+
+/// The value of `section` in `settings`: the whole tree for an empty
+/// section (ESLint asks that way), a top-level key (`js/ts`), else a dotted
+/// path (`typescript.format`); `null` when absent.
+fn settings_section(settings: &Value, section: Option<&str>) -> Value {
+    match section {
+        None | Some("") => settings.clone(),
+        Some(section) => settings
+            .get(section)
+            .cloned()
+            .or_else(|| {
+                section
+                    .split('.')
+                    .try_fold(settings, |value, key| value.get(key))
+                    .cloned()
+            })
+            .unwrap_or(Value::Null),
+    }
+}
+
+/// Diagnostics of a `publishDiagnostics` notification or of a pull answer.
+pub fn parse_diagnostics(items: &Value) -> Vec<LspDiagnostic> {
+    items
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|d| LspDiagnostic {
+                    line0: d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize,
+                    col0: d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize,
+                    end_line0: d["range"]["end"]["line"].as_u64().unwrap_or(0) as usize,
+                    end_col0: d["range"]["end"]["character"].as_u64().unwrap_or(0) as usize,
+                    message: d["message"].as_str().unwrap_or("").to_string(),
+                    severity: d["severity"].as_u64().unwrap_or(0) as u8,
+                    source: d["source"].as_str().unwrap_or("lsp").to_string(),
+                    raw: d.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `client/registerCapability`: file watchers, and the features some
+/// servers only declare this way (Biome's formatting).
+fn register_capabilities(shared: &Shared, params: &Value) {
+    for registration in params["registrations"].as_array().into_iter().flatten() {
+        let id = registration["id"].as_str().unwrap_or_default().to_string();
+        let options = &registration["registerOptions"];
+        match registration["method"].as_str().unwrap_or_default() {
+            "workspace/didChangeWatchedFiles" => {
+                let mut watchers = shared.watchers.lock().unwrap();
+                for watcher in options["watchers"].as_array().into_iter().flatten() {
+                    let glob = match &watcher["globPattern"] {
+                        Value::String(glob) => glob.clone(),
+                        relative => {
+                            let base = relative["baseUri"]
+                                .as_str()
+                                .or_else(|| relative["baseUri"]["uri"].as_str())
+                                .and_then(uri_to_path)
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .unwrap_or_default();
+                            let pattern = relative["pattern"].as_str().unwrap_or("**/*");
+                            format!("{}/{pattern}", base.trim_end_matches('/'))
+                        }
+                    };
+                    watchers.push(FileWatcher {
+                        registration: id.clone(),
+                        glob,
+                        kind: watcher["kind"].as_u64().unwrap_or(7) as u8,
+                    });
+                }
+            }
+            "textDocument/formatting" => {
+                shared.capabilities.lock().unwrap().formatting_provider = true;
+            }
+            "textDocument/rangeFormatting" => {
+                shared
+                    .capabilities
+                    .lock()
+                    .unwrap()
+                    .range_formatting_provider = true;
+            }
+            "textDocument/onTypeFormatting" => {
+                let triggers: Vec<String> = options["firstTriggerCharacter"]
+                    .as_str()
+                    .map(String::from)
+                    .into_iter()
+                    .chain(strings(&options["moreTriggerCharacter"]))
+                    .collect();
+                shared
+                    .capabilities
+                    .lock()
+                    .unwrap()
+                    .on_type_formatting_triggers = triggers;
+            }
+            "textDocument/diagnostic" => {
+                shared.capabilities.lock().unwrap().diagnostic_provider = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `client/unregisterCapability` (the spec spells the list
+/// `unregisterations`).
+fn unregister_capabilities(shared: &Shared, params: &Value) {
+    let ids: Vec<&str> = params["unregisterations"]
+        .as_array()
+        .or_else(|| params["unregistrations"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u["id"].as_str())
+        .collect();
+    shared
+        .watchers
+        .lock()
+        .unwrap()
+        .retain(|w| !ids.contains(&w.registration.as_str()));
 }
 
 /// A position in an LSP request.
@@ -931,12 +1209,7 @@ impl LspClient {
             "textDocument/formatting",
             json!({
                 "textDocument": { "uri": path_to_uri(path) },
-                "options": {
-                    "tabSize": tab_size,
-                    "insertSpaces": insert_spaces,
-                    "trimTrailingWhitespace": true,
-                    "insertFinalNewline": true
-                }
+                "options": formatting_options(tab_size, insert_spaces)
             }),
         )
     }
@@ -1076,6 +1349,197 @@ impl LspClient {
             json!({ "textDocument": { "uri": path_to_uri(path) } }),
         )
     }
+
+    /// The settings `workspace/configuration` answers with, sent at once
+    /// with `workspace/didChangeConfiguration`.
+    pub fn set_settings(&self, settings: Value) {
+        *self.shared.settings.lock().unwrap() = settings.clone();
+        self.did_change_configuration(settings);
+    }
+
+    /// Asks for the diagnostics of `path` (`textDocument/diagnostic`). The
+    /// answer lands where published diagnostics do; an answer older than the
+    /// latest pull of the file is dropped.
+    pub fn pull_diagnostics(&self, path: &Path) {
+        let rx = self.request(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+        );
+        let generation = {
+            let mut pulls = self.shared.pulls.lock().unwrap();
+            let generation = pulls.entry(path.to_path_buf()).or_insert(0);
+            *generation += 1;
+            *generation
+        };
+        let shared = Arc::clone(&self.shared);
+        let path = path.to_path_buf();
+        thread::spawn(move || {
+            let Ok(result) = rx.recv_timeout(Duration::from_secs(120)) else {
+                return;
+            };
+            // "unchanged" keeps what is shown; an error too.
+            if result["kind"].as_str() != Some("full") {
+                return;
+            }
+            if shared.pulls.lock().unwrap().get(&path) != Some(&generation) {
+                return;
+            }
+            let items = parse_diagnostics(&result["items"]);
+            shared.diagnostics.lock().unwrap().insert(path, items);
+        });
+    }
+
+    /// `textDocument/foldingRange`.
+    pub fn folding_range(&self, path: &Path) -> mpsc::Receiver<Value> {
+        self.request(
+            "textDocument/foldingRange",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+        )
+    }
+
+    /// `textDocument/linkedEditingRange` (the other half of a JSX tag).
+    pub fn linked_editing_range(
+        &self,
+        path: &Path,
+        line0: usize,
+        col0: usize,
+    ) -> mpsc::Receiver<Value> {
+        self.request(
+            "textDocument/linkedEditingRange",
+            text_position(path, line0, col0),
+        )
+    }
+
+    /// `textDocument/onTypeFormatting` after `typed` at the position.
+    pub fn on_type_formatting(
+        &self,
+        path: &Path,
+        (line0, col0): (usize, usize),
+        typed: char,
+        tab_size: usize,
+        insert_spaces: bool,
+    ) -> mpsc::Receiver<Value> {
+        let mut params = text_position(path, line0, col0);
+        params["ch"] = json!(typed.to_string());
+        params["options"] = formatting_options(tab_size, insert_spaces);
+        self.request("textDocument/onTypeFormatting", params)
+    }
+
+    /// `textDocument/rangeFormatting`.
+    pub fn range_formatting(
+        &self,
+        path: &Path,
+        range: Value,
+        tab_size: usize,
+        insert_spaces: bool,
+    ) -> mpsc::Receiver<Value> {
+        self.request(
+            "textDocument/rangeFormatting",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": range,
+                "options": formatting_options(tab_size, insert_spaces)
+            }),
+        )
+    }
+
+    /// Code actions of the given kinds only (`source.organizeImports`…).
+    pub fn code_action_only(
+        &self,
+        path: &Path,
+        range: Value,
+        diagnostics: Vec<Value>,
+        only: &[&str],
+    ) -> mpsc::Receiver<Value> {
+        self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": range,
+                "context": { "diagnostics": diagnostics, "only": only, "triggerKind": 1 }
+            }),
+        )
+    }
+
+    /// Go to Source Definition: the JavaScript behind a `.d.ts` declaration.
+    /// TypeScript 7 answers a request of its own; typescript-language-server
+    /// a command.
+    pub fn source_definition(
+        &self,
+        path: &Path,
+        line0: usize,
+        col0: usize,
+    ) -> mpsc::Receiver<Value> {
+        if self.capabilities().source_definition {
+            return self.request(
+                "custom/textDocument/sourceDefinition",
+                text_position(path, line0, col0),
+            );
+        }
+        self.request(
+            "workspace/executeCommand",
+            json!({
+                "command": "_typescript.goToSourceDefinition",
+                "arguments": [path_to_uri(path), { "line": line0, "character": col0 }]
+            }),
+        )
+    }
+
+    /// `workspace/willRenameFiles`: the edits (imports) to apply before the
+    /// files move.
+    pub fn will_rename_files(&self, renames: &[(PathBuf, PathBuf)]) -> mpsc::Receiver<Value> {
+        self.request("workspace/willRenameFiles", file_renames(renames))
+    }
+
+    /// `workspace/didRenameFiles`.
+    pub fn did_rename_files(&self, renames: &[(PathBuf, PathBuf)]) {
+        self.notify("workspace/didRenameFiles", file_renames(renames));
+    }
+
+    /// Reports the changes that match a watcher the server registered.
+    /// Returns how many were sent.
+    pub fn did_change_watched_files(&self, changes: &[(PathBuf, FileChange)]) -> usize {
+        let watchers = self.shared.watchers.lock().unwrap().clone();
+        if watchers.is_empty() {
+            return 0;
+        }
+        let events: Vec<Value> = changes
+            .iter()
+            .filter(|(path, change)| {
+                let text = path.to_string_lossy().replace('\\', "/");
+                let bit = match change {
+                    FileChange::Created => 1,
+                    FileChange::Changed => 2,
+                    FileChange::Deleted => 4,
+                };
+                watchers
+                    .iter()
+                    .any(|w| w.kind & bit != 0 && glob::glob_match(&w.glob, &text))
+            })
+            .map(|(path, change)| json!({ "uri": path_to_uri(path), "type": *change as u8 }))
+            .collect();
+        if !events.is_empty() {
+            self.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({ "changes": events }),
+            );
+        }
+        events.len()
+    }
+
+    /// Takes the web pages the server asked to open.
+    pub fn take_open_urls(&self) -> Vec<String> {
+        std::mem::take(&mut *self.shared.open_urls.lock().unwrap())
+    }
+}
+
+/// `RenameFilesParams`.
+fn file_renames(renames: &[(PathBuf, PathBuf)]) -> Value {
+    let files: Vec<Value> = renames
+        .iter()
+        .map(|(old, new)| json!({ "oldUri": path_to_uri(old), "newUri": path_to_uri(new) }))
+        .collect();
+    json!({ "files": files })
 }
 
 /// Roteamento de mensagens do servidor (roda na thread leitora).
@@ -1090,11 +1554,41 @@ fn route_message(
     if let (Some(id), Some(method)) = (msg.get("id"), msg.get("method")) {
         let result = match method.as_str().unwrap_or("") {
             "workspace/configuration" => {
-                let n = msg["params"]["items"]
+                let settings = shared.settings.lock().unwrap();
+                let items: Vec<Value> = msg["params"]["items"]
                     .as_array()
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                json!(vec![Value::Null; n])
+                    .into_iter()
+                    .flatten()
+                    .map(|item| settings_section(&settings, item["section"].as_str()))
+                    .collect();
+                json!(items)
+            }
+            "client/registerCapability" => {
+                register_capabilities(shared, &msg["params"]);
+                Value::Null
+            }
+            "client/unregisterCapability" => {
+                unregister_capabilities(shared, &msg["params"]);
+                Value::Null
+            }
+            // The ESLint server's own requests: the project's ESLint may run
+            // (4 = approved), a rule's documentation, and why it cannot lint.
+            "eslint/confirmESLintExecution" => json!(4),
+            "eslint/openDoc" => {
+                if let Some(url) = msg["params"]["url"].as_str() {
+                    shared.open_urls.lock().unwrap().push(url.to_string());
+                }
+                json!({})
+            }
+            "eslint/probeFailed" | "eslint/noLibrary" | "eslint/noConfig" => {
+                let text = match method.as_str().unwrap_or("") {
+                    "eslint/noLibrary" => "ESLint is not installed in this project",
+                    "eslint/noConfig" => "ESLint found no configuration for this file",
+                    _ => "ESLint could not lint this file",
+                };
+                shared.push_log(format!("[message] {text}"));
+                shared.messages.lock().unwrap().push((2, text.to_string()));
+                json!({})
             }
             "workspace/applyEdit" => {
                 // Applied by the UI on its next frame.
@@ -1144,23 +1638,7 @@ fn route_message(
             let Some(path) = params["uri"].as_str().and_then(uri_to_path) else {
                 return;
             };
-            let items: Vec<LspDiagnostic> = params["diagnostics"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|d| LspDiagnostic {
-                            line0: d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize,
-                            col0: d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize,
-                            end_line0: d["range"]["end"]["line"].as_u64().unwrap_or(0) as usize,
-                            end_col0: d["range"]["end"]["character"].as_u64().unwrap_or(0) as usize,
-                            message: d["message"].as_str().unwrap_or("").to_string(),
-                            severity: d["severity"].as_u64().unwrap_or(0) as u8,
-                            source: d["source"].as_str().unwrap_or("lsp").to_string(),
-                            raw: d.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items = parse_diagnostics(&params["diagnostics"]);
             shared.diagnostics.lock().unwrap().insert(path, items);
         }
         Some("window/showMessage") => {
@@ -1304,6 +1782,7 @@ mod tests {
         let options = InitOptions {
             extra_folders: vec![PathBuf::from("/work/lib")],
             initialization_options: json!({ "indexing": { "exclude": ["build"] } }),
+            ..Default::default()
         };
         let params = initialize_params(Path::new("/work/app"), &options);
         let names: Vec<&str> = params["workspaceFolders"]
@@ -1320,6 +1799,165 @@ mod tests {
         assert_eq!(params["capabilities"]["window"]["workDoneProgress"], true);
         let plain = initialize_params(Path::new("/work/app"), &InitOptions::default());
         assert!(plain.get("initializationOptions").is_none());
+        // Pulled diagnostics and file watchers only for frontend servers:
+        // the PHP servers keep publishing as before.
+        assert!(plain["capabilities"]["textDocument"]["diagnostic"].is_null());
+        assert!(plain["capabilities"]["workspace"]["didChangeWatchedFiles"].is_null());
+        let frontend = initialize_params(
+            Path::new("/work/app"),
+            &InitOptions {
+                frontend: true,
+                ..Default::default()
+            },
+        );
+        assert!(frontend["capabilities"]["textDocument"]["diagnostic"].is_object());
+        assert_eq!(
+            frontend["capabilities"]["workspace"]["fileOperations"]["willRename"],
+            true
+        );
+    }
+
+    #[test]
+    fn language_ids_follow_the_extension() {
+        assert_eq!(language_id(Path::new("/p/a.ts")), "typescript");
+        assert_eq!(language_id(Path::new("/p/a.d.ts")), "typescript");
+        assert_eq!(language_id(Path::new("/p/App.TSX")), "typescriptreact");
+        assert_eq!(language_id(Path::new("/p/a.mjs")), "javascript");
+        assert_eq!(language_id(Path::new("/p/a.jsx")), "javascriptreact");
+        assert_eq!(language_id(Path::new("/p/a.scss")), "scss");
+        assert_eq!(language_id(Path::new("/p/index.php")), "php");
+        assert_eq!(language_id(Path::new("/p/view.phtml")), "php");
+    }
+
+    fn send(out: &mut impl Write, value: Value) {
+        let _ = out.write_all(&encode_frame(&value.to_string()));
+        let _ = out.flush();
+    }
+
+    /// A scripted frontend server: answers `initialize` with `caps`, sends
+    /// `after_initialized` once the client says `initialized`, answers
+    /// pulls with one diagnostic and records every message it gets.
+    fn scripted(caps: Value, after_initialized: Vec<Value>) -> (LspClient, Arc<Mutex<Vec<Value>>>) {
+        let (server_in, client_out) = io::pipe().unwrap();
+        let (client_in, mut server_out) = io::pipe().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            let mut reader = io::BufReader::new(server_in);
+            while let Ok(Some(body)) = read_frame(&mut reader) {
+                let msg: Value = serde_json::from_str(&body).unwrap();
+                log.lock().unwrap().push(msg.clone());
+                match msg["method"].as_str() {
+                    Some("initialize") => send(
+                        &mut server_out,
+                        json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "capabilities": caps } }),
+                    ),
+                    Some("initialized") => {
+                        for request in &after_initialized {
+                            send(&mut server_out, request.clone());
+                        }
+                    }
+                    Some("textDocument/diagnostic") => send(
+                        &mut server_out,
+                        json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "kind": "full", "items": [{
+                            "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } },
+                            "message": "pulled", "severity": 1, "source": "ts"
+                        }] } }),
+                    ),
+                    Some("exit") => break,
+                    _ => {}
+                }
+            }
+        });
+        let options = InitOptions {
+            frontend: true,
+            ..Default::default()
+        };
+        let (client, init) = LspClient::connect_with(
+            Box::new(client_out),
+            Box::new(client_in),
+            None,
+            None,
+            Path::new("/p"),
+            &options,
+        );
+        let init = init.recv_timeout(Duration::from_secs(5)).unwrap();
+        client.register_capabilities(&init);
+        (client, seen)
+    }
+
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn frontend_servers_get_settings_watch_files_and_pull_diagnostics() {
+        let (client, seen) = scripted(
+            json!({ "diagnosticProvider": { "interFileDependencies": true } }),
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 900, "method": "workspace/configuration", "params": { "items": [
+                    { "section": "" }, { "section": "js/ts" }, { "section": "typescript.format" }, { "section": "missing" }
+                ] } }),
+                json!({ "jsonrpc": "2.0", "id": 901, "method": "client/registerCapability", "params": { "registrations": [
+                    { "id": "w", "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": [
+                        { "globPattern": "/p/**/*.ts" },
+                        { "globPattern": { "baseUri": "file:///p", "pattern": "cfg/*.json" }, "kind": 2 }
+                    ] } },
+                    { "id": "f", "method": "textDocument/formatting", "registerOptions": {} }
+                ] } }),
+            ],
+        );
+        let settings =
+            json!({ "js/ts": { "a": 1 }, "typescript": { "format": { "semicolons": "insert" } } });
+        client.set_settings(settings.clone());
+        client.initialized();
+        let answer = |id: i64| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id && m.get("method").is_none())
+                .map(|m| m["result"].clone())
+        };
+        wait_for("both answers", || {
+            answer(900).is_some() && answer(901).is_some()
+        });
+        assert_eq!(
+            answer(900).unwrap(),
+            json!([settings, { "a": 1 }, { "semicolons": "insert" }, null])
+        );
+        let caps = client.capabilities();
+        assert!(caps.formatting_provider, "registered dynamically");
+        assert!(caps.diagnostic_provider && caps.diagnostic_inter_file);
+
+        let sent = client.did_change_watched_files(&[
+            (PathBuf::from("/p/src/a.ts"), FileChange::Changed),
+            (PathBuf::from("/p/a.js"), FileChange::Created),
+            (PathBuf::from("/p/cfg/x.json"), FileChange::Changed),
+            (PathBuf::from("/p/cfg/y.json"), FileChange::Created),
+        ]);
+        assert_eq!(sent, 2, "a.ts (any change) and cfg/x.json (changes only)");
+        wait_for("the watched files notification", || {
+            seen.lock().unwrap().iter().any(|m| {
+                m["method"] == "workspace/didChangeWatchedFiles"
+                    && m["params"]["changes"].as_array().map(Vec::len) == Some(2)
+            })
+        });
+
+        client.pull_diagnostics(Path::new("/p/src/a.ts"));
+        wait_for("the pulled diagnostics", || {
+            client
+                .shared
+                .diagnostics
+                .lock()
+                .unwrap()
+                .get(Path::new("/p/src/a.ts"))
+                .is_some_and(|d| d.len() == 1 && d[0].message == "pulled" && d[0].line0 == 1)
+        });
+        client.stop();
     }
 
     #[test]

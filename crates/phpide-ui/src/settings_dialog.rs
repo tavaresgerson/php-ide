@@ -19,7 +19,7 @@ pub enum SettingsPage {
     EditorTabs,
     ColorScheme,
     FileTypes,
-    Named(&'static str),
+    JavaScript,
 }
 
 impl SettingsPage {
@@ -35,7 +35,7 @@ impl SettingsPage {
             SettingsPage::EditorTabs => "General | Editor Tabs",
             SettingsPage::ColorScheme => "Color Scheme",
             SettingsPage::FileTypes => "File Types",
-            SettingsPage::Named(label) => label,
+            SettingsPage::JavaScript => "JavaScript and TypeScript",
         }
     }
 }
@@ -147,22 +147,16 @@ pub const PAGES: &[PageSpec] = &[
         label: "Language Server",
         keywords: "lsp phpantom intelephense phpactor engine analysis completion restart log phpantom.toml",
     },
+    PageSpec {
+        page: SettingsPage::JavaScript,
+        section: "Languages & Frameworks",
+        label: "JavaScript and TypeScript",
+        keywords: "typescript javascript tsx jsx html css lsp eslint biome oxlint oxfmt dprint prettier lint format save imports",
+    },
 ];
 
-/// Frozen pages, listed with the `experimental` feature.
-const EXPERIMENTAL_PAGES: &[PageSpec] = &[PageSpec {
-    page: SettingsPage::Named("Deployment"),
-    section: "Build, Execution, Deployment",
-    label: "Deployment",
-    keywords: "deployment server sftp ftp",
-}];
-
 fn pages() -> impl Iterator<Item = &'static PageSpec> {
-    PAGES.iter().chain(
-        EXPERIMENTAL_PAGES
-            .iter()
-            .filter(|_| crate::scope::EXPERIMENTAL),
-    )
+    PAGES.iter()
 }
 
 /// Every page (tests walk them all).
@@ -326,11 +320,7 @@ fn show_page(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         SettingsPage::EditorTabs => tabs_page(app, ui),
         SettingsPage::ColorScheme => crate::settings_editor::color_scheme_page(app, ui),
         SettingsPage::FileTypes => file_types_page(app, ui),
-        SettingsPage::Named(name) => {
-            ui.label(format!("{name} settings."));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Not available yet.").weak());
-        }
+        SettingsPage::JavaScript => crate::settings_frontend::page(app, ui),
     }
 }
 
@@ -680,14 +670,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_page_is_real_and_searchable() {
-        for spec in PAGES {
-            assert!(
-                !matches!(spec.page, SettingsPage::Named(_)),
-                "{} has no content",
-                spec.label
-            );
-        }
+    fn every_page_is_searchable() {
         let labels = |q: &str| search(q).iter().map(|s| s.label).collect::<Vec<_>>();
         assert_eq!(labels("ligatures"), ["Font"]);
         assert_eq!(labels("bold"), ["Color Scheme"]);
@@ -699,9 +682,9 @@ mod tests {
     #[test]
     fn page_open_restores_search_focus() {
         let mut state = SettingsDialogState::default();
-        state.open(SettingsPage::Named("Deployment"));
+        state.open(SettingsPage::FileTypes);
         assert!(state.open);
         assert!(state.just_opened);
-        assert_eq!(state.page, SettingsPage::Named("Deployment"));
+        assert_eq!(state.page, SettingsPage::FileTypes);
     }
 }

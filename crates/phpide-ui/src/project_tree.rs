@@ -1522,6 +1522,12 @@ fn paste(app: &mut PhpIdeApp, ctx: &egui::Context, root: &Path) {
     let mut errors = Vec::new();
     for path in &paths {
         let result = if cut {
+            if let Some(name) = path.file_name() {
+                let to = target.join(name);
+                if !to.exists() && !target.starts_with(path) {
+                    app.update_imports_before_move(path, &to);
+                }
+            }
             file_ops::move_into(path, &target)
         } else {
             file_ops::copy_into(path, &target)
@@ -1761,6 +1767,10 @@ fn dialogs(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 keep = false;
             }
             if keep && (confirm || enter) {
+                let target = path.with_file_name(name.trim());
+                if !name.trim().is_empty() && !name.contains('/') && !target.exists() {
+                    app.update_imports_before_move(&path, &target);
+                }
                 match file_ops::rename(&path, &name) {
                     Ok(new_path) => {
                         app.on_path_moved(&path, &new_path);
@@ -1929,6 +1939,7 @@ impl PhpIdeApp {
 
     /// Open tabs follow a renamed or moved file or folder.
     pub(crate) fn on_path_moved(&mut self, from: &Path, to: &Path) {
+        self.frontend_files_moved(from, to);
         for buffer in &mut self.ws.buffers {
             if let Some(path) = &buffer.path {
                 if let Ok(rest) = path.strip_prefix(from) {

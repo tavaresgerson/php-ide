@@ -28,10 +28,9 @@ phpide-term = { path = "../phpide-term" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [features]
-# Features frozen until v1.0 (Database Tools, frontend language servers,
-# Services, Remote Host, Deployment, Plugins/Learn/Remote Development pages).
-# The code stays compiled and tested in CI with `--features experimental`,
-# but is hidden from the default build.
+# Features frozen until v1.0: the Plugins and Learn tabs of the Welcome
+# screen. The code stays compiled and tested in CI with
+# `--features experimental`, but is hidden from the default build.
 experimental = []
 
 [dev-dependencies]

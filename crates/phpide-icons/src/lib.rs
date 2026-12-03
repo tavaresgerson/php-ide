@@ -128,7 +128,6 @@ icons! {
     Export => "export", "file-export", "Export";
     Import => "import", "file-import", "Import";
     Notifications => "notifications", "bell", "Notifications";
-    RemoteHost => "remote-host", "cloud", "Remote host";
     Plus => "plus", "plus", "Add";
     Minus => "minus", "minus", "Remove";
     Refresh => "refresh", "refresh", "Refresh";

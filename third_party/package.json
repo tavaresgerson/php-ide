@@ -1,7 +1,10 @@
 {
   "dependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "eslint": "^9.39.5",
     "intelephense": "^1.18.5",
     "typescript-language-server": "^6.0.3",
+    "typescript7": "npm:typescript@^7.0.2",
     "vscode-langservers-extracted": "^4.10.0"
   }
 }

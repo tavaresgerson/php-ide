@@ -85,6 +85,8 @@ pub struct HierarchyState {
     pub message: String,
     prepare: Option<mpsc::Receiver<Value>>,
     children: Vec<(usize, mpsc::Receiver<Value>)>,
+    /// The server the tree comes from (its children are asked to it).
+    server: Option<crate::app_lsp::ServerRef>,
 }
 
 /// Levels below the root a tree may reach (inheritance and recursion are
@@ -135,11 +137,7 @@ impl PhpIdeApp {
             self.cursor_char.min(buf.document.len_chars()),
             phpide_core::PositionEncoding::Utf16,
         );
-        let Some(lsp) = self
-            .lsp
-            .as_ref()
-            .filter(|l| matches!(l.status(), LspStatus::Running(_)))
-        else {
+        let Some(lsp) = crate::app_lsp::running_client(&self.lsp, &self.fe, &path) else {
             self.ws.message = "the language server is not ready yet".to_string();
             return;
         };
@@ -159,12 +157,20 @@ impl PhpIdeApp {
         // Types open on their supertypes, calls on their callers (IntelliJ).
         self.hierarchy.reset(kind, true);
         self.hierarchy.prepare = Some(rx);
+        self.hierarchy.server = Some(crate::app_lsp::ServerRef::of_path(&path));
         self.tw.set_visible(ToolWindow::Hierarchy, true);
     }
 
     /// Asks for the children of `index`.
     fn load_children(&mut self, index: usize) {
-        let (Some(kind), Some(lsp)) = (self.hierarchy.kind, self.lsp.as_ref()) else {
+        let server = self
+            .hierarchy
+            .server
+            .unwrap_or(crate::app_lsp::ServerRef::Php);
+        let (Some(kind), Some(lsp)) = (
+            self.hierarchy.kind,
+            crate::app_lsp::client_of(&self.lsp, &self.fe, server),
+        ) else {
             return;
         };
         let item = &self.hierarchy.nodes[index].item;

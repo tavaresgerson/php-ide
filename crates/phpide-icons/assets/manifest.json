@@ -187,11 +187,6 @@
       "file": "assets/notifications.svg"
     },
     {
-      "name": "remote-host",
-      "tabler": "cloud",
-      "file": "assets/remote-host.svg"
-    },
-    {
       "name": "plus",
       "tabler": "plus",
       "file": "assets/plus.svg"

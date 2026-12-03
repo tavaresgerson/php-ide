@@ -108,7 +108,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let mut category = None;
-            for spec in REGISTRY.iter().filter(|s| commands::is_available(s.id)) {
+            for spec in REGISTRY.iter() {
                 let shortcuts = commands::shortcuts_of(spec.id);
                 let text: Vec<String> = shortcuts.iter().map(commands::format_shortcut).collect();
                 let text = text.join(", ");

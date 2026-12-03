@@ -95,7 +95,7 @@ impl SyntaxRole {
             "class" | "interface" | "trait" | "enum" | "type" | "typeParameter" => SyntaxRole::Type,
             "namespace" => SyntaxRole::Namespace,
             "function" | "macro" => SyntaxRole::Function,
-            "method" => SyntaxRole::Method,
+            "method" | "member" => SyntaxRole::Method,
             "property" => SyntaxRole::Property,
             "enumMember" => SyntaxRole::Constant,
             "parameter" => SyntaxRole::Parameter,

@@ -53,7 +53,7 @@ Blame, marcadores Git, branch, `git clone` e `scan()` síncronos na thread de UI
 
 1. **Manter Rust + egui/eframe** (egui 0.36).
 2. **Editor próprio** (`phpide-editor`): rope como fonte de verdade, só linhas visíveis renderizadas, undo agrupado, multi-cursor, highlight incremental com tree-sitter.
-3. **Escopo congelado até a v1.0**: Database Tools, frontend TS, Remote Host, Deployment, Services, Docker, frameworks, IA e HTTP Client atrás da feature `experimental`.
+3. **Escopo congelado até a v1.0**: atrás da feature `experimental` ficaram Database Tools, frontend TS, Remote Host, Deployment, Services e HTTP Client. Em 2026-12-01 só restam as abas Plugins e Learn da tela de boas-vindas: Database e HTTP Client saíram na 2.x; frontend TS e Services saíram em 01/12; Remote Host, Deployment e a aba Remote Development foram removidos (não faziam nada). Docker, frameworks e IA nunca começaram.
 4. **Design system antes de tela nova**: tokens, Inter e JetBrains Mono empacotadas, Tabler Icons, componentes-base.
 5. **Nada bloqueia a thread de UI.**
 6. **Verdade nos gates**: captura + teste de interação + medição.
@@ -133,7 +133,7 @@ Guiada pelo documento de requisitos de referência do PhpStorm; todos os itens M
 - **Pacotes**: `.deb` (`scripts/package-deb.sh`, conferido aqui com `dpkg-deb`), AppImage (`scripts/package-appimage.sh`) e Flatpak (`packaging/flatpak/`), os três pelo mesmo `scripts/install-files.sh`; desktop entry, metadados AppStream, ícone do app e da janela (app id `io.github.tavaresgerson.PhpIde`); `phpide --version` e `--help`; `LICENSE-MIT`, `LICENSE-APACHE` e `CHANGELOG.md`.
 - **CI** (`.github/workflows/ci.yml`): fmt, clippy com e sem `experimental`, todos os testes em paralelo com PHP, Xdebug, Composer e intelephense instalados, testes das features congeladas, diffs de snapshot e capturas de revisão como artefatos, `.deb` e AppImage gerados e o `.deb` instalado; Flatpak e release no GitHub em tags `v*`. Substitui o `ci-experimental.patch`.
 - **Gates**: `gate_hardening.rs`, `gate_a11y.rs`, `gate_project_view.rs`, `gate_parity.rs`; capturas nos três temas com `cargo test -p phpide-ui phase8_screenshots -- --ignored`.
-- **Não verificado aqui**: AppImage e Flatpak não foram gerados no ambiente do agente (sem appimagetool nem flatpak-builder) — a CI gera. Os gates com servidores TypeScript reais (`gate_fe`, só com `experimental`) não rodaram aqui por falta do `node_modules`.
+- **Não verificado aqui**: AppImage e Flatpak não foram gerados no ambiente do agente (sem appimagetool nem flatpak-builder) — a CI gera. Os gates com servidores TypeScript reais (`gate_fe`) rodam na build padrão desde 2026-12-01, com os servidores do `third_party`.
 - **Limitação do Flatpak**: dentro do sandbox a IDE usa as ferramentas do sandbox (Git sim, PHP não); rodar as do sistema via `flatpak-spawn --host` fica para depois. Para PHP, `.deb` ou AppImage.
 - **Versão**: continua 0.1.0 até o mantenedor marcar a tag da 1.0.
 
@@ -167,7 +167,7 @@ Cada item vira uma fase própria, com o mesmo critério: gate por testes de inte
 - [ ] **HTTP Client no estilo do Bruno** (<https://www.usebruno.com>): coleções guardadas como arquivos de texto no repositório (formatos `.bru` e OpenCollection YAML do Bruno, para as mesmas coleções abrirem nas duas ferramentas), pastas e requisições em abas, ambientes com variáveis e segredos em `.env`, REST e GraphQL primeiro (WebSocket e gRPC depois), autenticação (Basic, Bearer, API key, OAuth 2), scripts antes e depois da requisição e asserções, executar uma pasta inteira, visualizador de resposta (JSON/XML/HTML formatado, cabeçalhos, tempo, cookies), importar do Postman e de cURL, copiar como cURL / código PHP. Offline: sem conta e sem nuvem.
   - **Pronto quando:** um gate executar uma coleção do repositório contra um servidor de teste local, com ambiente, script e asserções, e os mesmos arquivos abrirem sem mudança no Bruno.
 
-**Ainda sem versão**: suporte a frameworks (Laravel/Symfony), frontend TypeScript, Docker/Remote — continuam congelados atrás de `experimental`.
+**Ainda sem versão**: suporte a frameworks (Laravel/Symfony) e Docker — não começaram. O frontend TypeScript saiu do `experimental` em 2026-12-01 (versão a definir na 3.x).
 
 ---
 
@@ -310,7 +310,7 @@ Além da lista 1.x/2.x da seção 3, que já tem versão.
 - [ ] Flatpak rodando PHP, Composer e Git do sistema (`flatpak-spawn --host`); envio ao Flathub (fontes do cargo offline).
 - [ ] Recent Locations com highlight nos trechos; importar esquemas `.icls` do IntelliJ.
 
-**Congelados atrás de `experimental`, sem versão:** suporte a frameworks (Laravel/Symfony), frontend TypeScript, Docker/Remote.
+**Sem versão, não começados:** suporte a frameworks (Laravel/Symfony), Docker. (Frontend TypeScript feito em 2026-12-01; Remote removido.)
 
 **Não planejado:** RF-PRJ-13 — juntar janelas de projeto em abas (só existe no macOS no PhpStorm).
 

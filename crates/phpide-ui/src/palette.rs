@@ -450,9 +450,6 @@ fn collect_entries(
     {
         let mut actions: Vec<(i32, Entry)> = Vec::new();
         for spec in crate::commands::REGISTRY {
-            if !crate::commands::is_available(spec.id) {
-                continue;
-            }
             let label = spec.palette_label();
             if let Some(score) =
                 fuzzy_score(query, &label).or_else(|| fuzzy_score(query, spec.label))

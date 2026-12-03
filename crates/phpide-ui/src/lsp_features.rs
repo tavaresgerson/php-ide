@@ -240,20 +240,13 @@ pub fn link_target(target: &str) -> Option<LinkTarget> {
 // The app
 // ---------------------------------------------------------------------------
 
-/// The running PHP server, when it is ready.
-fn ready(lsp: &Option<LspClient>) -> Option<&LspClient> {
-    lsp.as_ref()
-        .filter(|l| matches!(l.status(), LspStatus::Running(_)))
-}
+use crate::app_lsp::running_client;
 
 impl PhpIdeApp {
-    /// The active PHP file: path, revision and the caret's LSP position.
-    fn active_php(&self) -> Option<(PathBuf, u64, usize, usize)> {
+    /// The active file: path, revision and the caret's LSP position.
+    fn active_file(&self) -> Option<(PathBuf, u64, usize, usize)> {
         let buf = self.ws.active_buffer()?;
         let path = buf.path.clone()?;
-        if !phpide_php::Php::is_php_file(&path) {
-            return None;
-        }
         let (line, col) = buf.document.line_col_encoded(
             self.cursor_char.min(buf.document.len_chars()),
             PositionEncoding::Utf16,
@@ -311,10 +304,15 @@ impl PhpIdeApp {
 
     /// Requests and resolves the lenses of the active file.
     pub(crate) fn poll_code_lenses(&mut self) {
-        let Some(lsp) = ready(&self.lsp) else {
+        let active = self.active_file();
+        let Some(lsp) = active
+            .as_ref()
+            .and_then(|(path, ..)| running_client(&self.lsp, &self.fe, path))
+        else {
             self.code_lens.clear();
             return;
         };
+        let active_path = active.as_ref().map(|(p, ..)| p.clone());
         let caps = lsp.capabilities();
         if !caps.code_lens_provider || !self.settings.code_lens {
             self.code_lens.clear();
@@ -347,7 +345,12 @@ impl PhpIdeApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some((_, _, lenses)) = state.current.as_mut() {
+        // Lenses of another file are resolved by their own server only.
+        if let Some((_, _, lenses)) = state
+            .current
+            .as_mut()
+            .filter(|(p, _, _)| Some(p) == active_path.as_ref())
+        {
             state.resolving.retain(|(index, rx)| match rx.try_recv() {
                 Ok(resolved) => {
                     if let (Some(lens), Some(new)) = (lenses.get_mut(*index), lens_of(&resolved)) {
@@ -369,7 +372,7 @@ impl PhpIdeApp {
                 }
             }
         }
-        let Some((path, revision, _, _)) = self.active_php() else {
+        let Some((path, revision, _, _)) = active else {
             return;
         };
         let state = &mut self.code_lens;
@@ -425,7 +428,8 @@ impl PhpIdeApp {
             }
             LensAction::List(title, locations) => self.show_location_list(&title, &locations),
             LensAction::Execute(command) => {
-                if let Some(lsp) = ready(&self.lsp) {
+                let path = self.active_file().map(|(p, ..)| p);
+                if let Some(lsp) = path.and_then(|p| running_client(&self.lsp, &self.fe, &p)) {
                     let _ = lsp.execute_command(&command);
                 }
             }
@@ -438,7 +442,7 @@ impl PhpIdeApp {
     /// Extend Selection (Ctrl+W) or, with `extend == false`, Shrink
     /// Selection (Ctrl+Shift+W).
     pub(crate) fn select_range(&mut self, extend_selection: bool) {
-        let Some((path, revision, line, col)) = self.active_php() else {
+        let Some((path, revision, line, col)) = self.active_file() else {
             return;
         };
         let Some(current) = self.editors.selection(&self.ws) else {
@@ -469,7 +473,7 @@ impl PhpIdeApp {
         if !extend_selection {
             return;
         }
-        let Some(lsp) = ready(&self.lsp) else {
+        let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
             self.ws.message = "Extend Selection needs the language server".to_string();
             return;
         };
@@ -478,7 +482,9 @@ impl PhpIdeApp {
             return;
         }
         self.sync_documents();
-        let Some(lsp) = ready(&self.lsp) else { return };
+        let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+            return;
+        };
         // Asked from the selection's start: its ranges contain the selection.
         let (line, col) = match self.ws.active_buffer() {
             Some(buf) if current.0 != current.1 => buf
@@ -542,7 +548,11 @@ impl PhpIdeApp {
     // ---- Document links ----
 
     pub(crate) fn poll_document_links(&mut self) {
-        let Some(lsp) = ready(&self.lsp) else {
+        let active = self.active_file();
+        let Some(lsp) = active
+            .as_ref()
+            .and_then(|(path, ..)| running_client(&self.lsp, &self.fe, path))
+        else {
             self.document_links = LinkState::default();
             return;
         };
@@ -569,7 +579,7 @@ impl PhpIdeApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let Some((path, revision, _, _)) = self.active_php() else {
+        let Some((path, revision, _, _)) = active else {
             return;
         };
         let fresh = self
@@ -583,7 +593,9 @@ impl PhpIdeApp {
             .as_ref()
             .is_some_and(|(p, r, _)| *p == path && *r == revision);
         if !fresh && !asked {
-            let Some(lsp) = ready(&self.lsp) else { return };
+            let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+                return;
+            };
             let rx = lsp.document_link(&path);
             self.document_links.pending = Some((path, revision, rx));
         }
@@ -645,8 +657,11 @@ impl PhpIdeApp {
 
     /// The server asked to refresh lenses or hints.
     pub(crate) fn handle_lsp_refreshes(&mut self) {
-        let Some(lsp) = &self.lsp else { return };
-        for method in lsp.take_refreshes() {
+        let mut methods = self.fe.take_refreshes();
+        if let Some(lsp) = &self.lsp {
+            methods.extend(lsp.take_refreshes());
+        }
+        for method in methods {
             match method.as_str() {
                 "workspace/codeLens/refresh" => self.code_lens.stale = true,
                 "workspace/semanticTokens/refresh" => self.semantic = None,

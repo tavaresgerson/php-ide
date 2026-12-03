@@ -40,7 +40,7 @@ impl PhpIdeApp {
         // The syntax-tree structure stands in until the new server answers.
         self.outline_from_server = false;
         self.outline_local_revision = None;
-        self.pending_symbols = None;
+        self.pending_symbols.clear();
         self.symbol_results.clear();
         self.semantic = None;
         self.pending_semantic = None;
@@ -90,6 +90,7 @@ impl PhpIdeApp {
         let options = phpide_lsp::InitOptions {
             extra_folders: folders.clone(),
             initialization_options: filters.clone(),
+            ..Default::default()
         };
         let (client, init) =
             phpide_lsp::fixture::start_with(&self.ws.root, &options).expect("fixture server");
@@ -212,19 +213,14 @@ impl PhpIdeApp {
         self.ws.message = "finding usages...".to_string();
     }
 
-    /// Frontend (FE-001-01/02): inicializa servidores FE, sincroniza buffers
-    /// por extensão e consome diagnósticos publicados → painel de problemas.
-    /// Servidor ausente = degradação com skip (NFR-003).
+    /// Frontend servers: handshakes, document sync, pulled diagnostics, and
+    /// every server's diagnostics into Problems (each one keeps its own).
     pub(crate) fn poll_fe(&mut self) {
         if self.fe.is_empty() {
             return;
         }
-        for srv in self.fe.iter_mut() {
-            fe_servers::poll_init(srv);
-        }
         self.sync_fe_documents();
-        let published = self.fe.drain_diagnostics();
-        for (path, items) in published {
+        for (path, items) in self.fe.drain_diagnostics() {
             let revision = self
                 .ws
                 .buffers
@@ -234,18 +230,25 @@ impl PhpIdeApp {
                 .unwrap_or(u64::MAX);
             let diags: Vec<phpide_core::Diagnostic> = items
                 .iter()
-                .map(|d| phpide_core::Diagnostic {
-                    path: path.clone(),
-                    line: d.line0 + 1,
-                    col: d.col0 + 1,
-                    message: d.message.clone(),
-                    severity: match d.severity {
-                        1 => phpide_core::Severity::Error,
-                        2 => phpide_core::Severity::Warning,
-                        3 => phpide_core::Severity::Information,
-                        _ => phpide_core::Severity::Hint,
-                    },
-                    source: d.source.clone(),
+                .map(|item| {
+                    let d = &item.diagnostic;
+                    phpide_core::Diagnostic {
+                        path: path.clone(),
+                        line: d.line0 + 1,
+                        col: d.col0 + 1,
+                        message: d.message.clone(),
+                        severity: match d.severity {
+                            1 => phpide_core::Severity::Error,
+                            2 => phpide_core::Severity::Warning,
+                            3 => phpide_core::Severity::Information,
+                            _ => phpide_core::Severity::Hint,
+                        },
+                        source: if d.source.is_empty() || d.source == "lsp" {
+                            item.kind.name().to_lowercase()
+                        } else {
+                            d.source.clone()
+                        },
+                    }
                 })
                 .collect();
             self.ws.set_diagnostics(&path, revision, diags);
@@ -336,14 +339,23 @@ impl PhpIdeApp {
         if query.trim().len() < 2 {
             return;
         }
-        let Some(lsp) = &self.lsp else { return };
-        if !matches!(lsp.status(), LspStatus::Running(_)) {
-            return;
+        // Every running language server is asked: a project has PHP and
+        // TypeScript symbols.
+        self.pending_symbols.clear();
+        let fe = self
+            .fe
+            .iter()
+            .filter(|s| s.kind.is_language() && s.running());
+        let clients = self
+            .lsp
+            .as_ref()
+            .into_iter()
+            .chain(fe.map(|s| &s.client))
+            .filter(|c| matches!(c.status(), LspStatus::Running(_)))
+            .filter(|c| c.capabilities().workspace_symbol_provider);
+        for client in clients {
+            self.pending_symbols.push(client.workspace_symbol(&query));
         }
-        if !lsp.capabilities().workspace_symbol_provider {
-            return;
-        }
-        self.pending_symbols = Some(lsp.workspace_symbol(&query));
     }
 
     /// Sends the open PHP documents' changes to the server. Every request
@@ -355,19 +367,35 @@ impl PhpIdeApp {
         if self.fe.is_empty() {
             return;
         }
-        let buffers = &self.ws.buffers;
-        for srv in self.fe.iter_mut() {
-            let stale: Vec<(PathBuf, String, u64)> = buffers
-                .iter()
-                .filter_map(|b| {
-                    let path = b.path.as_ref()?;
-                    let revision = b.document.revision();
-                    (srv_accepts_ext(srv.name, path) && srv.opened.get(path) != Some(&revision))
-                        .then(|| (path.clone(), b.document.text(), revision))
-                })
-                .collect();
-            srv.sync_buffers(stale.iter().map(|(p, t, r)| (p, t.as_str(), *r)));
-        }
+        let texts: Vec<(PathBuf, u64, String)> = self
+            .ws
+            .buffers
+            .iter()
+            .filter_map(|b| {
+                let path = b.path.clone()?;
+                let revision = b.document.revision();
+                let wanted = self
+                    .fe
+                    .iter()
+                    .any(|s| s.kind.accepts(&path) && s.opened.get(&path) != Some(&revision));
+                // Unchanged buffers are listed without their text: the
+                // servers only need to know they are still open.
+                Some((
+                    path,
+                    revision,
+                    if wanted {
+                        b.document.text()
+                    } else {
+                        String::new()
+                    },
+                ))
+            })
+            .collect();
+        let buffers: Vec<(PathBuf, u64, &str)> = texts
+            .iter()
+            .map(|(p, r, t)| (p.clone(), *r, t.as_str()))
+            .collect();
+        self.fe.poll(&buffers);
     }
 
     pub(crate) fn sync_documents(&mut self) {
@@ -557,11 +585,14 @@ impl PhpIdeApp {
                 .collect();
             self.ws.set_diagnostics(&path, revision, diags);
         }
+    }
 
-        // 4. Navegação FE/PHP é consumida pelo dispatcher neutro.
-
-        // 5. Outline pendente (só aplica se o arquivo ainda for o ativo e na
-        // mesma revisão pedida).
+    /// Structure, Go to Symbol answers, semantic highlighting, occurrences
+    /// and folding of the active file, from its language server (the PHP
+    /// server, or the frontend server of the file).
+    pub(crate) fn poll_active_file(&mut self) {
+        // Outline answer: applied only if the file is still the active one,
+        // at the revision asked.
         if let Some((req_path, rx)) = &self.pending_outline {
             let mut done = false;
             if let Ok(result) = rx.try_recv() {
@@ -599,62 +630,58 @@ impl PhpIdeApp {
             }
         }
 
-        // 6. Solicita outline quando o arquivo ativo muda de versão.
-        if self.pending_outline.is_none() {
-            if let Some(buf) = self.ws.active_buffer() {
-                if let Some(path) = buf.path.clone() {
-                    if phpide_php::Php::is_php_file(&path) {
-                        let key = (path.clone(), buf.document.revision());
-                        if self.last_outline_key.as_ref() != Some(&key) {
-                            self.last_outline_key = Some(key);
-                            let rx = lsp.document_symbol(&path);
-                            self.pending_outline = Some((path, rx));
-                        }
+        // Go to Symbol (workspace/symbol): the answers of every server asked
+        // for the current query, merged.
+        let mut answers = Vec::new();
+        self.pending_symbols.retain(|rx| match rx.try_recv() {
+            Ok(result) => {
+                answers.push(result);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        for result in answers {
+            let kinds: Vec<(u64, String)> = result
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|s| {
+                            (
+                                s["kind"].as_u64().unwrap_or(0),
+                                s["containerName"].as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut kinds = kinds.into_iter();
+            let hits: Vec<palette::SymbolHit> = intelligence::parse_workspace_symbols(&result)
+                .into_iter()
+                .map(|(name, loc)| {
+                    let (kind, container) = kinds.next().unwrap_or_default();
+                    palette::SymbolHit {
+                        name,
+                        container,
+                        path: loc.path,
+                        line0: loc.line0,
+                        col0: loc.col0,
+                        kind,
                     }
-                }
-            }
+                })
+                .collect();
+            self.symbol_results.extend(hits);
         }
 
-        // 7. Go to Symbol (workspace/symbol): respostas da consulta vigente.
-        if let Some(rx) = &self.pending_symbols {
-            if let Ok(result) = rx.try_recv() {
-                self.pending_symbols = None;
-                let kinds: Vec<(u64, String)> = result
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|s| {
-                                (
-                                    s["kind"].as_u64().unwrap_or(0),
-                                    s["containerName"].as_str().unwrap_or("").to_string(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut kinds = kinds.into_iter();
-                self.symbol_results = intelligence::parse_workspace_symbols(&result)
-                    .into_iter()
-                    .map(|(name, loc)| {
-                        let (kind, container) = kinds.next().unwrap_or_default();
-                        palette::SymbolHit {
-                            name,
-                            container,
-                            path: loc.path,
-                            line0: loc.line0,
-                            col0: loc.col0,
-                            kind,
-                        }
-                    })
-                    .collect();
-            }
-        }
-
-        // 8. Semantic tokens (T-PHP-005-01): aplica só na revisão pedida.
+        // Semantic tokens: applied only at the revision asked, with the
+        // legend of the server that answered.
         if let Some((req_path, req_revision, rx)) = &self.pending_semantic {
             if let Ok(result) = rx.try_recv() {
                 let (req_path, req_revision) = (req_path.clone(), *req_revision);
                 self.pending_semantic = None;
+                let legend = running_client(&self.lsp, &self.fe, &req_path)
+                    .map(|client| client.capabilities().semantic_token_types)
+                    .unwrap_or_default();
                 let current = self
                     .ws
                     .buffers
@@ -667,11 +694,8 @@ impl PhpIdeApp {
                                 .iter()
                                 .filter_map(|v| v.as_u64().map(|n| n as u32))
                                 .collect();
-                            let tokens = intelligence::decode_semantic_tokens(
-                                &buf.document,
-                                &lsp.capabilities().semantic_token_types,
-                                &flat,
-                            );
+                            let tokens =
+                                intelligence::decode_semantic_tokens(&buf.document, &legend, &flat);
                             // Spans de byte uma vez por revisão: char absoluto
                             // = início da linha + coluna, convertido pela rope.
                             let spans: Vec<(usize, usize, String)> = tokens
@@ -691,40 +715,56 @@ impl PhpIdeApp {
                 }
             }
         }
-        // Dispara semantic tokens quando o arquivo/revisão muda e há suporte.
-        if lsp.capabilities().semantic_tokens_provider {
-            let active = self.ws.active_buffer().and_then(|b| {
-                let path = b.path.clone()?;
-                if !phpide_php::Php::is_php_file(&path) {
-                    return None;
-                }
-                Some((path, b.document.revision()))
-            });
-            let needs = match (&active, &self.semantic, &self.pending_semantic) {
-                (Some((p, r)), cached, pending) => {
-                    let cached_stale = cached
-                        .as_ref()
-                        .map(|(cp, cr, _, _)| cp != p || cr != r)
-                        .unwrap_or(true);
-                    let pending_stale = pending
-                        .as_ref()
-                        .map(|(pp, pr, _)| pp != p || pr != r)
-                        .unwrap_or(false);
-                    cached_stale && !pending_stale
-                }
-                (None, _, _) => false,
-            };
-            if needs {
-                if let Some((path, revision)) = active {
-                    let rx = lsp.semantic_tokens_full(&path);
-                    self.pending_semantic = Some((path, revision, rx));
-                }
+        self.poll_folding();
+
+        let Some((path, revision)) = self
+            .ws
+            .active_buffer()
+            .and_then(|b| Some((b.path.clone()?, b.document.revision())))
+        else {
+            self.occurrences = None;
+            return;
+        };
+        let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+            return;
+        };
+        let caps = lsp.capabilities();
+
+        // Outline when the active file changes revision.
+        if self.pending_outline.is_none() && caps.document_symbol_provider {
+            let key = (path.clone(), revision);
+            if self.last_outline_key.as_ref() != Some(&key) {
+                self.last_outline_key = Some(key);
+                let rx = lsp.document_symbol(&path);
+                self.pending_outline = Some((path.clone(), rx));
             }
-        } else {
+        }
+
+        // Semantic tokens when the file or its revision changes.
+        if caps.semantic_tokens_provider {
+            let cached_stale = self
+                .semantic
+                .as_ref()
+                .map(|(cp, cr, _, _)| *cp != path || *cr != revision)
+                .unwrap_or(true);
+            let pending_stale = self
+                .pending_semantic
+                .as_ref()
+                .map(|(pp, pr, _)| *pp != path || *pr != revision)
+                .unwrap_or(false);
+            if cached_stale && !pending_stale {
+                let rx = lsp.semantic_tokens_full(&path);
+                self.pending_semantic = Some((path.clone(), revision, rx));
+            }
+        } else if self
+            .semantic
+            .as_ref()
+            .is_some_and(|(p, _, _, _)| *p == path)
+        {
             self.semantic = None;
         }
 
-        // 9. Ocorrências (documentHighlight) com fallback local (005-02).
+        // Occurrences (documentHighlight), with a local fallback.
         if let Some(rx) = &self.pending_occurrences {
             if let Ok(result) = rx.try_recv() {
                 self.pending_occurrences = None;
@@ -739,10 +779,9 @@ impl PhpIdeApp {
                 }
             }
         }
-        let occurrences_key = self.ws.active_buffer().and_then(|b| {
-            let path = b.path.clone()?;
+        let occurrences_key = self.ws.active_buffer().map(|b| {
             let (word, _) = completion::word_around(&b.document, self.cursor_char);
-            Some((path, b.document.revision(), word))
+            (path.clone(), b.document.revision(), word)
         });
         match (&occurrences_key, &self.occurrences) {
             (Some((p, r, w)), Some((op, or_, ow, _))) if op == p && or_ == r && ow == w => {}
@@ -755,7 +794,7 @@ impl PhpIdeApp {
                     if word.len() >= 2 && &word == w {
                         // Server first; without support, a local fallback
                         // (only computed when the word changes).
-                        let ranges = if lsp.capabilities().document_highlight_provider {
+                        let ranges = if caps.document_highlight_provider {
                             if self.pending_occurrences.is_none() {
                                 let (line, col) = self
                                     .ws
@@ -767,8 +806,7 @@ impl PhpIdeApp {
                                         )
                                     })
                                     .unwrap_or((0, 0));
-                                let path = p.clone();
-                                let rx = lsp.document_highlight(&path, line, col);
+                                let rx = lsp.document_highlight(p, line, col);
                                 self.pending_occurrences = Some(rx);
                             }
                             None
@@ -794,6 +832,55 @@ impl PhpIdeApp {
                 }
             }
             (None, _) => self.occurrences = None,
+        }
+    }
+
+    /// Folding of frontend files comes from their server (the editor folds
+    /// PHP and SQL by its own syntax tree).
+    fn poll_folding(&mut self) {
+        if let Some((path, revision, rx)) = &self.pending_folding {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let (path, revision) = (path.clone(), *revision);
+                    self.pending_folding = None;
+                    let folds = intelligence::parse_folding_ranges(&result);
+                    if let Some(buf) = self
+                        .ws
+                        .buffers
+                        .iter()
+                        .find(|b| b.path.as_deref() == Some(path.as_path()))
+                    {
+                        if buf.document.revision() == revision {
+                            self.editors.syntax(buf).set_external_folds(revision, folds);
+                        }
+                    }
+                    self.folding_revision = Some((path, revision));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending_folding = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.pending_folding.is_some() || !self.settings.folding {
+            return;
+        }
+        let Some((path, revision)) = self
+            .ws
+            .active_buffer()
+            .and_then(|b| Some((b.path.clone()?, b.document.revision())))
+        else {
+            return;
+        };
+        if !fe_servers::is_frontend_file(&path)
+            || self.folding_revision.as_ref() == Some(&(path.clone(), revision))
+        {
+            return;
+        }
+        let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+            return;
+        };
+        if lsp.capabilities().folding_range_provider {
+            let rx = lsp.folding_range(&path);
+            self.pending_folding = Some((path, revision, rx));
         }
     }
 
@@ -1002,6 +1089,91 @@ impl PhpIdeApp {
         });
     }
 
+    /// Stops the frontend servers and starts what the project uses now
+    /// (also when the setting turns them on or off).
+    pub(crate) fn restart_frontend_servers(&mut self) {
+        self.fe.stop_all();
+        self.fe = if self.settings.frontend_servers && self.project_open {
+            let (tab_size, spaces) = self.settings.indent_options();
+            fe_servers::FeServers::start(&self.ws.root, tab_size, spaces)
+        } else {
+            fe_servers::FeServers::empty()
+        };
+        self.pending_requests
+            .clear_origin(routing::LspOrigin::TypeScript);
+        self.pending_requests.clear_origin(routing::LspOrigin::Html);
+        self.pending_requests.clear_origin(routing::LspOrigin::Css);
+        self.folding_revision = None;
+        self.ws.message = if self.fe.is_empty() {
+            "Frontend language servers stopped".to_string()
+        } else {
+            format!("Frontend language servers: {}", self.fe.summary())
+        };
+    }
+
+    /// Before a file or folder moves: the edits of the servers that update
+    /// imports (TypeScript), applied first. Waits up to 2 s for them.
+    pub(crate) fn update_imports_before_move(&mut self, from: &Path, to: &Path) {
+        let renames = [(from.to_path_buf(), to.to_path_buf())];
+        let moves_code = from.is_dir() || fe_servers::FeKind::TypeScript.accepts(from);
+        if !moves_code {
+            return;
+        }
+        self.sync_documents();
+        let answers: Vec<mpsc::Receiver<Value>> = self
+            .fe
+            .iter()
+            .filter(|s| s.running() && s.client.capabilities().will_rename_files)
+            .map(|s| s.client.will_rename_files(&renames))
+            .collect();
+        for rx in answers {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(edit) if edit.is_object() && edit.get("code").is_none() => {
+                    if let Some((files, edits)) = self.apply_workspace_edit(&edit, "Update imports")
+                    {
+                        if edits > 0 {
+                            self.ws.message = format!(
+                                "Updated {edits} import{} in {files} file{}",
+                                if edits == 1 { "" } else { "s" },
+                                if files == 1 { "" } else { "s" }
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// After a move: the servers that watch renames are told.
+    pub(crate) fn frontend_files_moved(&self, from: &Path, to: &Path) {
+        let renames = [(from.to_path_buf(), to.to_path_buf())];
+        for server in self
+            .fe
+            .iter()
+            .filter(|s| s.running() && s.client.capabilities().will_rename_files)
+        {
+            server.client.did_rename_files(&renames);
+        }
+    }
+
+    /// Go to Source Definition: the JavaScript behind a declaration file
+    /// (TypeScript only).
+    pub(crate) fn request_source_definition(&mut self) {
+        let path = self.ws.active_buffer().and_then(|b| b.path.clone());
+        let supported = path
+            .as_ref()
+            .and_then(|p| self.fe.for_path(p))
+            .is_some_and(|s| s.kind == fe_servers::FeKind::TypeScript && s.running());
+        if !supported {
+            self.ws.message = "Go to Source Definition needs the TypeScript server".to_string();
+            return;
+        }
+        self.request_locations("definition", |lsp, path, line, col| {
+            lsp.source_definition(path, line, col)
+        });
+    }
+
     pub(crate) fn request_type_definition(&mut self) {
         self.request_locations("typeDefinition", |lsp, path, line, col| {
             lsp.type_definition(path, line, col)
@@ -1017,6 +1189,26 @@ impl PhpIdeApp {
                 LspStatus::Failed(e) => format!("LSP: failed ({e})"),
             },
         }
+    }
+
+    /// Structure of the active frontend file: its server's symbols (asked by
+    /// `poll_active_file`). Returns false for other files.
+    fn frontend_outline(&mut self) -> bool {
+        let Some(path) = self
+            .ws
+            .active_buffer()
+            .and_then(|b| b.path.clone())
+            .filter(|p| fe_servers::is_frontend_file(p))
+        else {
+            return false;
+        };
+        if self.outline_path.as_ref() != Some(&path) {
+            self.ws.outline.clear();
+            self.outline_path = Some(path);
+            self.outline_from_server = false;
+            self.outline_local_revision = None;
+        }
+        true
     }
 
     /// Structure tool window of the active SQL file: its statements, as the
@@ -1073,7 +1265,7 @@ impl PhpIdeApp {
             .and_then(|b| b.path.clone())
             .filter(|path| phpide_php::Php::is_php_file(path));
         let Some(path) = active_php else {
-            if self.markdown_outline() || self.sql_outline() {
+            if self.markdown_outline() || self.sql_outline() || self.frontend_outline() {
                 return;
             }
             // The structure always describes the active PHP file.
@@ -1197,8 +1389,55 @@ pub(crate) fn lsp_client_for_path<'a>(
         return php.as_ref().map(|client| (client, routing::LspOrigin::Php));
     }
     let server = fe.for_path(path)?;
-    let origin = routing::LspOrigin::from_server_name(server.name)?;
+    let origin = server.kind.origin()?;
     Some((&server.client, origin))
+}
+
+/// The language server of the file, when it is running.
+pub(crate) fn running_client<'a>(
+    php: &'a Option<LspClient>,
+    fe: &'a fe_servers::FeServers,
+    path: &Path,
+) -> Option<&'a LspClient> {
+    lsp_client_for_path(php, fe, path)
+        .map(|(client, _)| client)
+        .filter(|client| matches!(client.status(), LspStatus::Running(_)))
+}
+
+/// Which server answered: the PHP one or a frontend one. Follow-up requests
+/// (resolve, commands) go back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerRef {
+    Php,
+    Fe(fe_servers::FeKind),
+}
+
+impl ServerRef {
+    /// The language server of a file.
+    pub(crate) fn of_path(path: &Path) -> Self {
+        if phpide_php::Php::is_php_file(path) {
+            ServerRef::Php
+        } else {
+            ServerRef::Fe(
+                fe_servers::FeKind::ALL
+                    .into_iter()
+                    .find(|k| k.is_language() && k.accepts(path))
+                    .unwrap_or(fe_servers::FeKind::TypeScript),
+            )
+        }
+    }
+}
+
+/// The client behind a [`ServerRef`].
+pub(crate) fn client_of<'a>(
+    php: &'a Option<LspClient>,
+    fe: &'a fe_servers::FeServers,
+    server: ServerRef,
+) -> Option<&'a LspClient> {
+    match server {
+        ServerRef::Php => php.as_ref(),
+        ServerRef::Fe(kind) => fe.iter().find(|s| s.kind == kind).map(|s| &s.client),
+    }
 }
 
 pub(crate) fn lsp_client_for_origin<'a>(
@@ -1209,19 +1448,6 @@ pub(crate) fn lsp_client_for_origin<'a>(
     match origin {
         routing::LspOrigin::Php => php.as_ref(),
         _ => fe.for_origin(origin).map(|server| &server.client),
-    }
-}
-
-/// Servidor FE aceita o arquivo? (nome × extensão).
-pub(crate) fn srv_accepts_ext(name: &str, path: &std::path::Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    match name {
-        "TypeScript" => fe_servers::TS_EXTS.contains(&ext.to_ascii_lowercase().as_str()),
-        "HTML" => fe_servers::HTML_EXTS.contains(&ext.to_ascii_lowercase().as_str()),
-        "CSS" => fe_servers::CSS_EXTS.contains(&ext.to_ascii_lowercase().as_str()),
-        _ => false,
     }
 }
 

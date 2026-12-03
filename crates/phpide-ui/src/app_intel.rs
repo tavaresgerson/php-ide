@@ -5,7 +5,10 @@
 
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use super::*;
+use crate::app_lsp::{client_of, running_client, ServerRef};
 use crate::design::components::{Dialog, ListRow, TextInput};
 
 /// How long the pointer rests on a word before its documentation shows.
@@ -23,10 +26,18 @@ pub struct IntelState {
     pub actions: Option<ActionsState>,
     /// Reformat Code in flight: (path, revision, answer).
     pub formatting: Option<(PathBuf, u64, mpsc::Receiver<Value>)>,
-    /// Code action being resolved before it is applied.
-    pub resolving_action: Option<mpsc::Receiver<Value>>,
+    /// Code action being resolved before it is applied, and its server.
+    pub resolving_action: Option<(ServerRef, mpsc::Receiver<Value>)>,
+    /// Optimize Imports in flight: its server, file, revision and answer.
+    pub organizing: Option<(ServerRef, PathBuf, u64, mpsc::Receiver<Value>)>,
+    /// Format on type in flight: file, revision and answer.
+    pub on_type: Option<(PathBuf, u64, mpsc::Receiver<Value>)>,
+    /// The other half of the JSX tag at the caret (linked editing).
+    pub linked: Option<LinkedState>,
     pub structure: Option<StructureState>,
     pub log_open: bool,
+    /// Whose log the log dialog shows (the PHP server when `None`).
+    pub log_server: Option<ServerRef>,
 }
 
 #[derive(Default)]
@@ -75,9 +86,125 @@ pub struct RenameState {
 pub struct ActionsState {
     path: PathBuf,
     revision: u64,
-    rx: Option<mpsc::Receiver<Value>>,
-    pub items: Vec<Value>,
+    /// One answer per server asked (the language server, the linters).
+    rx: Vec<(ServerRef, mpsc::Receiver<Value>)>,
+    pub items: Vec<(ServerRef, Value)>,
     selected: usize,
+}
+
+impl IntelState {
+    /// Tests: how many linked ranges the caret has.
+    #[cfg(test)]
+    pub(crate) fn linked_ranges(&self) -> usize {
+        self.linked.as_ref().map_or(0, |l| l.ranges.len())
+    }
+}
+
+/// Ranges edited together (a JSX tag's opening and closing names).
+pub struct LinkedState {
+    path: PathBuf,
+    revision: u64,
+    caret: usize,
+    ranges: Vec<(usize, usize)>,
+    rx: Option<mpsc::Receiver<Value>>,
+}
+
+/// JSX may be in these files.
+fn jsx_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("tsx" | "jsx" | "js")
+    )
+}
+
+/// The caret is in a tag name: `<Name` or `</Name`.
+fn in_tag_name(doc: &phpide_core::Document, caret: usize) -> bool {
+    let (word, start) = completion::word_around(doc, caret);
+    if word.is_empty() || start == 0 {
+        return false;
+    }
+    let rope = doc.rope();
+    match rope.char(start - 1) {
+        '<' => true,
+        '/' => start >= 2 && rope.char(start - 2) == '<',
+        _ => false,
+    }
+}
+
+/// Text edits to apply, and the linked ranges once they are applied.
+type Mirror = (Vec<Value>, Vec<(usize, usize)>);
+
+/// The edits that copy a change made inside one linked range to the
+/// others, and the ranges once they are applied. `None` unless the only
+/// change since the ranges were asked lies inside one of them, at the caret.
+fn mirror_linked(doc: &phpide_core::Document, state: &LinkedState, caret: usize) -> Option<Mirror> {
+    let applied = doc.changes_since(state.revision)?;
+    let [set] = applied.as_slice() else {
+        return None;
+    };
+    let [change] = set.changes.changes() else {
+        return None;
+    };
+    let k = state
+        .ranges
+        .iter()
+        .position(|(a, b)| *a <= change.start && change.end <= *b)?;
+    let (a, b) = state.ranges[k];
+    let delta = change.text.chars().count() as isize - (change.end - change.start) as isize;
+    let new_b = (b as isize + delta).max(a as isize) as usize;
+    if !(a <= caret && caret <= new_b) || new_b > doc.len_chars() {
+        return None;
+    }
+    let text = doc.rope().slice(a..new_b).to_string();
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '/'))
+    {
+        return None;
+    }
+    // The ranges in the text as it is now, the edited one first.
+    let shift = |p: usize| {
+        if p >= b {
+            (p as isize + delta) as usize
+        } else {
+            p
+        }
+    };
+    let mut now: Vec<(usize, usize, bool)> = state
+        .ranges
+        .iter()
+        .enumerate()
+        .map(|(j, (s, e))| {
+            if j == k {
+                (a, new_b, false)
+            } else {
+                (shift(*s), shift(*e), true)
+            }
+        })
+        .collect();
+    now.sort_by_key(|r| r.0);
+    let enc = phpide_core::PositionEncoding::Utf16;
+    let mut edits = Vec::new();
+    let mut after = Vec::new();
+    let mut moved: isize = 0;
+    let len = text.chars().count();
+    for (s, e, copy) in now {
+        let start = (s as isize + moved) as usize;
+        if copy {
+            if doc.rope().slice(s..e) != text.as_str() {
+                edits.push(json!({
+                    "range": phpide_lsp::lsp_range(
+                        doc.line_col_encoded(s, enc),
+                        doc.line_col_encoded(e, enc)
+                    ),
+                    "newText": text
+                }));
+            }
+            moved += len as isize - (e - s) as isize;
+        }
+        after.push((start, start + len));
+    }
+    Some((edits, after))
 }
 
 pub struct StructureState {
@@ -86,11 +213,21 @@ pub struct StructureState {
 }
 
 impl PhpIdeApp {
-    /// The PHP language server when it is running.
-    fn running_lsp(&self) -> Option<&LspClient> {
-        self.lsp
-            .as_ref()
-            .filter(|lsp| matches!(lsp.status(), LspStatus::Running(_)))
+    /// The language server of `path` (PHP or frontend) when it is running.
+    fn running_lsp_for(&self, path: &Path) -> Option<&LspClient> {
+        running_client(&self.lsp, &self.fe, path)
+    }
+
+    /// Name of the language server of `path`, for messages.
+    pub(crate) fn server_name_for(&self, path: &Path) -> String {
+        if phpide_php::Php::is_php_file(path) {
+            self.lsp_name.clone()
+        } else {
+            self.fe
+                .for_path(path)
+                .map(|s| s.launch.label.clone())
+                .unwrap_or_else(|| "the language server".to_string())
+        }
     }
 
     /// Active file, its revision and the caret as an LSP position.
@@ -107,6 +244,9 @@ impl PhpIdeApp {
     /// Reads every pending answer of the features in this module.
     pub(crate) fn poll_intel(&mut self) {
         self.poll_server_edits();
+        self.poll_organize_imports();
+        self.poll_on_type_formatting();
+        self.poll_linked_editing();
         self.poll_signature();
         self.poll_hover();
         self.poll_rename();
@@ -116,16 +256,30 @@ impl PhpIdeApp {
 
     // ----------------------------------------------------------------- server
 
-    /// `workspace/applyEdit` and `window/showMessage` from the server.
+    /// `workspace/applyEdit` and `window/showMessage` from the servers,
+    /// and the pages they ask to open (an ESLint rule's documentation).
     fn poll_server_edits(&mut self) {
-        let Some(lsp) = &self.lsp else { return };
-        let edits = lsp.take_apply_edits();
-        let messages = lsp.take_messages();
+        let mut edits = Vec::new();
+        let mut messages = Vec::new();
+        if let Some(lsp) = &self.lsp {
+            edits.extend(lsp.take_apply_edits());
+            for (_, text) in lsp.take_messages() {
+                messages.push(format!("{}: {text}", self.lsp_name));
+            }
+        }
+        let (fe_edits, fe_messages, urls) = self.fe.take_server_output();
+        edits.extend(fe_edits);
+        messages.extend(fe_messages);
         for edit in edits {
             self.apply_workspace_edit(&edit, "server edit");
         }
-        if let Some((_, text)) = messages.last() {
-            self.ws.message = format!("{}: {text}", self.lsp_name);
+        if let Some(text) = messages.last() {
+            self.ws.message = text.clone();
+        }
+        for url in urls {
+            if let Err(e) = services::desktop::open_url(&url) {
+                self.ws.message = e;
+            }
         }
     }
 
@@ -152,6 +306,170 @@ impl PhpIdeApp {
         }
     }
 
+    // ------------------------------------------------------- format on type
+
+    /// After `typed` in a frontend file: the server's formatting of the
+    /// line (`}`, `;`, Enter), when the setting asks for it and no project
+    /// formatter (Biome, Prettier…) owns the formatting.
+    pub(crate) fn format_on_type(&mut self, typed: char) {
+        if !self.settings.js_format_on_type
+            || self.fe.plan.formatter != fe_servers::Formatter::Language
+        {
+            return;
+        }
+        let Some((path, _, _, _, _)) = self.caret_position() else {
+            return;
+        };
+        if phpide_php::Php::is_php_file(&path) {
+            return;
+        }
+        self.sync_documents();
+        let Some((path, revision, _, line, col)) = self.caret_position() else {
+            return;
+        };
+        let Some(lsp) = self.running_lsp_for(&path) else {
+            return;
+        };
+        let triggers = lsp.capabilities().on_type_formatting_triggers;
+        if !triggers.iter().any(|t| t.starts_with(typed)) {
+            return;
+        }
+        let (tab_size, spaces) = self.settings.indent_options();
+        let rx = lsp.on_type_formatting(&path, (line, col), typed, tab_size, spaces);
+        self.intel.on_type = Some((path, revision, rx));
+    }
+
+    fn poll_on_type_formatting(&mut self) {
+        let Some((path, revision, rx)) = &self.intel.on_type else {
+            return;
+        };
+        let value = match rx.try_recv() {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.intel.on_type = None;
+                return;
+            }
+        };
+        let (path, revision) = (path.clone(), *revision);
+        self.intel.on_type = None;
+        // Typed on since: the answer is for an older text.
+        let current = self
+            .ws
+            .buffers
+            .iter()
+            .find(|b| b.path.as_ref() == Some(&path))
+            .map(|b| b.document.revision());
+        let edits = value.as_array().cloned().unwrap_or_default();
+        if current != Some(revision) || edits.is_empty() {
+            return;
+        }
+        let edit = json!({ "changes": { phpide_lsp::path_to_uri(&path): edits } });
+        self.apply_workspace_edit(&edit, "Format on type");
+    }
+
+    // -------------------------------------------------------- linked editing
+
+    /// JSX tags: asks for the linked ranges of the tag name at the caret,
+    /// and copies an edit made in one to the others.
+    fn poll_linked_editing(&mut self) {
+        if let Some(state) = self.intel.linked.as_mut() {
+            if let Some(rx) = &state.rx {
+                match rx.try_recv() {
+                    Ok(value) => {
+                        state.rx = None;
+                        let doc = self
+                            .ws
+                            .buffers
+                            .iter()
+                            .find(|b| b.path.as_ref() == Some(&state.path))
+                            .map(|b| &b.document)
+                            .filter(|d| d.revision() == state.revision);
+                        state.ranges = match doc {
+                            Some(doc) => value["ranges"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|r| crate::lsp_features::char_range(doc, r))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => state.rx = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
+        let Some(buf) = self.ws.active_buffer() else {
+            return;
+        };
+        let Some(path) = buf.path.clone().filter(|p| jsx_file(p)) else {
+            self.intel.linked = None;
+            return;
+        };
+        let revision = buf.document.revision();
+        let caret = self.cursor_char.min(buf.document.len_chars());
+        // An edit in one range: the same text in the others.
+        let mirror = self
+            .intel
+            .linked
+            .as_ref()
+            .filter(|s| {
+                s.path == path && s.rx.is_none() && s.revision != revision && s.ranges.len() > 1
+            })
+            .and_then(|s| mirror_linked(&buf.document, s, caret));
+        if let Some((edits, ranges)) = mirror {
+            if !edits.is_empty() {
+                let edit = json!({ "changes": { phpide_lsp::path_to_uri(&path): edits } });
+                self.apply_workspace_edit(&edit, "Rename tag");
+            }
+            let revision = self
+                .ws
+                .active_buffer()
+                .map(|b| b.document.revision())
+                .unwrap_or(revision);
+            self.intel.linked = Some(LinkedState {
+                path,
+                revision,
+                caret: self.cursor_char,
+                ranges,
+                rx: None,
+            });
+            return;
+        }
+        let asked = self
+            .intel
+            .linked
+            .as_ref()
+            .is_some_and(|s| s.path == path && s.revision == revision && s.caret == caret);
+        if asked {
+            return;
+        }
+        if !in_tag_name(&buf.document, caret) {
+            self.intel.linked = None;
+            return;
+        }
+        let (line, col) = buf
+            .document
+            .line_col_encoded(caret, phpide_core::PositionEncoding::Utf16);
+        self.sync_documents();
+        let Some(lsp) = self
+            .running_lsp_for(&path)
+            .filter(|lsp| lsp.capabilities().linked_editing_range_provider)
+        else {
+            self.intel.linked = None;
+            return;
+        };
+        let rx = lsp.linked_editing_range(&path, line, col);
+        self.intel.linked = Some(LinkedState {
+            path,
+            revision,
+            caret,
+            ranges: Vec::new(),
+            rx: Some(rx),
+        });
+    }
+
     // ---------------------------------------------------------- parameter info
 
     /// Ctrl+P, or `(` / `,` typed: asks for the signature at the caret.
@@ -160,7 +478,7 @@ impl PhpIdeApp {
         let Some((path, revision, caret, line, col)) = self.caret_position() else {
             return;
         };
-        let Some(lsp) = self.running_lsp() else {
+        let Some(lsp) = self.running_lsp_for(&path) else {
             if trigger.is_none() && !retrigger {
                 self.ws.message = "Parameter Info needs a language server".to_string();
             }
@@ -368,7 +686,7 @@ impl PhpIdeApp {
             return;
         }
         let rx = self
-            .running_lsp()
+            .running_lsp_for(&path)
             .filter(|lsp| lsp.capabilities().hover_provider)
             .map(|lsp| lsp.hover(&path, line, col));
         if rx.is_none() && diagnostics.is_empty() {
@@ -472,7 +790,7 @@ impl PhpIdeApp {
         let diagnostics = self.diagnostics_at(&path, pos);
         self.sync_documents();
         let rx = self
-            .running_lsp()
+            .running_lsp_for(&path)
             .filter(|lsp| lsp.capabilities().hover_provider)
             .map(|lsp| lsp.hover(&path, line, col));
         if rx.is_none() && diagnostics.is_empty() {
@@ -584,13 +902,13 @@ impl PhpIdeApp {
         let Some((path, revision, caret, line, col)) = self.caret_position() else {
             return;
         };
-        let Some(lsp) = self.running_lsp() else {
+        let Some(lsp) = self.running_lsp_for(&path) else {
             self.ws.message = "Rename needs a language server".to_string();
             return;
         };
         let caps = lsp.capabilities();
         if !caps.rename_provider {
-            self.ws.message = format!("{} cannot rename symbols", self.lsp_name);
+            self.ws.message = format!("{} cannot rename symbols", self.server_name_for(&path));
             return;
         }
         let word = self
@@ -766,54 +1084,102 @@ impl PhpIdeApp {
             return;
         }
         if submit {
-            let (path, revision, at, name) = {
-                let s = self.intel.rename.as_ref().unwrap();
-                (s.path.clone(), s.revision, s.at, s.name.trim().to_string())
-            };
-            let current = self.ws.active_buffer().map(|b| b.document.revision());
-            if current != Some(revision) {
-                self.intel.rename = None;
-                self.ws.message = "The file changed; rename again".to_string();
-                return;
+            self.submit_rename();
+        }
+    }
+
+    /// Tests: the name typed in the rename dialog, once it is ready.
+    #[cfg(test)]
+    pub(crate) fn rename_ready(&mut self, name: &str) -> bool {
+        match self.intel.rename.as_mut() {
+            Some(state) if state.prepare.is_none() => {
+                state.name = name.to_string();
+                true
             }
-            let Some(buf) = self.ws.active_buffer() else {
-                return;
-            };
-            let (line, col) = buf
-                .document
-                .line_col_encoded(at, phpide_core::PositionEncoding::Utf16);
-            self.sync_documents();
-            let rx = self
-                .running_lsp()
-                .map(|lsp| lsp.rename(&path, line, col, &name));
-            match rx {
-                Some(rx) => {
-                    let state = self.intel.rename.as_mut().unwrap();
-                    state.name = name;
-                    state.request = Some(rx);
-                }
-                None => self.intel.rename = None,
+            _ => false,
+        }
+    }
+
+    /// Sends the rename the dialog holds (Rename button or Enter).
+    pub(crate) fn submit_rename(&mut self) {
+        let Some((path, revision, at, name)) = self
+            .intel
+            .rename
+            .as_ref()
+            .map(|s| (s.path.clone(), s.revision, s.at, s.name.trim().to_string()))
+        else {
+            return;
+        };
+        let current = self.ws.active_buffer().map(|b| b.document.revision());
+        if current != Some(revision) {
+            self.intel.rename = None;
+            self.ws.message = "The file changed; rename again".to_string();
+            return;
+        }
+        let Some(buf) = self.ws.active_buffer() else {
+            return;
+        };
+        let (line, col) = buf
+            .document
+            .line_col_encoded(at, phpide_core::PositionEncoding::Utf16);
+        self.sync_documents();
+        let rx = self
+            .running_lsp_for(&path)
+            .map(|lsp| lsp.rename(&path, line, col, &name));
+        match rx {
+            Some(rx) => {
+                let state = self.intel.rename.as_mut().unwrap();
+                state.name = name;
+                state.request = Some(rx);
             }
+            None => self.intel.rename = None,
         }
     }
 
     // --------------------------------------------------------- context actions
 
-    /// Alt+Enter: quick fixes and refactorings at the caret.
+    /// The servers whose code actions a file gets: the PHP server, or the
+    /// frontend language server and linters of the file.
+    fn action_servers(&self, path: &Path) -> Vec<(ServerRef, &LspClient)> {
+        if phpide_php::Php::is_php_file(path) {
+            return self
+                .running_lsp_for(path)
+                .map(|lsp| (ServerRef::Php, lsp))
+                .into_iter()
+                .collect();
+        }
+        self.fe
+            .servers_for(path)
+            .into_iter()
+            .map(|s| (ServerRef::Fe(s.kind), &s.client))
+            .collect()
+    }
+
+    /// The diagnostics a server published on `line`, for its actions.
+    fn raw_diagnostics_on(&self, server: ServerRef, path: &Path, line: usize) -> Vec<Value> {
+        match server {
+            ServerRef::Php => self
+                .lsp_raw_diagnostics
+                .get(path)
+                .map(|all| {
+                    all.iter()
+                        .filter(|(first, last, _)| *first <= line && line <= *last)
+                        .map(|(_, _, raw)| raw.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ServerRef::Fe(kind) => self.fe.raw_diagnostics(kind, path, line),
+        }
+    }
+
+    /// Alt+Enter: quick fixes, refactorings and source actions at the
+    /// caret, from every server of the file.
     pub(crate) fn show_context_actions(&mut self) {
         self.sync_documents();
         let Some((path, revision, caret, _, _)) = self.caret_position() else {
             return;
         };
         let (start, end) = self.editors.selection(&self.ws).unwrap_or((caret, caret));
-        let Some(lsp) = self.running_lsp() else {
-            self.ws.message = "No context actions without a language server".to_string();
-            return;
-        };
-        if !lsp.capabilities().code_action_provider {
-            self.ws.message = "No context actions available here".to_string();
-            return;
-        }
         let Some(buf) = self.ws.active_buffer() else {
             return;
         };
@@ -823,75 +1189,106 @@ impl PhpIdeApp {
             buf.document.line_col_encoded(end, enc),
         );
         let line = buf.document.rope().char_to_line(caret);
-        let diagnostics: Vec<Value> = self
-            .lsp_raw_diagnostics
-            .get(&path)
-            .map(|all| {
-                all.iter()
-                    .filter(|(first, last, _)| *first <= line && line <= *last)
-                    .map(|(_, _, raw)| raw.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let rx = lsp.code_action(&path, range, diagnostics);
+        let servers: Vec<(ServerRef, &LspClient)> = self
+            .action_servers(&path)
+            .into_iter()
+            .filter(|(_, lsp)| lsp.capabilities().code_action_provider)
+            .collect();
+        if servers.is_empty() {
+            self.ws.message = if self.action_servers(&path).is_empty() {
+                "No context actions without a language server".to_string()
+            } else {
+                "No context actions available here".to_string()
+            };
+            return;
+        }
+        let mut answers = Vec::new();
+        for (server, lsp) in servers {
+            let diagnostics = self.raw_diagnostics_on(server, &path, line);
+            answers.push((
+                server,
+                lsp.code_action(&path, range.clone(), diagnostics.clone()),
+            ));
+            // Source actions (organize imports, fix all) only come when
+            // asked for by kind.
+            if matches!(server, ServerRef::Fe(_)) {
+                answers.push((
+                    server,
+                    lsp.code_action_only(&path, range.clone(), diagnostics, &["source"]),
+                ));
+            }
+        }
         self.intel.actions = Some(ActionsState {
             path,
             revision,
-            rx: Some(rx),
+            rx: answers,
             items: Vec::new(),
             selected: 0,
         });
     }
 
     fn poll_actions(&mut self) {
-        if let Some(rx) = &self.intel.resolving_action {
+        if let Some((server, rx)) = &self.intel.resolving_action {
             if let Ok(action) = rx.try_recv() {
+                let server = *server;
                 self.intel.resolving_action = None;
-                self.run_code_action(action, false);
+                self.run_code_action(server, action, false);
             }
         }
         let Some(state) = self.intel.actions.as_mut() else {
             return;
         };
-        let Some(rx) = &state.rx else { return };
-        match rx.try_recv() {
+        if state.rx.is_empty() {
+            return;
+        }
+        let mut arrived = Vec::new();
+        state.rx.retain(|(server, rx)| match rx.try_recv() {
             Ok(value) => {
-                state.rx = None;
-                let mut items: Vec<Value> = value
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| a["disabled"].is_null())
-                    .collect();
-                // Preferred quick fixes first, as in the IDE's bulb menu.
-                items.sort_by_key(|a| {
-                    (
-                        !a["isPreferred"].as_bool().unwrap_or(false),
-                        a["kind"].as_str() != Some("quickfix"),
-                    )
-                });
-                if items.is_empty() {
-                    self.intel.actions = None;
-                    self.ws.message = "No context actions available here".to_string();
-                } else {
-                    state.items = items;
+                arrived.push((*server, value));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        for (server, value) in arrived {
+            for action in value.as_array().cloned().unwrap_or_default() {
+                let title = action["title"].as_str().unwrap_or_default();
+                let duplicate = state
+                    .items
+                    .iter()
+                    .any(|(s, a)| *s == server && a["title"].as_str() == Some(title));
+                if action["disabled"].is_null() && !duplicate {
+                    state.items.push((server, action));
                 }
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.intel.actions = None,
-            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        // Preferred quick fixes first, as in the IDE's bulb menu; source
+        // actions (organize imports, fix all) last.
+        state.items.sort_by_key(|(_, a)| {
+            let kind = a["kind"].as_str().unwrap_or("");
+            (
+                !a["isPreferred"].as_bool().unwrap_or(false),
+                !kind.starts_with("quickfix"),
+                kind.starts_with("source"),
+            )
+        });
+        if state.rx.is_empty() && state.items.is_empty() {
+            self.intel.actions = None;
+            self.ws.message = "No context actions available here".to_string();
         }
     }
 
-    /// Applies a code action: its edit, then its command.
-    fn run_code_action(&mut self, action: Value, may_resolve: bool) {
+    /// Applies a code action: its edit, then its command, on the server
+    /// that offered it.
+    pub(crate) fn run_code_action(&mut self, server: ServerRef, action: Value, may_resolve: bool) {
         let title = action["title"]
             .as_str()
             .unwrap_or("Context action")
             .to_string();
+        let lsp = || client_of(&self.lsp, &self.fe, server);
         // A bare Command.
         if action["command"].is_string() {
-            if let Some(lsp) = self.running_lsp() {
+            if let Some(lsp) = lsp() {
                 let _ = lsp.execute_command(&action);
                 self.ws.message = title;
             }
@@ -900,8 +1297,8 @@ impl PhpIdeApp {
         let has_edit = action.get("edit").is_some_and(|e| !e.is_null());
         let has_command = action["command"].is_object();
         if !has_edit && !has_command && may_resolve {
-            if let Some(lsp) = self.running_lsp() {
-                self.intel.resolving_action = Some(lsp.code_action_resolve(&action));
+            if let Some(lsp) = lsp() {
+                self.intel.resolving_action = Some((server, lsp.code_action_resolve(&action)));
             }
             return;
         }
@@ -915,11 +1312,84 @@ impl PhpIdeApp {
             }
         }
         if has_command {
-            if let Some(lsp) = self.running_lsp() {
+            if let Some(lsp) = client_of(&self.lsp, &self.fe, server) {
                 let _ = lsp.execute_command(&action["command"]);
             }
         }
         self.editors.request_focus();
+    }
+
+    /// Optimize Imports (Ctrl+Alt+O): the server's "organize imports".
+    pub(crate) fn optimize_imports(&mut self) {
+        self.sync_documents();
+        let Some((path, revision, _, _, _)) = self.caret_position() else {
+            return;
+        };
+        let Some(lsp) = self.running_lsp_for(&path) else {
+            self.ws.message = "Optimize Imports needs a language server".to_string();
+            return;
+        };
+        let caps = lsp.capabilities();
+        let offers = caps.code_action_kinds.is_empty()
+            || caps
+                .code_action_kinds
+                .iter()
+                .any(|k| k.starts_with("source.organizeImports") || k == "source");
+        if !caps.code_action_provider || !offers {
+            self.ws.message = format!("{} cannot organize imports", self.server_name_for(&path));
+            return;
+        }
+        let Some(buf) = self.ws.active_buffer() else {
+            return;
+        };
+        let end = buf.document.line_col_encoded(
+            buf.document.len_chars(),
+            phpide_core::PositionEncoding::Utf16,
+        );
+        let range = phpide_lsp::lsp_range((0, 0), end);
+        let rx = lsp.code_action_only(&path, range, Vec::new(), &["source.organizeImports"]);
+        self.intel.organizing = Some((ServerRef::of_path(&path), path, revision, rx));
+        self.ws.message = "Optimizing imports…".to_string();
+    }
+
+    fn poll_organize_imports(&mut self) {
+        let Some((server, path, revision, rx)) = &self.intel.organizing else {
+            return;
+        };
+        let value = match rx.try_recv() {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.intel.organizing = None;
+                return;
+            }
+        };
+        let (server, path, revision) = (*server, path.clone(), *revision);
+        self.intel.organizing = None;
+        let current = self
+            .ws
+            .buffers
+            .iter()
+            .find(|b| b.path.as_ref() == Some(&path))
+            .map(|b| b.document.revision());
+        if current != Some(revision) {
+            self.ws.message = "The file changed; optimize imports again".to_string();
+            return;
+        }
+        let action = value.as_array().and_then(|actions| {
+            actions
+                .iter()
+                .find(|a| {
+                    a["kind"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("source.organizeImports"))
+                })
+                .cloned()
+        });
+        match action {
+            Some(action) => self.run_code_action(server, action, true),
+            None => self.ws.message = "The imports are already optimized".to_string(),
+        }
     }
 
     pub(crate) fn context_actions_popup(&mut self, ctx: &egui::Context) {
@@ -966,7 +1436,7 @@ impl PhpIdeApp {
             .unwrap_or(egui::pos2(200.0, 200.0));
         let p = crate::design::theme::current(ctx).palette;
         let selected = state.selected;
-        let items = state.items.clone();
+        let items: Vec<(ServerRef, Value)> = state.items.clone();
         egui::Area::new(egui::Id::new("context-actions"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
@@ -976,7 +1446,7 @@ impl PhpIdeApp {
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
                         ui.set_width(380.0);
-                        for (index, action) in items.iter().enumerate() {
+                        for (index, (_, action)) in items.iter().enumerate() {
                             let quickfix = action["kind"]
                                 .as_str()
                                 .unwrap_or("")
@@ -997,9 +1467,9 @@ impl PhpIdeApp {
                     });
             });
         if let Some(index) = chosen {
-            let action = items[index].clone();
+            let (server, action) = items[index].clone();
             self.intel.actions = None;
-            self.run_code_action(action, true);
+            self.run_code_action(server, action, true);
         }
     }
 
@@ -1011,26 +1481,46 @@ impl PhpIdeApp {
         let Some((path, revision, _, _, _)) = self.caret_position() else {
             return;
         };
-        let Some(lsp) = self.running_lsp() else {
-            self.ws.message = "Reformat Code needs a language server".to_string();
-            return;
+        // A selection formats only itself, when the server can.
+        let selection = self.editors.selection(&self.ws).filter(|(a, b)| a != b);
+        let selection = match (selection, self.ws.active_buffer()) {
+            (Some((start, end)), Some(buf)) => {
+                let enc = phpide_core::PositionEncoding::Utf16;
+                Some(phpide_lsp::lsp_range(
+                    buf.document.line_col_encoded(start, enc),
+                    buf.document.line_col_encoded(end, enc),
+                ))
+            }
+            _ => None,
         };
-        if !lsp.capabilities().formatting_provider {
-            self.ws.message = format!("{} cannot format files", self.lsp_name);
-            return;
-        }
-        let (tab_size, spaces) = match self.settings.indent.as_str() {
-            "Tab" => (4, false),
-            other => (
-                other
-                    .split_whitespace()
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(4),
-                true,
-            ),
+        let lsp = if phpide_php::Php::is_php_file(&path) {
+            let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+                self.ws.message = "Reformat Code needs a language server".to_string();
+                return;
+            };
+            if !lsp.capabilities().formatting_provider {
+                self.ws.message = format!("{} cannot format files", self.lsp_name);
+                return;
+            }
+            lsp
+        } else {
+            // The project's formatter (Biome, Oxfmt, dprint) or the
+            // language server; none when Prettier formats the project.
+            match self.fe.formatter_for(&path) {
+                Ok(server) => &server.client,
+                Err(reason) => {
+                    self.ws.message = reason;
+                    return;
+                }
+            }
         };
-        let rx = lsp.formatting(&path, tab_size, spaces);
+        let (tab_size, spaces) = self.settings.indent_options();
+        let rx = match selection {
+            Some(range) if lsp.capabilities().range_formatting_provider => {
+                lsp.range_formatting(&path, range, tab_size, spaces)
+            }
+            _ => lsp.formatting(&path, tab_size, spaces),
+        };
         self.intel.formatting = Some((path, revision, rx));
         self.ws.message = "Reformatting…".to_string();
     }
@@ -1195,8 +1685,25 @@ impl PhpIdeApp {
         if !self.intel.log_open {
             return;
         }
-        let lines = self.lsp.as_ref().map(|l| l.log()).unwrap_or_default();
-        let status = self.lsp_label();
+        let (lines, status, title) = match self.intel.log_server {
+            Some(ServerRef::Fe(kind)) => match self.fe.iter().find(|s| s.kind == kind) {
+                Some(server) => (
+                    server.client.log(),
+                    crate::settings_frontend::status_text(&server.client.status()),
+                    format!("{} Log", server.launch.label),
+                ),
+                None => (
+                    Vec::new(),
+                    "not running".into(),
+                    format!("{} Log", kind.name()),
+                ),
+            },
+            _ => (
+                self.lsp.as_ref().map(|l| l.log()).unwrap_or_default(),
+                self.lsp_label(),
+                "Language Server Log".to_string(),
+            ),
+        };
         let mut close = false;
         let p = crate::design::theme::current(ctx).palette;
         egui::Modal::new(egui::Id::new("language-server-log"))
@@ -1208,7 +1715,7 @@ impl PhpIdeApp {
                     .show(ui, |ui| {
                         ui.set_width(720.0);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Language Server Log").strong());
+                            ui.label(egui::RichText::new(&title).strong());
                             ui.weak(&status);
                         });
                         ui.separator();

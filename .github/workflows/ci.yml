@@ -52,6 +52,7 @@ jobs:
         shell: bash
         env:
           PHPIDE_REQUIRE_PHPANTOM: "1"
+          PHPIDE_REQUIRE_FRONTEND: "1"
         run: |
           cargo test --workspace --locked 2>&1 | tee test.log \
             || { bash scripts/ci-test-failures.sh test.log; exit 1; }
@@ -59,6 +60,7 @@ jobs:
         shell: bash
         env:
           PHPIDE_REQUIRE_PHPANTOM: "1"
+          PHPIDE_REQUIRE_FRONTEND: "1"
         run: |
           cargo test -p phpide-ui --locked --features experimental 2>&1 | tee test-experimental.log \
             || { bash scripts/ci-test-failures.sh test-experimental.log; exit 1; }

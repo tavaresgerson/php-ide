@@ -22,7 +22,6 @@ pub enum ToolWindow {
     Terminal,
     Database,
     Notifications,
-    RemoteHost,
     HttpClient,
 }
 
@@ -107,7 +106,7 @@ pub fn dock(
 }
 
 impl ToolWindow {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 15;
     pub const ALL: [ToolWindow; Self::COUNT] = [
         ToolWindow::Project,
         ToolWindow::Bookmarks,
@@ -123,7 +122,6 @@ impl ToolWindow {
         ToolWindow::Terminal,
         ToolWindow::Database,
         ToolWindow::Notifications,
-        ToolWindow::RemoteHost,
         ToolWindow::HttpClient,
     ];
 
@@ -143,7 +141,6 @@ impl ToolWindow {
             ToolWindow::Terminal => "Terminal",
             ToolWindow::Database => "Database",
             ToolWindow::Notifications => "Notifications",
-            ToolWindow::RemoteHost => "Remote Host",
             ToolWindow::HttpClient => "HTTP Client",
         }
     }
@@ -164,7 +161,6 @@ impl ToolWindow {
             ToolWindow::Terminal => IconId::Terminal,
             ToolWindow::Database => IconId::Database,
             ToolWindow::Notifications => IconId::Notifications,
-            ToolWindow::RemoteHost => IconId::RemoteHost,
             ToolWindow::HttpClient => IconId::HttpClient,
         }
     }
@@ -182,20 +178,9 @@ impl ToolWindow {
             | ToolWindow::Commit => Anchor::Left,
             ToolWindow::Structure
             | ToolWindow::Hierarchy
-            | ToolWindow::RemoteHost
             | ToolWindow::Database
             | ToolWindow::HttpClient => Anchor::Right,
             _ => Anchor::Bottom,
-        }
-    }
-
-    /// Whether the tool window belongs to the build. Frozen windows are
-    /// only reachable with the `experimental` feature (Database left it with
-    /// the Phase 15 gate, the HTTP Client with Phase 19's, D16).
-    pub fn is_available(self) -> bool {
-        match self {
-            ToolWindow::Services | ToolWindow::RemoteHost => crate::scope::EXPERIMENTAL,
-            _ => true,
         }
     }
 }
@@ -233,9 +218,6 @@ impl ToolWindows {
     }
 
     pub fn set_visible(&mut self, tw: ToolWindow, visible: bool) {
-        if visible && !tw.is_available() {
-            return;
-        }
         self.visible[tw as usize] = visible;
         self.all_hidden = false;
         if visible {
@@ -335,7 +317,7 @@ impl ToolWindows {
             ui.vertical_centered(|ui| {
                 ui.add_space(if compact { 4.0 } else { 6.0 });
                 for tw in ToolWindow::ALL {
-                    if !self.on_side(tw, side) || !tw.is_available() {
+                    if !self.on_side(tw, side) {
                         continue;
                     }
                     let response = IconButton::new(tw.icon(), tw.title())
@@ -351,9 +333,6 @@ impl ToolWindows {
                     ui.set_min_width(240.0);
                     ui.label(egui::RichText::new("More tool windows").weak().small());
                     for tw in ToolWindow::ALL {
-                        if !tw.is_available() {
-                            continue;
-                        }
                         let visible = self.is_visible(tw);
                         let shortcut = tw.shortcut_label();
                         if menu_check_item(ui, Some(tw.icon()), tw.title(), &shortcut, visible)
@@ -371,7 +350,7 @@ impl ToolWindows {
         // Bottom tool windows (and the ones moved there), then "More".
         let primary: Vec<ToolWindow> = ToolWindow::ALL
             .into_iter()
-            .filter(|tw| tw.is_available() && self.on_side(*tw, Anchor::Bottom))
+            .filter(|tw| self.on_side(*tw, Anchor::Bottom))
             .filter(|tw| {
                 matches!(
                     tw,
@@ -399,7 +378,7 @@ impl ToolWindows {
                     ui.menu_button("... More tool windows", |ui| {
                         ui.set_min_width(240.0);
                         for tw in ToolWindow::ALL {
-                            if primary.contains(&tw) || !tw.is_available() {
+                            if primary.contains(&tw) {
                                 continue;
                             }
                             let visible = self.is_visible(tw);
@@ -431,13 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn frozen_tool_windows_only_open_with_experimental_feature() {
+    fn every_tool_window_opens() {
         let mut tw = ToolWindows::default();
-        for frozen in [ToolWindow::Services, ToolWindow::RemoteHost] {
-            tw.set_visible(frozen, true);
-            assert_eq!(tw.is_visible(frozen), crate::scope::EXPERIMENTAL);
-        }
         for available in [
+            ToolWindow::Services,
             ToolWindow::Terminal,
             ToolWindow::Database,
             ToolWindow::HttpClient,

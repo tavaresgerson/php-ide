@@ -1,12 +1,11 @@
 //! Status bar e Navigation Bar (REQUISITOS 1.1/1.3): eventos, Processes,
-//! widgets do editor/PHP/VCS/debug/deployment e caminho do arquivo na New UI.
+//! widgets do editor/PHP/VCS/debug e caminho do arquivo na New UI.
 
 use eframe::egui;
 
 use crate::design::components::{
     menu_item, menu_radio_item, menu_separator, menu_submenu, StatusItem, Tone,
 };
-use crate::settings_dialog::SettingsPage;
 use crate::toolwindows::ToolWindow;
 use crate::PhpIdeApp;
 use phpide_icons::IconId;
@@ -64,9 +63,14 @@ pub fn status_bar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 memory_widget(app, ui);
-                language_server_widget(app, ui);
-                if crate::scope::EXPERIMENTAL {
-                    deployment_widget(app, ui);
+                let frontend = app
+                    .ws
+                    .active_buffer()
+                    .and_then(|b| b.path.clone())
+                    .filter(|p| crate::fe_servers::is_frontend_file(p));
+                match frontend {
+                    Some(path) => frontend_server_widget(app, ui, &path),
+                    None => language_server_widget(app, ui),
                 }
                 debug_listen_widget(app, ui);
                 readonly_widget(app, ui);
@@ -421,20 +425,119 @@ fn debug_listen_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     }
 }
 
-fn deployment_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
-    let server = app.settings.deployment_server.clone();
-    let response = StatusItem::new(format!("Deploy: {server}"))
-        .icon(IconId::RemoteHost)
-        .tooltip("Default deployment server")
+/// The frontend servers of the active file (its language server and
+/// linters), with Restart, their logs and the settings.
+fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::path::Path) {
+    use phpide_lsp::LspStatus;
+    let servers: Vec<(crate::fe_servers::FeKind, String, LspStatus)> = app
+        .fe
+        .iter()
+        .filter(|s| s.kind.accepts(path))
+        .map(|s| (s.kind, s.launch.label.clone(), s.client.status()))
+        .collect();
+    let mut lines: Vec<String> = servers
+        .iter()
+        .map(|(_, label, status)| {
+            format!("{label}: {}", crate::settings_frontend::status_text(status))
+        })
+        .collect();
+    if !servers.is_empty() {
+        lines.push(format!("Formats with: {}", app.fe.plan.formatter_name()));
+    }
+    lines.extend(app.fe.plan.missing.iter().cloned());
+    lines.extend(app.fe.failed.iter().cloned());
+    let (text, icon, tone) = if !app.settings.frontend_servers {
+        lines.push("Turned off in Settings › JavaScript and TypeScript".into());
+        (
+            "Frontend servers off".to_string(),
+            IconId::Info,
+            Tone::Neutral,
+        )
+    } else if servers.is_empty() {
+        (
+            "No language server".to_string(),
+            IconId::Info,
+            Tone::Neutral,
+        )
+    } else {
+        let label = servers
+            .iter()
+            .find(|(kind, _, _)| kind.is_language())
+            .or(servers.first())
+            .map(|(_, label, _)| label.clone())
+            .unwrap_or_default();
+        let linters = servers
+            .iter()
+            .filter(|(kind, _, _)| kind.is_linter())
+            .count();
+        let text = if linters > 0 {
+            format!("{label} +{linters}")
+        } else {
+            label
+        };
+        if servers
+            .iter()
+            .any(|(_, _, s)| matches!(s, LspStatus::Failed(_)))
+        {
+            (text, IconId::Error, Tone::Error)
+        } else if servers
+            .iter()
+            .any(|(_, _, s)| matches!(s, LspStatus::Starting))
+        {
+            (text, IconId::Loader, Tone::Neutral)
+        } else {
+            (text, IconId::Success, Tone::Success)
+        }
+    };
+    let response = StatusItem::new(text)
+        .icon(icon)
+        .tone(tone)
+        .tooltip(format!("Language servers — {}", lines.join("; ")))
         .show(ui);
     egui::Popup::menu(&response).show(|ui| {
-        if menu_radio_item(ui, "None", server == "None", true).clicked() {
-            app.settings.deployment_server = "None".to_string();
-            app.persist_settings();
+        ui.set_min_width(260.0);
+        for line in &lines {
+            ui.label(egui::RichText::new(line).weak().small());
+        }
+        menu_separator(ui);
+        if menu_item(
+            ui,
+            Some(IconId::Refresh),
+            "Restart Frontend Servers",
+            "",
+            app.settings.frontend_servers,
+        )
+        .clicked()
+        {
+            app.restart_frontend_servers();
             ui.close();
         }
-        if menu_item(ui, Some(IconId::Settings), "Deployment…", "", true).clicked() {
-            app.settings_dialog.open(SettingsPage::Named("Deployment"));
+        for (kind, label, _) in &servers {
+            if menu_item(
+                ui,
+                Some(IconId::FileText),
+                &format!("{label} Log"),
+                "",
+                true,
+            )
+            .clicked()
+            {
+                app.intel.log_server = Some(crate::app_lsp::ServerRef::Fe(*kind));
+                app.intel.log_open = true;
+                ui.close();
+            }
+        }
+        if menu_item(
+            ui,
+            Some(IconId::Settings),
+            "JavaScript and TypeScript Settings…",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.settings_dialog
+                .open(crate::settings_dialog::SettingsPage::JavaScript);
             ui.close();
         }
     });
@@ -520,6 +623,7 @@ fn language_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             ui.close();
         }
         if menu_item(ui, Some(IconId::FileText), "Language Server Log", "", true).clicked() {
+            app.intel.log_server = None;
             app.intel.log_open = true;
             ui.close();
         }

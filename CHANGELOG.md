@@ -2,6 +2,60 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased] — frontend and Services (2026-12-01)
+
+### Added
+
+- Frontend language servers in the default build: the project's
+  TypeScript (TypeScript 7's own server, `tsc --lsp --stdio`, run from its
+  native executable; typescript-language-server for TypeScript 6 and
+  older) and the vscode HTML and CSS servers. Every feature they offer,
+  routed by file: completion, diagnostics (pulled from the servers that
+  use `textDocument/diagnostic`), quick documentation, parameter info, go
+  to declaration/implementation/type/source definition, find usages, call
+  hierarchy, rename, quick fixes, refactorings and source actions in
+  Alt+Enter, Optimize Imports (Ctrl+Alt+O), Reformat Code on the file or
+  the selection, format on type, code lenses, inlay hints, semantic
+  highlighting, folding, extend selection, the Structure tool window and
+  File Structure, Go to Symbol across PHP and TypeScript, JSX tag names
+  edited in pairs, and the imports of other files updated when a file or
+  folder moves in the Project view.
+- The project's linters and formatter beside the language server: ESLint,
+  Biome, Oxlint, Oxfmt and dprint, started when the project configures and
+  installs them. Each server keeps its own problems (a linter no longer
+  erases TypeScript's errors) and offers its own fixes; one formatter per
+  file (Biome, Oxfmt or dprint when configured, else the language server).
+  A project formatted by Prettier is not reformatted.
+- Actions on save for JavaScript and TypeScript (organize imports, fix what
+  the linters can fix, reformat) and format while typing, off by default,
+  in Settings › Languages & Frameworks › JavaScript and TypeScript, which
+  also lists the servers in use with their logs.
+- A status bar item for the frontend servers of the active file, with
+  Restart, each server's log and the settings.
+- Services tool window (Alt+8) out of the `experimental` feature: the
+  language servers (restart, log), runs (show, stop, rerun), the Xdebug
+  listener and debug session (stop), commands of the Run panel (stop),
+  connected data sources (open, disconnect) and the file watcher.
+
+### Removed
+
+- The "Deploy" status bar item, Settings › Deployment, the Remote Host tool
+  window and the Remote Development tab of the Welcome screen: none of them
+  deployed or connected anything.
+
+### Fixed
+
+- typescript-language-server 6 refused the `--tsserver-path` option the IDE
+  passed, so the TypeScript server never started; the project's
+  `tsserver.js` now goes in `initializationOptions`.
+- Every document was opened in the language servers as PHP (`languageId`).
+- Frontend servers never heard that a file was closed, and kept running for
+  the previous project after switching or closing it.
+- A JavaScript, TypeScript, HTML or CSS file changed outside the IDE was not
+  reloaded in its tab.
+- `workspace/configuration` answered `null` to every server; the ESLint
+  server needs its settings there and linted nothing.
+
 ## [Unreleased] — 2.x
 
 Phases 17 to 22, and the Flatpak terminal (2026-11-29 and 30).

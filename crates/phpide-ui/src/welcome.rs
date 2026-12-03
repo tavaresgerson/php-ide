@@ -25,7 +25,6 @@ enum Tab {
     Customize,
     Plugins,
     Learn,
-    RemoteDevelopment,
 }
 
 /// Sub-folders of a directory: `(path, looks like a project)`.
@@ -264,11 +263,6 @@ pub fn welcome_screen(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             (Tab::Customize, "Customize", true),
                             (Tab::Plugins, "Plugins", crate::scope::EXPERIMENTAL),
                             (Tab::Learn, "Learn", crate::scope::EXPERIMENTAL),
-                            (
-                                Tab::RemoteDevelopment,
-                                "Remote Development",
-                                crate::scope::EXPERIMENTAL,
-                            ),
                         ];
                         for (tab, label, available) in tabs {
                             if available {
@@ -279,16 +273,11 @@ pub fn welcome_screen(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     ui.separator();
                     ui.vertical(|ui| {
                         ui.set_max_width(w - 175.0);
-                        let mut close = false;
                         match app.welcome.tab {
                             Tab::Projects => projects_tab(app, ui),
                             Tab::Customize => customize_tab(app, ui),
                             Tab::Plugins => plugins_tab(app, ui),
                             Tab::Learn => learn_tab(ui),
-                            Tab::RemoteDevelopment => remote_development_tab(app, ui, &mut close),
-                        }
-                        if close {
-                            app.welcome_open = false;
                         }
                     });
                 });
@@ -1398,21 +1387,6 @@ fn learn_tab(ui: &mut egui::Ui) {
             ui.monospace(shortcut);
             ui.label(action);
         });
-    }
-}
-
-fn remote_development_tab(app: &mut PhpIdeApp, ui: &mut egui::Ui, close: &mut bool) {
-    ui.label(egui::RichText::new("Remote Development").strong());
-    ui.label("Open a project mounted through WSL, SSHFS or a Dev Container.");
-    ui.text_edit_singleline(&mut app.welcome.path_input);
-    if ui.button("Open Remote Project").clicked() {
-        let path = PathBuf::from(&app.welcome.path_input);
-        if path.is_dir() {
-            app.request_load_project(path, ui.ctx());
-            *close = true;
-        } else {
-            app.welcome.err = "the mounted path is not accessible".to_string();
-        }
     }
 }
 

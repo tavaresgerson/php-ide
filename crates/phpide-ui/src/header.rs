@@ -4,7 +4,7 @@
 
 use eframe::egui;
 
-use crate::commands::{self, is_available, Category, Command, REGISTRY};
+use crate::commands::{self, Category, Command, REGISTRY};
 use crate::design::components::{
     menu_check_item, menu_item, menu_radio_item, menu_separator, menu_submenu, IconButton,
     ToolbarWidget,
@@ -112,7 +112,7 @@ fn main_menu(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             menu_submenu(ui, Some(category.icon()), category.label(), true, |ui| {
                 ui.set_min_width(280.0);
                 for spec in REGISTRY {
-                    if spec.category != category || !spec.in_menu || !is_available(spec.id) {
+                    if spec.category != category || !spec.in_menu {
                         continue;
                     }
                     let shortcut = commands::shortcut_text(spec.id);

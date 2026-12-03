@@ -145,6 +145,37 @@ pub fn decode_semantic_tokens(
 /// Intervalo de ocorrência (chars absolutos) para pintura no editor.
 pub type CharRange = (usize, usize);
 
+/// Folding ranges of `textDocument/foldingRange` (lines, 0-based).
+pub fn parse_folding_ranges(value: &Value) -> Vec<phpide_syntax::folding::FoldRange> {
+    let mut folds: Vec<phpide_syntax::folding::FoldRange> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|range| {
+            let start = range["startLine"].as_u64()? as usize;
+            let end = range["endLine"].as_u64()? as usize;
+            (end > start).then(|| phpide_syntax::folding::FoldRange {
+                start_line0: start,
+                end_line0: end,
+                kind: match range["kind"].as_str() {
+                    Some("comment") => "comment",
+                    Some("imports") => "imports",
+                    Some("region") => "region",
+                    _ => "block",
+                },
+            })
+        })
+        .collect();
+    // Outer ranges first, as the editor expects.
+    folds.sort_by(|a, b| {
+        a.start_line0
+            .cmp(&b.start_line0)
+            .then(b.end_line0.cmp(&a.end_line0))
+    });
+    folds.dedup();
+    folds
+}
+
 /// Resposta de documentHighlight → ranges absolutos de chars.
 pub fn parse_highlights(doc: &phpide_core::Document, value: &Value) -> Vec<CharRange> {
     value

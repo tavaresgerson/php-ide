@@ -221,12 +221,8 @@ fn frozen_and_fake_status_items_are_not_shown() {
     let (_dir, root) = project();
     let mut harness = harness(&root, Vec::new());
     harness.run_steps(3);
-    let mut hidden = vec!["Processes", "Column"];
-    if !crate::scope::EXPERIMENTAL {
-        // Deployment is frozen, not fake: it only shows in experimental builds.
-        hidden.push("Deploy");
-    }
-    for label in hidden {
+    // Deploy was removed: the IDE does not deploy.
+    for label in ["Processes", "Column", "Deploy"] {
         assert!(
             harness.query_by_label_contains(label).is_none(),
             "{label} must not be in the default build"

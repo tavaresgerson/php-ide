@@ -11,17 +11,6 @@ pub enum LspOrigin {
     Css,
 }
 
-impl LspOrigin {
-    pub fn from_server_name(name: &str) -> Option<Self> {
-        match name {
-            "TypeScript" => Some(Self::TypeScript),
-            "HTML" => Some(Self::Html),
-            "CSS" => Some(Self::Css),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RequestOperation {
     Definition,
@@ -80,14 +69,12 @@ impl LspRouting {
         self.requests.is_empty()
     }
 
-    // Only the frontend gates (experimental feature) use this.
-    #[cfg(all(test, feature = "experimental"))]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.requests.len()
     }
 
-    // Only the frontend gates (experimental feature) use this.
-    #[cfg(all(test, feature = "experimental"))]
+    #[cfg(test)]
     pub fn has_operation(&self, operation: RequestOperation) -> bool {
         self.requests
             .iter()

@@ -623,6 +623,22 @@ impl Syntax {
         }
     }
 
+    /// Folds from outside (a language server's folding ranges) for a
+    /// document without a syntax tree. Ignored when the editor has a tree
+    /// of its own (PHP, SQL).
+    pub fn set_external_folds(&mut self, revision: Revision, folds: Vec<FoldRange>) {
+        if self.tree_language().is_some() {
+            return;
+        }
+        self.structure = Some((
+            revision,
+            Arc::new(Structure {
+                folds,
+                report: SyntaxReport::default(),
+            }),
+        ));
+    }
+
     /// Revision the last [`Syntax::structure`] result describes.
     pub fn structure_revision(&self) -> Option<Revision> {
         self.structure.as_ref().map(|(rev, _)| *rev)

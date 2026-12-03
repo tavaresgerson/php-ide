@@ -55,11 +55,29 @@ fn command(ui: &mut egui::Ui, id: Command, enabled: bool) -> bool {
 }
 
 fn text_menu(app: &PhpIdeApp, ui: &mut egui::Ui, context: &Context) -> Option<Act> {
-    let caps = app
-        .lsp
-        .as_ref()
+    let caps = context
+        .path
+        .as_deref()
+        .and_then(|path| crate::app_lsp::running_client(&app.lsp, &app.fe, path))
         .map(|l| l.capabilities())
         .unwrap_or_default();
+    let typescript = context
+        .path
+        .as_deref()
+        .and_then(|path| app.fe.for_path(path))
+        .is_some_and(|s| s.kind == crate::fe_servers::FeKind::TypeScript && s.running());
+    let formats = context.path.as_deref().is_some_and(|path| {
+        if phpide_php::Php::is_php_file(path) {
+            caps.formatting_provider
+        } else {
+            app.fe.formatter_for(path).is_ok()
+        }
+    });
+    let organizes = caps.code_action_provider
+        && caps
+            .code_action_kinds
+            .iter()
+            .any(|k| k.starts_with("source.organizeImports"));
     let mut chosen = None;
     let mut pick = |act: Act| chosen = Some(act);
 
@@ -106,13 +124,14 @@ fn text_menu(app: &PhpIdeApp, ui: &mut egui::Ui, context: &Context) -> Option<Ac
         (caps.definition_provider, Command::GotoDefinition),
         (caps.implementation_provider, Command::GotoImplementation),
         (caps.type_definition_provider, Command::GotoTypeDeclaration),
+        (typescript, Command::GotoSourceDefinition),
         (caps.references_provider, Command::FindUsages),
     ]
     .into_iter()
     .filter_map(|(offered, id)| offered.then_some(id))
     .collect();
     let refactor = caps.rename_provider;
-    if !go_to.is_empty() || refactor || caps.formatting_provider {
+    if !go_to.is_empty() || refactor || formats || organizes {
         menu_separator(ui);
     }
     if !go_to.is_empty() {
@@ -133,8 +152,11 @@ fn text_menu(app: &PhpIdeApp, ui: &mut egui::Ui, context: &Context) -> Option<Ac
             }
         });
     }
-    if caps.formatting_provider && command(ui, Command::ReformatCode, editable) {
+    if formats && command(ui, Command::ReformatCode, editable) {
         pick(Act::Command(Command::ReformatCode));
+    }
+    if organizes && command(ui, Command::OptimizeImports, editable) {
+        pick(Act::Command(Command::OptimizeImports));
     }
 
     // Running and debugging the file under the caret.

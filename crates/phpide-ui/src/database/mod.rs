@@ -328,6 +328,16 @@ impl DatabaseState {
         matches!(self.link(id), Some(Link::Connected(_)))
     }
 
+    /// Connected data sources: id, name and what they point at.
+    pub(crate) fn connected_sources(&self) -> Vec<(String, String, String)> {
+        self.store
+            .list
+            .iter()
+            .filter(|source| self.is_connected(&source.id))
+            .map(|source| (source.id.clone(), source.name.clone(), source.target()))
+            .collect()
+    }
+
     /// `PHPIDE_DB_URL`: adds a data source for `url` and connects it.
     pub fn connect_url_for_smoke(&mut self, url: &str) {
         let driver = url

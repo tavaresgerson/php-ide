@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::settings_dialog::SettingsPage;
 use crate::tool_window_header;
 use crate::toolwindows::ToolWindow;
 use crate::PhpIdeApp;
@@ -13,6 +12,7 @@ use crate::PhpIdeApp;
 pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
     let size = match tw {
         ToolWindow::Database => 360.0,
+        ToolWindow::Services => 380.0,
         ToolWindow::HttpClient => 320.0,
         ToolWindow::Commit => 330.0,
         ToolWindow::VersionControl => 300.0,
@@ -26,13 +26,12 @@ fn panel(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
     tool_window_header(app, ui, tw);
     match tw {
         ToolWindow::Bookmarks => bookmarks(app, ui),
-        ToolWindow::Services => services(app, ui),
+        ToolWindow::Services => crate::services_panel::show(app, ui),
         ToolWindow::VersionControl => version_control(app, ui),
         ToolWindow::Commit => commit(app, ui),
         ToolWindow::Terminal => terminal(app, ui),
         ToolWindow::Database => database(app, ui),
         ToolWindow::Notifications => notifications(app, ui),
-        ToolWindow::RemoteHost => remote_host(app, ui),
         ToolWindow::HttpClient => crate::http_client::show(app, ui),
         _ => {}
     }
@@ -63,51 +62,6 @@ fn bookmarks(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             }
         }
     });
-}
-
-fn services(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("Running Services").strong());
-    for (name, status) in [
-        ("PHP Language Server", app.lsp_label()),
-        (
-            "PHP Run",
-            if app.exec.running {
-                "Running"
-            } else {
-                "Stopped"
-            }
-            .to_string(),
-        ),
-        (
-            "Xdebug Listener",
-            if app.debug_listen {
-                format!("Listening on port {}", app.rd.debug_port())
-            } else {
-                "Stopped".to_string()
-            },
-        ),
-        (
-            "File Watcher",
-            match &app.watcher {
-                Some(watcher) if watcher.polling => {
-                    "Polling the project (the system's file watcher was refused)"
-                }
-                Some(_) => "Watching project",
-                None => "Stopped",
-            }
-            .to_string(),
-        ),
-    ] {
-        ui.horizontal(|ui| {
-            ui.label(if status.contains("Stopped") || status.contains("off") {
-                "[off]"
-            } else {
-                "[on]"
-            });
-            ui.label(name);
-            ui.label(egui::RichText::new(status).weak());
-        });
-    }
 }
 
 fn version_control(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
@@ -173,13 +127,4 @@ fn notifications(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                 });
             }
         });
-}
-
-fn remote_host(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("Deployment Servers").strong());
-    ui.label(format!("Default: {}", app.settings.deployment_server));
-    if ui.button("Configure Deployment...").clicked() {
-        app.settings_dialog.open(SettingsPage::Named("Deployment"));
-    }
-    ui.label(egui::RichText::new("FTP · FTPS · SFTP · WebDAV · local/mounted").weak());
 }

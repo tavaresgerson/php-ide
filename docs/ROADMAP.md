@@ -14,11 +14,12 @@ not count.
   rope as source of truth, only visible lines rendered, grouped undo,
   multi-cursor, incremental tree-sitter highlighting.
 - **Scope until v1.0:** PHP editing, intelligence, run/debug/test, Git.
-  Frontend language servers, Services, Remote Host, Deployment,
-  frameworks, Docker and AI are frozen behind the `experimental` Cargo
-  feature. The code is kept, not deleted. (The Database tool window and
-  the HTTP Client were frozen too; they left with the Phase 15 and
-  Phase 19 gates, see 2.x.)
+  Only the Welcome screen's Plugins and Learn tabs remain frozen behind the
+  `experimental` Cargo feature. The Database tool window and the HTTP
+  Client left it with the Phase 15 and Phase 19 gates (2.x); the frontend
+  language servers and the Services tool window on 2026-12-01; Remote
+  Host, Deployment and the Remote Development tab were removed that day
+  (they did nothing). Frameworks, Docker and AI were never started.
 - **Design system first:** tokens, bundled fonts (Inter and JetBrains Mono,
   both OFL 1.1), [Tabler Icons](https://tabler.io/icons) (MIT) and shared
   components before any new screen.
@@ -34,7 +35,7 @@ Size: S (days) · M (1–2 weeks) · L (3+ weeks).
 ### Phase 0 — Honest baseline and cleanup (S) — in progress
 
 - [x] `experimental` feature hides frozen tool windows, status bar items and
-      Welcome pages; frontend language servers do not start by default.
+      Welcome pages (since 2026-12-01 only the Plugins and Learn tabs).
 - [x] No automatic `untitled.php` tab; closing the last tab leaves the editor empty.
 - [x] Welcome screen: no requirements text, English strings, no fake keymap picker.
 - [x] Starting without a project no longer scans, watches or starts language
@@ -746,10 +747,36 @@ CI run.
     another schema and applies the migration, with diagram screenshots in
     the three themes.
 
+#### Frontend language servers (2026-12-01, version to be placed in 3.x)
+
+- [x] TypeScript/JavaScript through the project's TypeScript: TypeScript
+      7's own server (`tsc --lsp --stdio`) or typescript-language-server
+      for 6 and older; HTML and CSS through the vscode servers.
+- [x] Every feature the servers offer, routed by file: completion,
+      pulled and published diagnostics, hover, parameter info, go to
+      declaration/implementation/type/source definition, find usages, call
+      hierarchy, rename, quick fixes, refactorings and source actions,
+      Optimize Imports (Ctrl+Alt+O), reformat (file or selection), format
+      on type, code lenses, inlay hints, semantic tokens, folding, extend
+      selection, document symbols, Go to Symbol, linked editing of JSX
+      tags, imports updated before a move.
+- [x] Linters and formatter of the project beside the language server:
+      ESLint, Biome, Oxlint, Oxfmt, dprint; one formatter per file;
+      Prettier detected and not run (no language server, no consensus on
+      how to run it).
+- [x] Actions on save (organize imports, fix all, reformat), Settings ›
+      Languages & Frameworks › JavaScript and TypeScript, status bar item,
+      per-server logs.
+- [x] Services tool window (Alt+8): language servers, runs, debugging,
+      commands, connected data sources and the file watcher, with actions.
+- **Done when:** `gate_fe` runs every feature against TypeScript 7 and
+  typescript-language-server, ESLint and Biome beside TypeScript, and a
+  Prettier project left alone — in the default build.
+
 #### Not scheduled yet
 
-Still frozen behind `experimental`, to be ordered later: framework
-support (Laravel/Symfony), frontend TypeScript, Docker/Remote.
+Not started, to be ordered later: framework support (Laravel/Symfony),
+Docker.
 
 ## Deferred work
 

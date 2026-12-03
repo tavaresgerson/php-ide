@@ -109,8 +109,6 @@ pub struct Settings {
     pub reduced_motion: bool,
     /// Posição da Navigation Bar: "Bottom" | "Top" | "Hidden".
     pub navigation_bar: String,
-    /// Servidor de deployment exibido na status bar.
-    pub deployment_server: String,
     /// Column Selection Mode (Alt+Shift+Insert).
     pub column_selection: bool,
     /// Editor: sticky lines e inlay hints (preferências visuais).
@@ -209,6 +207,16 @@ pub struct Settings {
     pub lsp_command: String,
     /// Code lenses of the language server (usages, implementations).
     pub code_lens: bool,
+    /// Language servers of TypeScript/JavaScript, HTML and CSS, and the
+    /// project's linters and formatter.
+    pub frontend_servers: bool,
+    /// On save of a JavaScript/TypeScript file: organize imports, fix what
+    /// the linters can fix, reformat (in this order; all off by default).
+    pub js_save_organize_imports: bool,
+    pub js_save_fix_all: bool,
+    pub js_save_reformat: bool,
+    /// Reformat while typing (`}`, `;`, Enter), when the server can.
+    pub js_format_on_type: bool,
     /// Minimap to the right of the text (Settings › Editor › General).
     pub minimap: bool,
     /// "narrow", "normal" or "wide".
@@ -277,7 +285,6 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             compact_mode: false,
             navigation_bar: "Bottom".to_string(),
-            deployment_server: "None".to_string(),
             column_selection: false,
             sticky_lines: true,
             inlay_hints: true,
@@ -311,6 +318,11 @@ impl Default for Settings {
             lsp_engine: "auto".to_string(),
             lsp_command: String::new(),
             code_lens: true,
+            frontend_servers: true,
+            js_save_organize_imports: false,
+            js_save_fix_all: false,
+            js_save_reformat: false,
+            js_format_on_type: false,
             minimap: true,
             minimap_width: "normal".to_string(),
             minimap_render: "characters".to_string(),
@@ -338,6 +350,22 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Tab size and whether to indent with spaces, from the indent setting
+    /// ("4 spaces", "2 spaces", "Tab").
+    pub fn indent_options(&self) -> (usize, bool) {
+        match self.indent.as_str() {
+            "Tab" => (4, false),
+            other => (
+                other
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(4),
+                true,
+            ),
+        }
+    }
+
     /// Carrega do disco com migração e recuperação (NFR-004). O segundo
     /// elemento é um diagnóstico recuperável (settings inválido preservado
     /// como `.invalid`, versão futura, E/S) para exibição na UI.
@@ -381,9 +409,6 @@ impl Settings {
             if matches!(value, "Bottom" | "Top" | "Hidden") {
                 s.navigation_bar = value.to_string();
             }
-        }
-        if let Some(value) = v["deployment_server"].as_str() {
-            s.deployment_server = value.to_string();
         }
         if let Some(value) = v["column_selection"].as_bool() {
             s.column_selection = value;
@@ -566,6 +591,17 @@ impl Settings {
         if let Some(value) = v["code_lens"].as_bool() {
             s.code_lens = value;
         }
+        for (key, slot) in [
+            ("frontend_servers", &mut s.frontend_servers),
+            ("js_save_organize_imports", &mut s.js_save_organize_imports),
+            ("js_save_fix_all", &mut s.js_save_fix_all),
+            ("js_save_reformat", &mut s.js_save_reformat),
+            ("js_format_on_type", &mut s.js_format_on_type),
+        ] {
+            if let Some(value) = v[key].as_bool() {
+                *slot = value;
+            }
+        }
         if let Some(value) = v["minimap"].as_bool() {
             s.minimap = value;
         }
@@ -630,7 +666,6 @@ impl Settings {
             "editor_font_size": self.editor_font_size,
             "reduced_motion": self.reduced_motion,
             "navigation_bar": self.navigation_bar,
-            "deployment_server": self.deployment_server,
             "column_selection": self.column_selection,
             "sticky_lines": self.sticky_lines,
             "inlay_hints": self.inlay_hints,
@@ -694,6 +729,11 @@ impl Settings {
         v["lsp_engine"] = json!(self.lsp_engine);
         v["lsp_command"] = json!(self.lsp_command);
         v["code_lens"] = json!(self.code_lens);
+        v["frontend_servers"] = json!(self.frontend_servers);
+        v["js_save_organize_imports"] = json!(self.js_save_organize_imports);
+        v["js_save_fix_all"] = json!(self.js_save_fix_all);
+        v["js_save_reformat"] = json!(self.js_save_reformat);
+        v["js_format_on_type"] = json!(self.js_format_on_type);
         v["minimap"] = json!(self.minimap);
         v["minimap_width"] = json!(self.minimap_width);
         v["minimap_render"] = json!(self.minimap_render);
@@ -858,7 +898,6 @@ mod tests {
     fn new_ui_defaults_follow_requirements() {
         let settings = Settings::default();
         assert_eq!(settings.navigation_bar, "Bottom");
-        assert_eq!(settings.deployment_server, "None");
         assert!(!settings.compact_mode);
         assert!(settings.sticky_lines);
         assert!(settings.inlay_hints);

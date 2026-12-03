@@ -38,6 +38,7 @@ pub enum Command {
     RenameSymbol,
     ShowContextActions,
     ReformatCode,
+    OptimizeImports,
     QuickDocumentation,
     ParameterInfo,
     ExtendSelection,
@@ -72,6 +73,7 @@ pub enum Command {
     GotoDefinition,
     GotoImplementation,
     GotoTypeDeclaration,
+    GotoSourceDefinition,
     GotoSuperMethod,
     TypeHierarchy,
     CallHierarchy,
@@ -282,6 +284,7 @@ pub fn icon(id: Command) -> Option<IconId> {
         K::Editor(ViewCommand::MoveLinesUp) => I::ChevronUp,
         K::Editor(ViewCommand::MoveLinesDown) => I::ChevronDown,
         K::ReformatCode => I::Code,
+        K::OptimizeImports => I::Code,
         K::QuickDocumentation => I::Book,
         K::ParameterInfo => I::Info,
         K::CloseProject => I::Close,
@@ -315,6 +318,7 @@ pub const NO_ICON: &[Command] = &[
     Command::GotoDefinition,
     Command::GotoImplementation,
     Command::GotoTypeDeclaration,
+    Command::GotoSourceDefinition,
     Command::GotoSuperMethod,
     Command::ExtendSelection,
     Command::ShrinkSelection,
@@ -671,13 +675,6 @@ pub const REGISTRY: &[CommandSpec] = &[
         true,
     ),
     spec(
-        K::ToggleToolWindow(Tw::RemoteHost),
-        C::View,
-        "Remote Host",
-        &[],
-        true,
-    ),
-    spec(
         K::ToggleToolWindow(Tw::HttpClient),
         C::View,
         "HTTP Client",
@@ -822,6 +819,13 @@ pub const REGISTRY: &[CommandSpec] = &[
         C::Navigate,
         "Go to Type Declaration",
         &[ctrl_shift(Key::B)],
+        true,
+    ),
+    spec(
+        K::GotoSourceDefinition,
+        C::Navigate,
+        "Go to Source Definition",
+        &[],
         true,
     ),
     spec(
@@ -1082,6 +1086,13 @@ pub const REGISTRY: &[CommandSpec] = &[
         true,
     ),
     spec(
+        K::OptimizeImports,
+        C::Edit,
+        "Optimize Imports",
+        &[ctrl_alt(Key::O)],
+        true,
+    ),
+    spec(
         K::QuickDocumentation,
         C::View,
         "Quick Documentation",
@@ -1140,6 +1151,7 @@ impl Command {
                 | Command::RenameSymbol
                 | Command::ShowContextActions
                 | Command::ReformatCode
+                | Command::OptimizeImports
                 | Command::QuickDocumentation
                 | Command::ParameterInfo
                 | Command::ExecuteSql
@@ -1153,15 +1165,6 @@ pub fn spec_of(id: Command) -> &'static CommandSpec {
         .iter()
         .find(|spec| spec.id == id)
         .expect("command missing from REGISTRY")
-}
-
-/// Whether the command belongs to the build (frozen tool windows are only
-/// listed with the `experimental` feature).
-pub fn is_available(id: Command) -> bool {
-    match id {
-        Command::ToggleToolWindow(tw) => tw.is_available(),
-        _ => true,
-    }
 }
 
 // The user's keymap (RF-UI-06): shortcuts that replace a command's
@@ -1245,7 +1248,7 @@ pub fn commands_using(sc: &KeyboardShortcut, except: Command) -> Vec<Command> {
     REGISTRY
         .iter()
         .map(|s| s.id)
-        .filter(|id| *id != except && is_available(*id))
+        .filter(|id| *id != except)
         .filter(|id| {
             shortcuts_of(*id).iter().any(|other| {
                 other.logical_key == sc.logical_key
@@ -1278,7 +1281,6 @@ fn modifier_count(shortcut: &KeyboardShortcut) -> usize {
 pub fn shortcuts_by_specificity() -> Vec<(KeyboardShortcut, Command)> {
     let mut pairs: Vec<(KeyboardShortcut, Command)> = REGISTRY
         .iter()
-        .filter(|spec| is_available(spec.id))
         .flat_map(|spec| {
             shortcuts_of(spec.id)
                 .into_iter()

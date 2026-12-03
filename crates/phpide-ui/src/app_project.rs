@@ -9,14 +9,15 @@ impl PhpIdeApp {
         // scan, watch or start language servers for the current directory
         // (it is often $HOME when launched from a desktop entry).
         let has_project = !start_welcome;
-        let fe = if has_project && scope::EXPERIMENTAL {
-            fe_servers::detect_and_spawn(&root)
-        } else {
-            fe_servers::FeServers::empty()
-        };
         let db = database::DatabaseState::new(&root);
         let http = http_client::HttpState::new(&root, has_project);
         let (settings, settings_err) = settings::Settings::load_or_default();
+        let fe = if has_project && settings.frontend_servers {
+            let (tab_size, spaces) = settings.indent_options();
+            fe_servers::FeServers::start(&root, tab_size, spaces)
+        } else {
+            fe_servers::FeServers::empty()
+        };
         crate::commands::set_overrides(&settings.shortcuts);
         let theme = ThemeId::from_name(&settings.theme);
         let plugins = plugins::discover_plugins(&root, &settings::config_dir());
@@ -81,12 +82,16 @@ impl PhpIdeApp {
             outline_from_server: false,
             outline_local_revision: None,
             symbol_results: Vec::new(),
-            pending_symbols: None,
+            pending_symbols: Vec::new(),
             last_symbol_query: String::new(),
             semantic: None,
             pending_semantic: None,
             occurrences: None,
             pending_occurrences: None,
+            pending_folding: None,
+            folding_revision: None,
+            fe_plan_dirty: false,
+            save_actions: Default::default(),
             composer: None,
             composer_warned: false,
             composer_mtime: None,
@@ -290,6 +295,13 @@ impl PhpIdeApp {
         if let Some(old) = self.lsp.take() {
             old.stop();
         }
+        self.fe.stop_all();
+        self.fe = if self.settings.frontend_servers {
+            let (tab_size, spaces) = self.settings.indent_options();
+            fe_servers::FeServers::start(&root, tab_size, spaces)
+        } else {
+            fe_servers::FeServers::empty()
+        };
         self.watcher = start_watcher(&root);
         self.lsp_init = None;
         self.lsp_opened.clear();
@@ -433,6 +445,7 @@ impl PhpIdeApp {
         if let Some(old) = self.lsp.take() {
             old.stop();
         }
+        self.fe.stop_all();
         self.lsp_init = None;
         self.lsp_opened.clear();
         self.lsp_mirrors.clear();
@@ -608,8 +621,24 @@ impl PhpIdeApp {
     pub(crate) fn poll_watcher(&mut self, ctx: &egui::Context) {
         if let Some(watcher) = &self.watcher {
             let mut any = false;
-            while watcher.changes.try_recv().is_ok() {
-                any = true;
+            let mut files = Vec::new();
+            while let Ok(batch) = watcher.changes.try_recv() {
+                any |= batch.relevant;
+                files.extend(batch.files);
+            }
+            if !files.is_empty() {
+                // The frontend servers watch their own files (tsconfig,
+                // node_modules, the linters' configuration).
+                self.fe.files_changed(&files);
+                let root = self.ws.root.clone();
+                if files.iter().any(|(path, _)| {
+                    fe_servers::is_plan_file(path)
+                        && (path.parent() == Some(root.as_path())
+                            || path.ends_with("node_modules/typescript/package.json"))
+                }) {
+                    self.fe_plan_dirty = true;
+                    self.change_pending_since.get_or_insert_with(Instant::now);
+                }
             }
             if any {
                 self.change_pending_since = Some(Instant::now());
@@ -619,6 +648,12 @@ impl PhpIdeApp {
         if let Some(since) = self.change_pending_since {
             if since.elapsed() > Duration::from_millis(300) {
                 self.change_pending_since = None;
+                if std::mem::take(&mut self.fe_plan_dirty)
+                    && self.settings.frontend_servers
+                    && fe_servers::detect(&self.ws.root) != self.fe.plan
+                {
+                    self.restart_frontend_servers();
+                }
                 self.files.refresh(&self.jobs, ctx);
                 // Collections added, changed or removed outside the IDE.
                 self.http.start_scan();
@@ -834,6 +869,7 @@ pub(crate) fn start_lsp(
         } else {
             Value::Null
         },
+        ..Default::default()
     };
     // The built-in fixture server, for tests, screenshots and demos.
     if std::env::var_os("PHPIDE_FIXTURE_LSP").is_some() {
@@ -900,11 +936,20 @@ fn watched_file(path: &Path) -> bool {
     matches!(name, "composer.json" | "bruno.json") || matches!(extension, "bru" | "yml" | "yaml")
 }
 
+/// One batch of changes on disk.
+pub(crate) struct WatchBatch {
+    /// A change the project view, buffers, Composer or the HTTP Client
+    /// care about.
+    pub(crate) relevant: bool,
+    /// Every changed file, for the frontend servers' watchers.
+    pub(crate) files: Vec<(PathBuf, phpide_lsp::FileChange)>,
+}
+
 /// Watches the project for changes made outside the IDE.
 pub(crate) struct ProjectWatcher {
     _watcher: Box<dyn notify::Watcher + Send>,
-    /// One message per batch of relevant changes.
-    pub(crate) changes: mpsc::Receiver<()>,
+    /// One message per batch of changes.
+    pub(crate) changes: mpsc::Receiver<WatchBatch>,
     /// The system's watcher was refused: the project is polled instead.
     pub(crate) polling: bool,
 }
@@ -921,7 +966,7 @@ pub(crate) fn start_watcher(root: &Path) -> Option<ProjectWatcher> {
 
 fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
     let (tx, rx) = mpsc::channel();
-    let handler = |tx: mpsc::Sender<()>| {
+    let handler = |tx: mpsc::Sender<WatchBatch>| {
         move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
                 // Reading a file is not a change (and the IDE's own reads
@@ -933,12 +978,36 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
                 if matches!(event.kind, notify::EventKind::Access(_)) {
                     return;
                 }
-                let relevant = event.paths.iter().any(|p| {
-                    !p.components().any(|c| c.as_os_str() == ".git")
-                        && (p.is_dir() || phpide_php::Php::is_php_file(p) || watched_file(p))
+                let outside_git = |p: &PathBuf| !p.components().any(|c| c.as_os_str() == ".git");
+                let relevant = event.paths.iter().filter(|p| outside_git(p)).any(|p| {
+                    p.is_dir()
+                        || phpide_php::Php::is_php_file(p)
+                        || watched_file(p)
+                        || crate::fe_servers::is_frontend_file(p)
                 });
-                if relevant {
-                    let _ = tx.send(());
+                use phpide_lsp::FileChange;
+                let files: Vec<(PathBuf, FileChange)> = event
+                    .paths
+                    .iter()
+                    .filter(|p| outside_git(p))
+                    .map(|p| {
+                        let change = match event.kind {
+                            notify::EventKind::Create(_) => FileChange::Created,
+                            notify::EventKind::Remove(_) => FileChange::Deleted,
+                            notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                                if p.exists() {
+                                    FileChange::Created
+                                } else {
+                                    FileChange::Deleted
+                                }
+                            }
+                            _ => FileChange::Changed,
+                        };
+                        (p.clone(), change)
+                    })
+                    .collect();
+                if relevant || !files.is_empty() {
+                    let _ = tx.send(WatchBatch { relevant, files });
                 }
             }
         }

@@ -52,13 +52,16 @@ mod routing;
 mod run_configs;
 mod run_debug;
 mod run_panels;
+mod save_actions;
 mod scheme;
 mod scope;
 mod search;
 mod services;
+mod services_panel;
 mod settings;
 mod settings_dialog;
 mod settings_editor;
+mod settings_frontend;
 mod settings_lsp;
 mod statusbar;
 mod switcher;
@@ -333,7 +336,8 @@ struct PhpIdeApp {
     outline_local_revision: Option<u64>,
     /// Go to Symbol: resultados da última consulta workspace/symbol.
     symbol_results: Vec<palette::SymbolHit>,
-    pending_symbols: Option<mpsc::Receiver<Value>>,
+    /// One answer per language server asked (PHP, TypeScript).
+    pending_symbols: Vec<mpsc::Receiver<Value>>,
     last_symbol_query: String,
     /// Semantic tokens por (path, revisão) — T-PHP-005-01. Os spans de byte
     /// são derivados uma vez por revisão (barato por frame na pintura).
@@ -343,6 +347,14 @@ struct PhpIdeApp {
     /// cursor para outra palavra na mesma revisão recalcula.
     occurrences: Option<(PathBuf, u64, String, Vec<intelligence::CharRange>)>,
     pending_occurrences: Option<mpsc::Receiver<Value>>,
+    /// Folding ranges asked to the server of the active frontend file, and
+    /// the (path, revision) last answered.
+    pending_folding: Option<(PathBuf, u64, mpsc::Receiver<Value>)>,
+    folding_revision: Option<(PathBuf, u64)>,
+    /// A frontend tool's configuration changed: detect the tools again.
+    fe_plan_dirty: bool,
+    /// Actions on save of a JavaScript/TypeScript file in progress.
+    save_actions: save_actions::SaveActions,
 
     /// Descoberta do projeto Composer (T-PHP-030-01/02).
     composer: Option<phpide_php::composer::ComposerInfo>,
@@ -464,6 +476,7 @@ impl eframe::App for PhpIdeApp {
         if let Some(lsp) = self.lsp.take() {
             lsp.stop();
         }
+        self.fe.stop_all();
         self.db.shutdown();
         for error in self.http.shutdown() {
             eprintln!("{error}");
@@ -568,6 +581,7 @@ impl PhpIdeApp {
         self.poll_selection_ranges();
         self.poll_hierarchy();
         self.poll_fe();
+        self.poll_active_file();
         self.poll_syntax();
         self.poll_routed_requests();
         self.poll_hints();
@@ -579,6 +593,7 @@ impl PhpIdeApp {
         // Set again by the terminal view if it still has the keyboard.
         self.terminal.focused = false;
         self.poll_intel();
+        self.poll_save_actions();
         self.poll_symbol_query();
         self.exec.poll();
         self.db.poll();
@@ -732,10 +747,8 @@ impl PhpIdeApp {
         if self.tw.is_visible(ToolWindow::Hierarchy) {
             self.hierarchy_panel(ui);
         }
-        for tw in [ToolWindow::HttpClient, ToolWindow::RemoteHost] {
-            if self.tw.is_visible(tw) {
-                tool_panels::show(self, ui, tw);
-            }
+        if self.tw.is_visible(ToolWindow::HttpClient) {
+            tool_panels::show(self, ui, ToolWindow::HttpClient);
         }
 
         if self.tw.is_visible(ToolWindow::Find) {
@@ -810,8 +823,7 @@ mod gate_sql_console;
 #[cfg(test)]
 mod gate_ui_ed;
 
-// Frontend language servers are frozen until v1.0 (see `scope`).
-#[cfg(all(test, feature = "experimental"))]
+#[cfg(test)]
 mod gate_fe;
 
 #[cfg(test)]

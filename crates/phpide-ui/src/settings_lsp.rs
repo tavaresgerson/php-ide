@@ -159,6 +159,7 @@ fn in_use(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             .show(ui)
             .clicked()
         {
+            app.intel.log_server = None;
             app.intel.log_open = true;
         }
         let phpantom = phpantom_program(app);

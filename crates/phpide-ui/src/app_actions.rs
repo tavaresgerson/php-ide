@@ -55,10 +55,19 @@ impl PhpIdeApp {
             Command::RenameSymbol => self.rename_symbol(),
             Command::ShowContextActions => self.show_context_actions(),
             Command::ReformatCode => self.reformat_code(),
+            Command::OptimizeImports => self.optimize_imports(),
             Command::QuickDocumentation => self.quick_documentation(),
             Command::ParameterInfo => self.start_signature_help(None, false),
             Command::FileStructure => self.file_structure(),
-            Command::LanguageServerLog => self.intel.log_open = true,
+            Command::LanguageServerLog => {
+                // The log of the active file's server.
+                let path = self.ws.active_buffer().and_then(|b| b.path.clone());
+                self.intel.log_server = path
+                    .filter(|p| crate::fe_servers::is_frontend_file(p))
+                    .and_then(|p| self.fe.for_path(&p).map(|s| s.kind))
+                    .map(crate::app_lsp::ServerRef::Fe);
+                self.intel.log_open = true;
+            }
             Command::ToggleToolWindow(tw) => {
                 self.tw.toggle(tw);
                 if tw == ToolWindow::Terminal {
@@ -107,7 +116,7 @@ impl PhpIdeApp {
             }
             Command::Save => match crate::http_client::front(self) {
                 Some(index) => crate::http_client::save_tab(self, index),
-                None => self.save_active(),
+                None => self.save_command(),
             },
             Command::NewFile => {
                 self.ws.new_file();
@@ -271,6 +280,7 @@ impl PhpIdeApp {
             Command::GotoDefinition => self.request_definition(),
             Command::GotoImplementation => self.request_implementation(),
             Command::GotoTypeDeclaration => self.request_type_definition(),
+            Command::GotoSourceDefinition => self.request_source_definition(),
             Command::GotoSuperMethod => self.request_super_method(),
             Command::TypeHierarchy => self.request_hierarchy(hierarchy::HierarchyKind::Type),
             Command::CallHierarchy => self.request_hierarchy(hierarchy::HierarchyKind::Call),
@@ -493,6 +503,15 @@ impl PhpIdeApp {
         self.save_buffer_at(active);
     }
 
+    /// Ctrl+S: a JavaScript/TypeScript file with actions on save runs them
+    /// first (the file is saved when they end); anything else is saved now.
+    /// Saving before a run stays immediate (`save_active`).
+    pub(crate) fn save_command(&mut self) {
+        if !self.start_save_actions(self.ws.active) {
+            self.save_active();
+        }
+    }
+
     /// Salva um buffer específico: escrita atômica (NFR-007-01), erro com
     /// componente/operação/ação (NFR-005), didSave no LSP.
     pub(crate) fn save_buffer_at(&mut self, i: usize) -> bool {
@@ -528,15 +547,20 @@ impl PhpIdeApp {
             }
         }
         self.git_markers = None;
-        if let (Some(lsp), Some(path)) = (&self.lsp, path) {
-            if phpide_php::Php::is_php_file(&path) {
-                let text = self
-                    .ws
+        if let Some(path) = path {
+            let text = || {
+                self.ws
                     .buffers
                     .get(i)
                     .map(|b| b.document.text())
-                    .unwrap_or_default();
-                lsp.did_save(&path, &text);
+                    .unwrap_or_default()
+            };
+            match &self.lsp {
+                Some(lsp) if phpide_php::Php::is_php_file(&path) => lsp.did_save(&path, &text()),
+                _ => {}
+            }
+            for server in self.fe.iter().filter(|s| s.opened.contains_key(&path)) {
+                server.client.did_save(&path, &text());
             }
         }
         true

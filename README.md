@@ -67,6 +67,25 @@ PHP language server in Rust shipped with the IDE; intelephense and phpactor
 work too. Without a server, syntax errors, folding and structure still work
 offline through tree-sitter.
 
+### JavaScript, TypeScript, HTML and CSS
+
+- The language server of the project's TypeScript: TypeScript 7's own
+  (`tsc --lsp`, no Node.js needed) or, for TypeScript 6 and older,
+  typescript-language-server. HTML and CSS through the vscode servers.
+- Completion with auto-imports, diagnostics, quick documentation, parameter
+  info, go to declaration/implementation/type/source definition, find
+  usages, call hierarchy, rename, quick fixes and refactorings, optimize
+  imports (Ctrl+Alt+O), reformat, code lenses, inlay hints, semantic
+  highlighting, folding, extend selection, JSX tags renamed in pairs, and
+  imports updated when a file moves in the Project view.
+- The project's linters and formatter beside the language server, each
+  with its own problems and fixes: ESLint, Biome, Oxlint, Oxfmt and dprint
+  start when the project configures and installs them. A project formatted
+  by Prettier is not reformatted by the IDE.
+- Optional actions on save (organize imports, fix what the linters can fix,
+  reformat) and format while typing, in Settings › Languages & Frameworks ›
+  JavaScript and TypeScript.
+
 ### Editor and navigation
 
 - Multiple carets, incremental highlighting, folding, split views,
@@ -167,8 +186,8 @@ cargo run --release -p phpide-ui -- /path/to/php-project [files...]
 Without a project argument the Welcome screen opens. Extra arguments open
 files in tabs.
 
-Features frozen until v1.0 (frontend language servers, Services, Remote
-Host, Deployment) are hidden by default. To try them:
+The Plugins and Learn tabs of the Welcome screen are frozen until v1.0 and
+hidden by default. To see them:
 
 ```bash
 cargo run --release -p phpide-ui --features experimental -- /path/to/project

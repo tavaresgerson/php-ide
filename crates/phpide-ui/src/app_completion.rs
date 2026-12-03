@@ -441,6 +441,7 @@ impl PhpIdeApp {
         if self.sql_typed(last) {
             return;
         }
+        self.format_on_type(last);
         let Some(buf) = self.ws.active_buffer() else {
             return;
         };
