@@ -12,6 +12,7 @@
 //! setup.
 
 pub mod mongo;
+pub mod mongosh;
 pub mod redis;
 pub mod redis_listen;
 pub(crate) mod tls_bridge;
@@ -830,6 +831,85 @@ mod server_tests {
             panic!("connected without the CA file");
         };
         assert!(error.message.contains("/nonexistent/ca.crt"), "{error:?}");
+    }
+
+    #[test]
+    fn mongosh_javascript_on_the_server() {
+        let Some(url) = url("PHPIDE_TEST_MONGO_URL", "MongoDB") else {
+            return;
+        };
+        let session = mongo::connect(&url).unwrap();
+        const DB: &str = "phpide_mongosh_test";
+        let run = |code: &str| session.shell(DB, code, false).unwrap().0;
+        run("db.dropDatabase()");
+        // Inserts with the shell's types, a cursor printed 20 at a time,
+        // `it` for the rest (getMore in the shell's own session).
+        let inserted = run(
+            "const docs = []\nfor (let i = 0; i < 25; i++) docs.push({ _id: i, name: 'n' + i, \
+             at: ISODate('2024-01-0' + (1 + i % 9) + 'T00:00:00Z'), big: NumberLong(i) })\n\
+             db.people.insertMany(docs).acknowledged",
+        );
+        assert_eq!(inserted, "true");
+        let page = run("db.people.find({}, { name: 1 }).sort({ _id: 1 }).batchSize(5)");
+        assert!(page.starts_with("[\n  { _id: 0, name: 'n0' },"), "{page}");
+        assert!(page.ends_with("Type \"it\" for more"), "{page}");
+        let rest = run("it");
+        assert!(rest.contains("{ _id: 24, name: 'n24' }"), "{rest}");
+        assert!(!rest.contains("Type"), "{rest}");
+        assert_eq!(run("db.people.countDocuments({ _id: { $gte: 10 } })"), "15");
+        assert_eq!(run("db.people.findOne({ _id: 3 }).big"), "Long('3')");
+        assert_eq!(
+            run("db.people.updateMany({ _id: { $lt: 5 } }, { $set: { kid: true } }).modifiedCount"),
+            "5"
+        );
+        assert_eq!(
+            run("db.people.aggregate([{ $match: { kid: true } }, { $count: 'n' }]).toArray()[0].n"),
+            "5"
+        );
+        assert_eq!(run("db.people.deleteOne({ _id: 0 }).deletedCount"), "1");
+        assert_eq!(
+            run("db.people.createIndex({ name: 1 }, { unique: true })"),
+            "'name_1'"
+        );
+        assert!(run("db.people.getIndexes().map(i => i.name)").contains("'name_1'"));
+        let dupe = run("db.people.insertOne({ _id: 99, name: 'n1' })");
+        assert!(
+            dupe.starts_with("error: MongoServerError: E11000"),
+            "{dupe}"
+        );
+        assert!(run("show collections").contains("people"));
+        assert!(run("show dbs").contains(DB));
+        // `use` and the databases' own names.
+        let (switched, db) = session
+            .shell(DB, "use phpide_mongosh_other", false)
+            .unwrap();
+        assert_eq!(
+            (switched.as_str(), db.as_str()),
+            (
+                "switched to db phpide_mongosh_other",
+                "phpide_mongosh_other"
+            )
+        );
+        assert_eq!(
+            session
+                .shell("phpide_mongosh_other", "db.getName()", false)
+                .unwrap()
+                .0,
+            "'phpide_mongosh_other'"
+        );
+        // The console's database chosen again.
+        assert_eq!(run("db.getName()"), format!("'{DB}'"));
+        // Read-only: reads only.
+        let refused = session.shell(DB, "db.people.drop()", true).unwrap().0;
+        assert!(refused.contains("read-only: drop"), "{refused}");
+        assert_eq!(
+            session
+                .shell(DB, "db.people.estimatedDocumentCount()", true)
+                .unwrap()
+                .0,
+            "24"
+        );
+        run("db.dropDatabase()");
     }
 
     #[test]

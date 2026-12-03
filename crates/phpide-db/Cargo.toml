@@ -55,6 +55,9 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["std"] }
 des = "0.8"
 base64 = "0.22"
+# The MongoDB console's JavaScript (mongosh, L-14), as the HTTP Client's
+# scripts.
+rquickjs = "0.15"
 # Oracle Instant Client, downloaded on request (L-38), comes zipped.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # Loading libaio for the Instant Client under its old name (Linux).

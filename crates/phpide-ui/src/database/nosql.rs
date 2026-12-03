@@ -39,7 +39,7 @@ pub(crate) const KEYS_PAGE: usize = 500;
 
 pub(crate) enum Session {
     Redis(Box<rds::RedisSession>),
-    Mongo(mongo::MongoSession),
+    Mongo(Box<mongo::MongoSession>),
 }
 
 impl Session {
@@ -74,7 +74,7 @@ pub(crate) fn error_text(error: &phpide_core::IdeError) -> String {
 fn open_url(driver: DriverKind, url: &str) -> Result<Session, String> {
     let opened = match driver {
         DriverKind::Redis => rds::connect(url).map(|session| Session::Redis(Box::new(session))),
-        DriverKind::MongoDb => mongo::connect(url).map(Session::Mongo),
+        DriverKind::MongoDb => mongo::connect(url).map(|session| Session::Mongo(Box::new(session))),
         other => return Err(format!("{} is not Redis or MongoDB", other.label())),
     };
     opened.map_err(|error| {
@@ -117,6 +117,8 @@ pub(crate) enum Answer {
     Page(rds::ValuePage),
     /// A console's answer, and the Redis database selected after it.
     Reply(String, i64),
+    /// The MongoDB shell's answer, and the database in use after it.
+    Shell(String, String),
     MongoDbs(Vec<mongo::DbInfo>),
     Collections(Vec<CollectionInfo>),
     Indexes(Vec<IndexInfo>),

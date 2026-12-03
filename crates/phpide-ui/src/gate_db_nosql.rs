@@ -704,6 +704,24 @@ fn mongo_gate(base: &str) {
         }
         _ => unreachable!(),
     }
+    // mongosh's JavaScript (L-14), and `use` moves the console.
+    h.event(egui::Event::Text(
+        "const n = db.orders.countDocuments({})\nuse admin\nprint(n)".into(),
+    ));
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    step_until(&mut h, "the shell's answer", |h| {
+        idle(h) && matches!(view(h), NosqlView::Console(view) if view.entries.len() == 2)
+    });
+    match view(&h) {
+        NosqlView::Console(view) => {
+            let entry = &view.entries[1];
+            assert_eq!(entry.output, "switched to db admin\n10", "{entry:?}");
+            assert!(!entry.error);
+            assert_eq!(view.db, "admin");
+        }
+        _ => unreachable!(),
+    }
     h.state_mut().db.tabs.active = None;
 
     // A collection created and dropped from the explorer.

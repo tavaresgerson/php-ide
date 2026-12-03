@@ -571,6 +571,14 @@ impl NosqlTab {
                             let error = text.starts_with("(error)") || text.starts_with("error:");
                             (text, error)
                         }
+                        Ok(Answer::Shell(text, db)) => {
+                            view.db = db;
+                            let error = text
+                                .lines()
+                                .last()
+                                .is_some_and(|line| line.starts_with("error: "));
+                            (text, error)
+                        }
                         Ok(_) => (String::new(), false),
                         Err(error) => (error, true),
                     };
@@ -1706,7 +1714,7 @@ fn draw_console(
             if redis {
                 "Redis commands, as redis-cli takes them · Enter runs · ↑↓ history · Tab completes"
             } else {
-                "A database command as JSON, e.g. {\"dbStats\": 1} · Ctrl+Enter runs"
+                "mongosh JavaScript (db.users.find({ age: { $gt: 18 } }), use, show dbs, it) or a command as JSON · Ctrl+Enter runs"
             },
         );
         if read_only {
@@ -1840,12 +1848,22 @@ fn draw_console(
                     .map(|(reply, db)| Answer::Reply(reply, db))
                     .map_err(|e| error_text(&e))
             })
-        } else {
+        } else if text.trim_start().starts_with('{') {
+            // A database command as JSON.
             Box::new(move |session| {
                 session
                     .mongo()?
                     .command(&db, &text, read_only)
                     .map(|reply| Answer::Reply(reply, 0))
+                    .map_err(|e| error_text(&e))
+            })
+        } else {
+            // mongosh's JavaScript (L-14).
+            Box::new(move |session| {
+                session
+                    .mongo()?
+                    .shell(&db, &text, read_only)
+                    .map(|(reply, db)| Answer::Shell(reply, db))
                     .map_err(|e| error_text(&e))
             })
         };

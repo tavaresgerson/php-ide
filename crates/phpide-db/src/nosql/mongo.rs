@@ -1,7 +1,8 @@
 //! MongoDB (Phase 22): databases, collections and indexes; `find` and
 //! `aggregate` with filters in JSON (the shell's syntax also works:
 //! unquoted keys, `ObjectId("…")`, `ISODate("…")`…), explain, document
-//! editing by `_id` and JSON export and import.
+//! editing by `_id` and JSON export and import; the console runs mongosh's
+//! JavaScript ([`super::mongosh`]) or a command as JSON.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -88,6 +89,10 @@ pub struct MongoSession {
     pub default_db: String,
     /// `MongoDB 7.0.14`.
     pub version: String,
+    /// The console's JavaScript (mongosh), made on its first command.
+    shell: std::cell::RefCell<Option<super::mongosh::Shell>>,
+    /// The database the shell was last left in.
+    shell_db: std::cell::RefCell<String>,
     /// TLS (dropped before the tunnel it goes through).
     _bridge: Option<TlsBridge>,
     _tunnel: Option<SshTunnel>,
@@ -215,6 +220,8 @@ pub fn connect(url: &str) -> Result<MongoSession, IdeError> {
         client,
         default_db: endpoint.database.clone(),
         version,
+        shell: Default::default(),
+        shell_db: Default::default(),
         _bridge: bridge,
         _tunnel: tunnel,
     })
@@ -309,7 +316,7 @@ pub enum ExplainOf<'a> {
 }
 
 /// Commands a read-only data source's console allows.
-const READ_COMMANDS: &[&str] = &[
+pub(crate) const READ_COMMANDS: &[&str] = &[
     "aggregate",
     "buildInfo",
     "collStats",
@@ -613,6 +620,59 @@ impl MongoSession {
 
     /// Runs a database command (`{"dbStats": 1}`) and answers its reply as
     /// JSON. A server error is an answer; a lost connection is an error.
+    /// Runs mongosh JavaScript in `db` (L-14): what it printed, and the
+    /// database in use after it (`use other`).
+    pub fn shell(
+        &self,
+        db: &str,
+        code: &str,
+        read_only: bool,
+    ) -> Result<(String, String), IdeError> {
+        let mut shell = self.shell.borrow_mut();
+        if shell.is_none() {
+            let client = self.client.clone();
+            // One session for the shell: a cursor's getMore must come in
+            // the session that opened it.
+            let session = std::cell::RefCell::new(None::<mongodb::sync::ClientSession>);
+            let runner: super::mongosh::Runner = Box::new(move |db, command| {
+                let failed =
+                    |error: mongodb::error::Error| (error_text(&error), error_code(&error));
+                let mut session = session.borrow_mut();
+                if session.is_none() {
+                    *session = Some(client.start_session().run().map_err(failed)?);
+                }
+                let database = client.database(db);
+                let ran = database
+                    .run_command(command.clone())
+                    .session(session.as_mut().expect("made above"))
+                    .run();
+                match ran {
+                    // The server let the session go (NoSuchSession): a new
+                    // one, once.
+                    Err(error) if error_code(&error) == Some(206) => {
+                        *session = Some(client.start_session().run().map_err(failed)?);
+                        database
+                            .run_command(command)
+                            .session(session.as_mut().expect("made above"))
+                            .run()
+                            .map_err(failed)
+                    }
+                    other => other.map_err(failed),
+                }
+            });
+            *shell = Some(super::mongosh::Shell::new(db, runner)?);
+            *self.shell_db.borrow_mut() = db.to_string();
+        }
+        let shell = shell.as_mut().expect("made above");
+        // The console's database chosen elsewhere.
+        if *self.shell_db.borrow() != db {
+            shell.run(&format!("use {db}"), read_only)?;
+        }
+        let (output, now) = shell.run(code, read_only)?;
+        *self.shell_db.borrow_mut() = now.clone();
+        Ok((output, now))
+    }
+
     pub fn command(&self, db: &str, text: &str, read_only: bool) -> Result<String, IdeError> {
         let command =
             parse_doc(text).map_err(|message| input_error("mongo.command", "command", message))?;
