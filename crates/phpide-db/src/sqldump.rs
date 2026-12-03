@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn real_oracle_dump_and_restore() {
         let Ok(url) = std::env::var("PHPIDE_TEST_ORACLE_URL") else {
-            eprintln!("BLOCKED: PHPIDE_TEST_ORACLE_URL missing; dump not checked");
+            eprintln!("SKIPPED: PHPIDE_TEST_ORACLE_URL missing; dump not checked");
             return;
         };
         round_trip(

@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn real_download_when_asked() {
         if std::env::var_os("PHPIDE_TEST_ORACLE_DOWNLOAD").is_none() {
-            eprintln!("BLOCKED: PHPIDE_TEST_ORACLE_DOWNLOAD missing; the download did not run");
+            eprintln!("SKIPPED: PHPIDE_TEST_ORACLE_DOWNLOAD missing; the download did not run");
             return;
         }
         let folder = download().unwrap();
