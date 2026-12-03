@@ -798,9 +798,23 @@ mod tests {
                     .execute(&format!("SELECT * FROM {table} ORDER BY id"), &plain)
                     .unwrap()
                 {
+                    // Documents compared as JSON: MariaDB keeps a JSON
+                    // column's text as written, and a JSON file writes it
+                    // compact.
                     ExecResult::Rows { rows, .. } => rows
                         .iter()
-                        .map(|row| row.iter().map(crate::formats::plain_text).collect())
+                        .map(|row| {
+                            row.iter()
+                                .map(|value| match value {
+                                    Value::Json(text) => {
+                                        serde_json::from_str::<serde_json::Value>(text)
+                                            .map(|json| json.to_string())
+                                            .unwrap_or_else(|_| text.clone())
+                                    }
+                                    other => crate::formats::plain_text(other),
+                                })
+                                .collect()
+                        })
                         .collect(),
                     other => panic!("{other:?}"),
                 }

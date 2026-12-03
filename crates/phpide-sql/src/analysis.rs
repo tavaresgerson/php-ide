@@ -173,12 +173,169 @@ pub fn transaction_effect(sql: &str, dialect: Dialect) -> Option<bool> {
     }
 }
 
+/// The `SELECT` that finds the rows of a single-table `UPDATE` or `DELETE`
+/// (its table, `WHERE`, `ORDER BY` and `LIMIT`), and the table's schema and
+/// name. `None` for anything else (joins, several tables, `USING`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowsSelect {
+    pub select: String,
+    pub verb: &'static str,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+pub fn rows_select(sql: &str, dialect: Dialect) -> Option<RowsSelect> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    // Code tokens with their depth.
+    let mut depth = 0usize;
+    let mut tokens = Vec::new();
+    for token in tokenize(sql, dialect) {
+        let text = token.text(sql);
+        match token.kind {
+            TokenKind::Whitespace | TokenKind::LineComment | TokenKind::BlockComment => continue,
+            TokenKind::Punct if text == "(" => {
+                tokens.push((token.clone(), depth));
+                depth += 1;
+                continue;
+            }
+            TokenKind::Punct if text == ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        tokens.push((token, depth));
+    }
+    let word = |index: usize| -> Option<String> {
+        let (token, depth) = tokens.get(index)?;
+        (token.kind == TokenKind::Word && *depth == 0).then(|| token.text(sql).to_ascii_lowercase())
+    };
+    let verb = match word(0)?.as_str() {
+        "update" => "UPDATE",
+        "delete" => "DELETE",
+        _ => return None,
+    };
+    let modifiers = ["low_priority", "quick", "ignore"];
+    let mut at = 1;
+    while word(at).is_some_and(|w| modifiers.contains(&w.as_str())) {
+        at += 1;
+    }
+    if verb == "DELETE" {
+        // `DELETE t1, t2 FROM …` names the tables first.
+        if word(at).as_deref() != Some("from") {
+            return None;
+        }
+        at += 1;
+    }
+    let table_start = at;
+    let ends: &[&str] = if verb == "UPDATE" {
+        &["set"]
+    } else {
+        &["where", "order", "limit", "returning"]
+    };
+    let mut table_end = tokens.len();
+    for (index, (token, depth)) in tokens.iter().enumerate().skip(table_start) {
+        if *depth == 0 && token.kind == TokenKind::Punct && token.text(sql) == "," {
+            return None;
+        }
+        match word(index).as_deref() {
+            Some("join" | "using" | "straight_join") => return None,
+            Some(w) if ends.contains(&w) => {
+                table_end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if table_end == table_start || (verb == "UPDATE" && table_end == tokens.len()) {
+        return None;
+    }
+    // WHERE, ORDER BY and LIMIT (after SET for an UPDATE).
+    let tail = (table_end..tokens.len())
+        .find(|&index| matches!(word(index).as_deref(), Some("where" | "order" | "limit")))
+        .map(|index| &sql[tokens[index].0.range.start..])
+        .unwrap_or("");
+    let table_text = &sql[tokens[table_start].0.range.start..tokens[table_end - 1].0.range.end];
+    // The table's name: `name` or `schema.name`, quoted or not.
+    let name = |index: usize| -> Option<String> {
+        let (token, depth) = tokens.get(index)?;
+        if *depth != 0 {
+            return None;
+        }
+        let text = token.text(sql);
+        match token.kind {
+            TokenKind::Word => Some(text.to_string()),
+            TokenKind::QuotedIdent => {
+                let quote = text.chars().next()?;
+                let inner = text.get(1..text.len() - 1)?;
+                Some(inner.replace(&format!("{quote}{quote}"), &quote.to_string()))
+            }
+            _ => None,
+        }
+    };
+    let first = name(table_start)?;
+    let dotted = tokens
+        .get(table_start + 1)
+        .is_some_and(|(token, _)| token.text(sql) == ".");
+    let (schema, table) = if dotted {
+        (Some(first), name(table_start + 2)?)
+    } else {
+        (None, first)
+    };
+    let select = if tail.is_empty() {
+        format!("SELECT * FROM {table_text}")
+    } else {
+        format!("SELECT * FROM {table_text} {tail}")
+    };
+    Some(RowsSelect {
+        select,
+        verb,
+        schema,
+        table,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PG: Dialect = Dialect::PostgreSql;
     const MY: Dialect = Dialect::MySql;
+
+    #[test]
+    fn the_select_of_a_single_table_write() {
+        let found = rows_select(
+            "UPDATE LOW_PRIORITY `app`.`orders` o SET o.total = (SELECT 1 FROM x WHERE y), note = 'where' \
+             WHERE o.id > 3 ORDER BY o.id LIMIT 5;",
+            MY,
+        )
+        .unwrap();
+        assert_eq!(
+            found.select,
+            "SELECT * FROM `app`.`orders` o WHERE o.id > 3 ORDER BY o.id LIMIT 5"
+        );
+        assert_eq!(found.verb, "UPDATE");
+        assert_eq!(found.schema.as_deref(), Some("app"));
+        assert_eq!(found.table, "orders");
+        let found = rows_select("delete quick from t where a in (1, 2)", MY).unwrap();
+        assert_eq!(found.select, "SELECT * FROM t where a in (1, 2)");
+        assert_eq!((found.schema, found.table.as_str()), (None, "t"));
+        assert_eq!(
+            rows_select("DELETE FROM t", MY).unwrap().select,
+            "SELECT * FROM t"
+        );
+        assert_eq!(
+            rows_select("UPDATE t SET a = 1", MY).unwrap().select,
+            "SELECT * FROM t"
+        );
+        for other in [
+            "UPDATE a JOIN b ON a.id = b.id SET a.x = 1",
+            "UPDATE a, b SET a.x = b.x",
+            "DELETE a FROM a JOIN b ON a.id = b.id",
+            "DELETE FROM a USING a JOIN b",
+            "SELECT 1",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert_eq!(rows_select(other, MY), None, "{other}");
+        }
+    }
 
     #[test]
     fn reads_and_writes() {

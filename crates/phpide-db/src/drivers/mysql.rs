@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,12 @@ pub struct MysqlSession {
     /// not always answer an interrupted statement with an error (a lone
     /// `SELECT SLEEP(n)` returns 1), so the session remembers the request.
     cancel_requested: Arc<AtomicBool>,
+    /// Whether the server is MariaDB (asked once, when first needed).
+    mariadb: Option<bool>,
+    /// MariaDB's `JSON` is `LONGTEXT` with `CHECK (json_valid(col))`
+    /// (L-07): the checked columns of each table read so far, by schema and
+    /// table. Emptied by statements that may change tables.
+    json_checks: HashMap<(String, String), HashSet<String>>,
 }
 
 fn cancelled_error() -> IdeError {
@@ -327,6 +333,8 @@ impl Driver for MysqlDriver {
             connection_id,
             in_tx: false,
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            mariadb: None,
+            json_checks: HashMap::new(),
         }))
     }
 }
@@ -349,6 +357,42 @@ fn mysql_value(value: &Value) -> mysql::Value {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A text column that may hold MariaDB JSON documents.
+fn json_candidate(column: &mysql::Column) -> bool {
+    matches!(
+        column.column_type(),
+        ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+            | ColumnType::MYSQL_TYPE_BLOB
+    ) && column.character_set() != 63
+        && !column.org_table_str().is_empty()
+}
+
+/// The column a `json_valid(…)` check is about.
+fn json_valid_column(clause: &str) -> Option<String> {
+    let clause = clause.trim();
+    let inner = clause
+        .get(..11)
+        .filter(|head| head.eq_ignore_ascii_case("json_valid("))
+        .and(clause.get(11..))?
+        .strip_suffix(')')?
+        .trim();
+    let name = match inner.strip_prefix('`') {
+        Some(quoted) => quoted.strip_suffix('`')?.replace("``", "`"),
+        None => inner.to_string(),
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// The value of a column, `json` for a MariaDB JSON column (L-07).
+fn cell(value: mysql::Value, column: &mysql::Column, json: bool) -> Value {
+    match value {
+        mysql::Value::Bytes(bytes) if json => Value::Json(text(&bytes)),
+        value => row_value(value, column),
+    }
 }
 
 fn row_value(value: mysql::Value, column: &mysql::Column) -> Value {
@@ -516,6 +560,26 @@ impl DbSession for MysqlSession {
                 primary_key: primary != 0,
             });
         }
+        if self.is_mariadb() {
+            let checks: Vec<(String, String)> = self
+                .conn
+                .query(
+                    "SELECT TABLE_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS \
+                     WHERE CONSTRAINT_SCHEMA = DATABASE()",
+                )
+                .unwrap_or_default();
+            for (table, clause) in checks {
+                let Some(name) = json_valid_column(&clause) else {
+                    continue;
+                };
+                let column = tables
+                    .get_mut(&table)
+                    .and_then(|table| table.columns.iter_mut().find(|column| column.name == name));
+                if let Some(column) = column {
+                    column.type_name = "json".into();
+                }
+            }
+        }
         Ok(SchemaMeta {
             tables: tables.into_values().collect(),
             partial_errors: Vec::new(),
@@ -620,10 +684,11 @@ impl DbSession for MysqlSession {
             return Err(db_error("mysql.delete", "a delete needs the row's key"));
         }
         let table = crate::grid::qualified(self.kind(), delete.schema.as_deref(), &delete.table);
+        let mariadb = self.is_mariadb();
         let conditions = delete
             .key
             .iter()
-            .map(|(column, value)| key_condition(self.kind(), column, value))
+            .map(|(column, value)| key_condition(self.kind(), column, value, mariadb))
             .collect::<Vec<_>>()
             .join(" AND ");
         let params: Vec<mysql::Value> = delete
@@ -639,19 +704,102 @@ impl DbSession for MysqlSession {
     }
 }
 
-/// `column = ?` (or `IS NULL`) for a key or old value; a JSON value is
-/// parsed back to JSON for the comparison (a string compared with a JSON
-/// column is a JSON string scalar).
-fn key_condition(kind: DriverKind, column: &str, value: &Value) -> String {
+/// `column = ?` (or `IS NULL`) for a key or old value; a MySQL JSON value
+/// is parsed back to JSON for the comparison (a string compared with a JSON
+/// column is a JSON string scalar). MariaDB's JSON is text.
+fn key_condition(kind: DriverKind, column: &str, value: &Value, mariadb: bool) -> String {
     let quoted = crate::grid::quote_ident(kind, column);
     match value {
         Value::Null => format!("{quoted} IS NULL"),
-        Value::Json(_) => format!("{quoted} = CAST(? AS JSON)"),
+        Value::Json(_) if !mariadb => format!("{quoted} = CAST(? AS JSON)"),
         _ => format!("{quoted} = ?"),
     }
 }
 
+/// The JSON flags found for the columns of the statement, matched to the
+/// result's columns (none when they differ: another result set).
+fn json_flags(found: &[(String, bool)], meta: &[mysql::Column]) -> Vec<bool> {
+    let same = found.len() == meta.len()
+        && found
+            .iter()
+            .zip(meta)
+            .all(|((name, _), column)| *name == column.name_str());
+    meta.iter()
+        .enumerate()
+        .map(|(index, _)| same && found[index].1)
+        .collect()
+}
+
 impl MysqlSession {
+    fn is_mariadb(&mut self) -> bool {
+        if self.mariadb.is_none() {
+            let version: Option<String> = self.conn.query_first("SELECT VERSION()").ok().flatten();
+            self.mariadb = Some(version.is_some_and(|version| version.contains("MariaDB")));
+        }
+        self.mariadb == Some(true)
+    }
+
+    /// Which columns of the statement's result are MariaDB JSON documents
+    /// (L-07), by name: the statement is prepared (not run) for its
+    /// columns, and their tables' checks read once. Empty elsewhere.
+    fn json_columns(&mut self, sql: &str) -> Vec<(String, bool)> {
+        if !self.is_mariadb() {
+            return Vec::new();
+        }
+        let Ok(statement) = self.conn.prep(sql) else {
+            return Vec::new();
+        };
+        let columns: Vec<_> = statement
+            .columns()
+            .iter()
+            .map(|column| {
+                (
+                    column.name_str().into_owned(),
+                    json_candidate(column).then(|| {
+                        (
+                            column.schema_str().into_owned(),
+                            column.org_table_str().into_owned(),
+                            column.org_name_str().into_owned(),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        let _ = self.conn.close(statement);
+        if columns.iter().all(|(_, origin)| origin.is_none()) {
+            return Vec::new();
+        }
+        columns
+            .into_iter()
+            .map(|(name, origin)| {
+                let json = origin.is_some_and(|(schema, table, column)| {
+                    self.json_checks(schema, table).contains(&column)
+                });
+                (name, json)
+            })
+            .collect()
+    }
+
+    fn json_checks(&mut self, schema: String, table: String) -> &HashSet<String> {
+        let key = (schema, table);
+        if !self.json_checks.contains_key(&key) {
+            let clauses: Vec<String> = self
+                .conn
+                .exec(
+                    "SELECT CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS \
+                     WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&key.0, &key.1),
+                )
+                .unwrap_or_default();
+            let columns = clauses
+                .iter()
+                .filter_map(|clause| json_valid_column(clause))
+                .collect();
+            self.json_checks.insert(key.clone(), columns);
+        }
+        &self.json_checks[&key]
+    }
+
     /// Rows read off the wire as they come ([`DbSession::stream`]). A stop
     /// kills the query on the server, so the rest is not sent.
     fn stream_rows(
@@ -662,6 +810,7 @@ impl MysqlSession {
     ) -> Result<u64, IdeError> {
         let batch = batch.max(1);
         let (url, id) = (self.url.clone(), self.connection_id);
+        let json = self.json_columns(sql);
         let mut result = self
             .conn
             .query_iter(sql)
@@ -674,6 +823,7 @@ impl MysqlSession {
             .iter()
             .map(|column| column.name_str().into_owned())
             .collect::<Vec<_>>();
+        let json = json_flags(&json, &meta);
         let mut chunk = Vec::with_capacity(batch);
         let mut handed = 0u64;
         let mut any = false;
@@ -683,7 +833,11 @@ impl MysqlSession {
                 meta.iter()
                     .enumerate()
                     .map(|(index, column)| {
-                        row_value(row.get(index).unwrap_or(mysql::Value::NULL), column)
+                        cell(
+                            row.get(index).unwrap_or(mysql::Value::NULL),
+                            column,
+                            json[index],
+                        )
                     })
                     .collect(),
             );
@@ -706,6 +860,7 @@ impl MysqlSession {
 
     fn run(&mut self, sql: &str, opts: &QueryOptions) -> Result<ExecResult, IdeError> {
         if read_statement(sql) {
+            let json = self.json_columns(sql);
             let mut result = self
                 .conn
                 .query_iter(sql)
@@ -723,6 +878,7 @@ impl MysqlSession {
                 .iter()
                 .map(|column| column.name_str().into_owned())
                 .collect::<Vec<_>>();
+            let json = json_flags(&json, &columns_meta);
             let mut rows = Vec::new();
             let mut complete = true;
             for row in result.by_ref() {
@@ -738,7 +894,11 @@ impl MysqlSession {
                         .iter()
                         .enumerate()
                         .map(|(index, column)| {
-                            row_value(row.get(index).unwrap_or(mysql::Value::NULL), column)
+                            cell(
+                                row.get(index).unwrap_or(mysql::Value::NULL),
+                                column,
+                                json[index],
+                            )
                         })
                         .collect(),
                 );
@@ -754,6 +914,8 @@ impl MysqlSession {
                 total,
             })
         } else {
+            // A table may have changed (or gone): its checks are read again.
+            self.json_checks.clear();
             self.conn
                 .query_drop(sql)
                 .map_err(|error| db_error("mysql.execute", error))?;
@@ -784,15 +946,16 @@ impl MysqlSession {
             .collect::<Vec<_>>()
             .join(", ");
         let kind = self.kind();
+        let mariadb = self.is_mariadb();
         let conditions: Vec<String> = update
             .key
             .iter()
-            .map(|(column, value)| key_condition(kind, column, value))
+            .map(|(column, value)| key_condition(kind, column, value, mariadb))
             .chain(
                 update
                     .changes
                     .iter()
-                    .map(|change| key_condition(kind, &change.column, &change.old)),
+                    .map(|change| key_condition(kind, &change.column, &change.old, mariadb)),
             )
             .collect();
         let sql = format!(
@@ -975,18 +1138,9 @@ mod tests {
              'AB', '2024-01-01 10:00:00.500', '2024-02-29', 12.50, 1, 'ana'), \
              (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
         );
-        // MariaDB's JSON is LONGTEXT with a check: its documents are text.
-        let ExecResult::Rows { rows: version, .. } = run(&mut s, "SELECT VERSION()") else {
-            panic!("version")
-        };
-        let mariadb = version[0][0].display().contains("MariaDB");
-        let json = |text: &str| {
-            if mariadb {
-                Value::Text(text.into())
-            } else {
-                Value::Json(text.into())
-            }
-        };
+        // MariaDB's JSON is LONGTEXT with a check, which the IDE reads
+        // (L-07): documents either way, in results, streams and the schema.
+        let json = |text: &str| Value::Json(text.into());
         let ExecResult::Rows { rows, .. } = run(&mut s, "SELECT * FROM phpide_types ORDER BY id")
         else {
             panic!("rows")
@@ -1002,6 +1156,28 @@ mod tests {
         assert_eq!(row[8], Value::Date("2024-02-29".into()));
         assert_eq!(row[9], Value::Decimal("12.50".into()));
         assert!(rows[1][1..].iter().all(Value::is_null), "{:?}", rows[1]);
+        let mut streamed = Vec::new();
+        s.stream(
+            "SELECT doc, name FROM phpide_types WHERE id = 1",
+            10,
+            &mut |_, chunk| {
+                streamed.extend(chunk);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            streamed,
+            vec![vec![json("{\"a\": 1}"), Value::Text("ana".into())]]
+        );
+        let schema = s.schema().unwrap();
+        let doc = schema
+            .tables
+            .iter()
+            .find(|table| table.name == "phpide_types")
+            .and_then(|table| table.columns.iter().find(|column| column.name == "doc"))
+            .expect("doc");
+        assert_eq!(doc.type_name.to_lowercase(), "json");
 
         let edit = |column: &str, old: Value, new: Value| RowUpdate {
             schema: None,

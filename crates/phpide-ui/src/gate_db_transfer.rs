@@ -32,9 +32,22 @@ fn run_sql(url: &str, statements: &[&str]) {
 fn rows(url: &str, sql: &str) -> Vec<Vec<String>> {
     let mut session = phpide_db::drivers::remote::connect(url).unwrap();
     match session.execute(sql, &QueryOptions::default()).unwrap() {
+        // Documents compared as JSON: MariaDB keeps a JSON column's text as
+        // written, and a JSON file writes it compact.
         phpide_db::ExecResult::Rows { rows, .. } => rows
             .iter()
-            .map(|row| row.iter().map(phpide_db::formats::plain_text).collect())
+            .map(|row| {
+                row.iter()
+                    .map(|value| match value {
+                        phpide_db::Value::Json(text) => {
+                            serde_json::from_str::<serde_json::Value>(text)
+                                .map(|json| json.to_string())
+                                .unwrap_or_else(|_| text.clone())
+                        }
+                        other => phpide_db::formats::plain_text(other),
+                    })
+                    .collect()
+            })
             .collect(),
         other => panic!("{other:?}"),
     }

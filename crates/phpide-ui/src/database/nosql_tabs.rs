@@ -101,6 +101,8 @@ pub(crate) enum TabTag {
     Load,
     /// The next page of a key's value.
     More,
+    /// The whole of a string value read only in part.
+    Whole,
     /// A change: what to say; the key or the documents are read again.
     Changed(String),
     /// A new key was created.
@@ -173,7 +175,53 @@ pub(crate) struct ConsoleEntry {
     pub input: String,
     pub output: String,
     pub error: bool,
+    /// Its output comes as the server sends it (a Redis stream, L-13).
+    pub stream: bool,
 }
+
+/// A Redis stream read on a thread of its own: what came, and the switch
+/// that ends it (also when the console goes).
+pub(crate) struct Live {
+    lines: std::sync::mpsc::Receiver<Result<String, String>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Live {
+    fn start(mut listener: phpide_db::nosql::redis_listen::Listener) -> Live {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (sender, lines) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let _ = std::thread::Builder::new()
+            .name("redis-stream".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match listener.receive() {
+                        Ok(Some(text)) => {
+                            if sender.send(Ok(text)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = sender.send(Err(error_text(&error)));
+                            break;
+                        }
+                    }
+                }
+            });
+        Live { lines, stop }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The most of a stream's output kept on screen (the oldest lines go).
+const STREAM_KEPT: usize = 1024 * 1024;
 
 pub(crate) struct ConsoleView {
     /// Redis: the database number selected; MongoDB: the database.
@@ -183,6 +231,8 @@ pub(crate) struct ConsoleView {
     history: Vec<String>,
     history_at: Option<usize>,
     focus: bool,
+    /// The stream running, if any.
+    pub live: Option<Live>,
 }
 
 /// A document edited as JSON (`original`: `None` for a new one).
@@ -270,6 +320,7 @@ impl NosqlTab {
                 history: Vec::new(),
                 history_at: None,
                 focus: true,
+                live: None,
             })),
             Target::Collection { db, name } => View::Collection(Box::new(CollectionView {
                 db: db.clone(),
@@ -367,7 +418,15 @@ impl NosqlTab {
     }
 
     /// Reads the answers of the tab's connection.
+    /// Whether a console stream is running (the window keeps polling).
+    pub fn live(&self) -> bool {
+        matches!(&self.view, View::Console(view) if view.live.is_some())
+    }
+
     pub fn poll(&mut self) -> Vec<Effect> {
+        if let View::Console(view) = &mut self.view {
+            poll_stream(view);
+        }
         let events: Vec<_> = match &self.worker {
             Some(worker) => worker.events.try_iter().collect(),
             None => return Vec::new(),
@@ -436,6 +495,28 @@ impl NosqlTab {
                     view.rows.extend(page.rows);
                     view.next = page.next;
                 }
+                (TabTag::Whole, Ok(Answer::Page(page))) => {
+                    let edited = view.text != view.original;
+                    view.text = page
+                        .rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .map(|value| bytes_text(value))
+                        .unwrap_or_default();
+                    view.original = view.text.clone();
+                    if let Some(info) = &mut view.info {
+                        info.length = page
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map_or(0, |value| value.len() as u64);
+                    }
+                    view.rows = page.rows;
+                    view.truncated = false;
+                    if edited {
+                        self.notice = Some((false, "The whole value was read".into()));
+                    }
+                }
                 (TabTag::Changed(message), Ok(_)) => {
                     self.notice = Some((false, message));
                     jobs.push((TabTag::Load, key_load(view.db, view.key.clone())));
@@ -469,6 +550,19 @@ impl NosqlTab {
             View::Console(view) => {
                 if let TabTag::Console(line) = tag {
                     let prompt = prompt_of(self.driver, &view.db);
+                    if let Ok(Answer::Listener(listener)) = result {
+                        // One stream at a time: the one before ends.
+                        stop_stream(view, "(stopped: another stream started)");
+                        view.entries.push(ConsoleEntry {
+                            prompt,
+                            input: line,
+                            output: String::new(),
+                            error: false,
+                            stream: true,
+                        });
+                        view.live = Some(Live::start(listener));
+                        return;
+                    }
                     let (output, error) = match result {
                         Ok(Answer::Reply(text, db)) => {
                             if self.driver == DriverKind::Redis {
@@ -485,6 +579,7 @@ impl NosqlTab {
                         input: line,
                         output,
                         error,
+                        stream: false,
                     });
                     if view.entries.len() > TRANSCRIPT {
                         view.entries.remove(0);
@@ -538,6 +633,65 @@ impl NosqlTab {
     }
 }
 
+/// What a running stream sent since the last frame, onto its entry.
+fn poll_stream(view: &mut ConsoleView) {
+    let Some(live) = &view.live else {
+        return;
+    };
+    let mut ended = None;
+    let mut came = Vec::new();
+    loop {
+        match live.lines.try_recv() {
+            Ok(Ok(text)) => came.push(text),
+            Ok(Err(error)) => {
+                ended = Some(error);
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                ended = Some("(the stream ended)".into());
+                break;
+            }
+        }
+    }
+    if let Some(entry) = view.entries.iter_mut().rev().find(|entry| entry.stream) {
+        for text in came {
+            if !entry.output.is_empty() {
+                entry.output.push('\n');
+            }
+            entry.output.push_str(&text);
+        }
+        if entry.output.len() > STREAM_KEPT {
+            let mut cut = entry.output.len() - STREAM_KEPT;
+            while !entry.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let cut = entry.output[cut..]
+                .find('\n')
+                .map_or(cut, |line| cut + line + 1);
+            entry.output.drain(..cut);
+        }
+    }
+    if let Some(error) = ended {
+        stop_stream(view, &error);
+    }
+}
+
+/// Ends the running stream, if any, with a last line on its entry.
+fn stop_stream(view: &mut ConsoleView, last: &str) {
+    if view.live.take().is_none() {
+        return;
+    }
+    if let Some(entry) = view.entries.iter_mut().rev().find(|entry| entry.stream) {
+        entry.stream = false;
+        if !entry.output.is_empty() {
+            entry.output.push('\n');
+        }
+        entry.output.push_str(last);
+        entry.error = last.starts_with("(error)") || !last.starts_with('(');
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Jobs
 
@@ -558,6 +712,24 @@ fn key_load(db: i64, key: Vec<u8>) -> Job {
                 .map_err(|e| error_text(&e))?,
         };
         Ok(Answer::Key(Some((info, page))))
+    })
+}
+
+/// The whole of a string value (L-12).
+fn string_whole(db: i64, key: Vec<u8>) -> Job {
+    Box::new(move |session| {
+        let value = session
+            .redis()?
+            .read_string(db, &key)
+            .map_err(|e| error_text(&e))?
+            .ok_or_else(|| {
+                "The key does not exist (it may have expired or been deleted)".to_string()
+            })?;
+        Ok(Answer::Page(rds::ValuePage {
+            rows: vec![vec![value]],
+            next: Cursor::Done,
+            truncated: false,
+        }))
     })
 }
 
@@ -789,7 +961,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, index: usize) {
         let Some(nosql) = tab.nosql.as_deref_mut() else {
             return;
         };
-        if nosql.pending > 0 {
+        if nosql.pending > 0 || nosql.live() {
             ui.ctx().request_repaint_after(POLL);
         }
         draw(ui, id, nosql, &mut ctl);
@@ -1180,14 +1352,25 @@ fn draw_string(ui: &mut egui::Ui, id: u64, view: &mut KeyView, ctl: &mut Ctl, wr
             }
         }
         if view.truncated {
+            let length = view.info.as_ref().map_or(0, |info| info.length);
             ui.label(
                 egui::RichText::new(format!(
-                    "Only the first {} MiB is shown (read-only here)",
-                    rds::STRING_LIMIT / (1024 * 1024)
+                    "The first {} MiB of {} is shown",
+                    rds::STRING_LIMIT / (1024 * 1024),
+                    crate::database::nosql::size_text(length)
                 ))
                 .size(typography::SMALL)
                 .color(p.warning),
             );
+            if Button::new("Load Whole Value")
+                .kind(ButtonKind::Secondary)
+                .show(ui)
+                .on_hover_text("Read the whole value, to see and edit it all")
+                .clicked()
+            {
+                ctl.jobs
+                    .push((TabTag::Whole, string_whole(db, key.clone())));
+            }
         } else {
             small(ui, "Bytes that are not UTF-8 show as \\xNN");
         }
@@ -1497,7 +1680,23 @@ fn draw_console(
             .show(ui)
             .clicked()
         {
-            view.entries.clear();
+            // A running stream keeps its entry (emptied).
+            view.entries.retain(|entry| entry.stream);
+            for entry in &mut view.entries {
+                entry.output.clear();
+            }
+        }
+        if view.live.is_some() {
+            if Button::new("Stop")
+                .kind(ButtonKind::Secondary)
+                .show(ui)
+                .on_hover_text("End the SUBSCRIBE or MONITOR running")
+                .clicked()
+            {
+                stop_stream(view, "(stopped)");
+            }
+            let _ = Spinner::show(ui, 14.0);
+            small(ui, "Streaming: other commands still run");
         }
         if busy {
             let _ = Spinner::show(ui, 14.0);
@@ -1624,7 +1823,15 @@ fn draw_console(
         view.history_at = None;
         view.input.clear();
         let (db, text) = (view.db.clone(), line.clone());
-        let job: Job = if redis {
+        let job: Job = if redis && phpide_db::nosql::redis_listen::streams(&text) {
+            Box::new(move |session| {
+                session
+                    .redis()?
+                    .listen(&text)
+                    .map(Answer::Listener)
+                    .map_err(|e| error_text(&e))
+            })
+        } else if redis {
             let number = db.parse::<i64>().unwrap_or(0);
             Box::new(move |session| {
                 session

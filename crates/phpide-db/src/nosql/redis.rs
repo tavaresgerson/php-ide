@@ -10,6 +10,7 @@ use std::time::Duration;
 use phpide_core::{Component, ErrorKind, IdeError};
 use redis::Value as Reply;
 
+use super::redis_listen::{Address, Listener, Place};
 use super::tls_bridge::{self, Local, TlsBridge};
 use super::{bytes_text, nosql_error, open, Endpoint, ExportReport, ImportReport};
 use crate::contracts::DriverKind;
@@ -17,7 +18,8 @@ use crate::tunnel::SshTunnel;
 
 /// A command's longest wait for the server.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// The most of a string value read (the rest is shown as cut).
+/// The most of a string value read at first (the rest comes on demand,
+/// [`RedisSession::read_string`]).
 pub const STRING_LIMIT: usize = 1024 * 1024;
 
 fn redis_error(operation: &str, error: redis::RedisError) -> IdeError {
@@ -53,9 +55,23 @@ pub struct RedisSession {
     /// A command timed out or the connection failed: an answer may still
     /// come, out of turn, so the connection is not used again.
     broken: bool,
+    /// For connections of their own (streams, `HELLO`, `RESET`).
+    client: redis::Client,
+    address: Address,
+    /// `CLIENT REPLY OFF` or `SKIP`, as the console shows it (the server
+    /// always answers this connection).
+    replies: Replies,
     /// TLS (dropped before the tunnel it goes through).
     _bridge: Option<TlsBridge>,
     _tunnel: Option<SshTunnel>,
+}
+
+/// What the console shows of the server's answers (`CLIENT REPLY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replies {
+    On,
+    Off,
+    Skip,
 }
 
 /// SCAN calls of one page at most (a pattern that matches few keys of a
@@ -79,14 +95,29 @@ fn reads(command: &str, args: &[String]) -> bool {
     }
 }
 
+/// Where connections go: the server (or the SSH tunnel's end), or the TLS
+/// bridge in front of it.
+fn address(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Address {
+    let place = match bridge.map(TlsBridge::local) {
+        None => Place::Tcp(endpoint.host.clone(), endpoint.port),
+        #[cfg(unix)]
+        Some(Local::Socket(path)) => Place::Unix(path.clone()),
+        Some(Local::Port(port)) => Place::Tcp("127.0.0.1".into(), *port),
+    };
+    Address {
+        place,
+        user: endpoint.user.clone(),
+        password: endpoint.password.clone(),
+    }
+}
+
 /// The client for the server, or for the TLS bridge in front of it.
 fn client(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Result<redis::Client, IdeError> {
     use redis::IntoConnectionInfo;
-    let address = match bridge.map(TlsBridge::local) {
-        None => redis::ConnectionAddr::Tcp(endpoint.host.clone(), endpoint.port),
+    let address = match address(endpoint, bridge).place {
+        Place::Tcp(host, port) => redis::ConnectionAddr::Tcp(host, port),
         #[cfg(unix)]
-        Some(Local::Socket(path)) => redis::ConnectionAddr::Unix(path.clone()),
-        Some(Local::Port(port)) => redis::ConnectionAddr::Tcp("127.0.0.1".into(), *port),
+        Place::Unix(path) => redis::ConnectionAddr::Unix(path),
     };
     let db = endpoint.database.trim().parse::<i64>().unwrap_or(0);
     let mut settings = redis::RedisConnectionInfo::default().set_db(db);
@@ -129,6 +160,9 @@ pub fn connect(url: &str) -> Result<RedisSession, IdeError> {
         default_db: db,
         version: String::new(),
         broken: false,
+        address: address(&endpoint, bridge.as_ref()),
+        client,
+        replies: Replies::On,
         _bridge: None,
         _tunnel: tunnel,
     };
@@ -346,18 +380,9 @@ const READ_COMMANDS: &[&str] = &[
     "COMMAND",
 ];
 
-/// Commands the console cannot run (they change the connection's mode).
-const REFUSED: &[&str] = &[
-    "SUBSCRIBE",
-    "PSUBSCRIBE",
-    "SSUBSCRIBE",
-    "MONITOR",
-    "SYNC",
-    "PSYNC",
-    "QUIT",
-    "RESET",
-    "HELLO",
-];
+/// The replication protocol: not console commands (a snapshot is
+/// `redis-cli --rdb`).
+const REPLICATION: &[&str] = &["SYNC", "PSYNC", "REPLCONF"];
 
 /// Command names and their arguments, for the console's completion.
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -630,6 +655,12 @@ impl RedisSession {
             length,
             memory,
         }))
+    }
+
+    /// The whole of a string value, at once (no change in between).
+    pub fn read_string(&mut self, db: i64, key: &[u8]) -> Result<Option<Vec<u8>>, IdeError> {
+        self.select(db)?;
+        self.query("redis.get", redis::cmd("GET").arg(key))
     }
 
     /// A page of the key's value from `from`, about `count` items.
@@ -942,6 +973,22 @@ impl RedisSession {
         Ok(())
     }
 
+    /// Starts a console line that streams (`SUBSCRIBE`, `PSUBSCRIBE`,
+    /// `SSUBSCRIBE`, `MONITOR`) on a connection of its own (L-13); read
+    /// what comes with [`Listener::receive`], stop by dropping it.
+    pub fn listen(&mut self, line: &str) -> Result<Listener, IdeError> {
+        let words = crate::tools::split_command_line(line)
+            .map_err(|error| nosql_error("redis.listen", error, "close the quotes"))?;
+        if !super::redis_listen::streams(line) {
+            return Err(nosql_error(
+                "redis.listen",
+                "the command does not stream",
+                "run it as any other",
+            ));
+        }
+        Listener::open(&self.address, &words)
+    }
+
     /// Runs a console line in `db` and says what the server answered, as
     /// redis-cli does; the database selected afterwards. A server error is
     /// an answer (`(error) …`); a lost connection is an error.
@@ -961,15 +1008,68 @@ impl RedisSession {
             ));
         };
         let upper = name.to_ascii_uppercase();
-        let reply_off = upper == "CLIENT"
-            && args
-                .first()
-                .is_some_and(|arg| arg.eq_ignore_ascii_case("REPLY"));
-        if REFUSED.contains(&upper.as_str()) || reply_off {
+        if REPLICATION.contains(&upper.as_str()) {
             return Ok((
-                format!("(error) {upper} is not available in the console"),
+                format!(
+                    "(error) {upper} is the replication protocol, not a console command \
+                     (a snapshot of the data: redis-cli --rdb)"
+                ),
                 self.db,
             ));
+        }
+        if super::redis_listen::streams(line) {
+            return Ok((
+                format!("(error) {upper} streams: run it in the console"),
+                self.db,
+            ));
+        }
+        // Commands that change the connection's mode: done as the console
+        // means them, the connection kept as the IDE needs it.
+        let sub = args.first().map(|arg| arg.to_ascii_uppercase());
+        match (upper.as_str(), sub.as_deref()) {
+            ("CLIENT", Some("REPLY")) => {
+                let mode = args.get(1).map(|arg| arg.to_ascii_uppercase());
+                return Ok(match mode.as_deref() {
+                    Some("ON") => {
+                        self.replies = Replies::On;
+                        ("OK".into(), self.db)
+                    }
+                    Some("OFF") => {
+                        self.replies = Replies::Off;
+                        (String::new(), self.db)
+                    }
+                    Some("SKIP") => {
+                        self.replies = Replies::Skip;
+                        (String::new(), self.db)
+                    }
+                    _ => (
+                        "(error) ERR syntax error: CLIENT REPLY ON|OFF|SKIP".into(),
+                        self.db,
+                    ),
+                });
+            }
+            // The console stays open (redis-cli would end).
+            ("QUIT", _) => return Ok(("OK".into(), self.db)),
+            // Answered on a connection of its own: this one stays RESP2.
+            ("HELLO", _) => {
+                return Listener::once(&self.address, &words).map(|reply| (reply, self.db));
+            }
+            // A new connection: what RESET leaves (database 0), logged in
+            // as the data source's user.
+            ("RESET", _) => {
+                let conn = self
+                    .client
+                    .get_connection_with_timeout(Duration::from_secs(10))
+                    .map_err(|error| redis_error("redis.reset", error))?;
+                let _ = conn.set_read_timeout(Some(TIMEOUT));
+                let _ = conn.set_write_timeout(Some(TIMEOUT));
+                self.conn = conn;
+                self.broken = false;
+                self.replies = Replies::On;
+                self.select(0)?;
+                return Ok(("RESET".into(), self.db));
+            }
+            _ => {}
         }
         if read_only && !reads(&upper, args) {
             return Ok((
@@ -989,7 +1089,15 @@ impl RedisSession {
                         self.db = index;
                     }
                 }
-                Ok((format_reply(&reply, 0), self.db))
+                let shown = match self.replies {
+                    Replies::On => format_reply(&reply, 0),
+                    Replies::Off => String::new(),
+                    Replies::Skip => {
+                        self.replies = Replies::On;
+                        String::new()
+                    }
+                };
+                Ok((shown, self.db))
             }
             Err(error)
                 if error.is_io_error() || error.is_connection_dropped() || error.is_timeout() =>

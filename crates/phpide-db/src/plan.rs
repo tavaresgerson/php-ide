@@ -698,6 +698,13 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
                     return Ok(plan);
                 }
             }
+            if analyze {
+                if let Some(found) =
+                    phpide_sql::analysis::rows_select(body, phpide_sql::Dialect::MySql)
+                {
+                    return mysql_write_plan(session, body, &found);
+                }
+            }
             let (columns, rows) = rows_of(session, &format!("EXPLAIN {body}"))?;
             let mut plan = table_plan(&columns, &rows);
             if analyze {
@@ -731,6 +738,88 @@ fn plan_for(session: &mut dyn DbSession, body: &str, analyze: bool) -> Result<Pl
             Ok(plan)
         }
     }
+}
+
+/// MySQL analyzes no single-table `UPDATE` or `DELETE` (L-09): the
+/// `SELECT` that finds its rows is analyzed, and the statement itself runs
+/// (the caller rolls it back) for its rows and time, when its table can
+/// undo it.
+fn mysql_write_plan(
+    session: &mut dyn DbSession,
+    body: &str,
+    found: &phpide_sql::analysis::RowsSelect,
+) -> Result<Plan, IdeError> {
+    let select = &found.select;
+    let json = first_text(session, &format!("EXPLAIN ANALYZE FORMAT=JSON {select}"))
+        .ok()
+        .and_then(|raw| parse_mysql_json(&raw).ok());
+    let rows = match json {
+        Some(plan) => plan,
+        None => parse_mysql_tree(&first_text(session, &format!("EXPLAIN ANALYZE {select}"))?)
+            .ok_or_else(|| plan_error("the server answered without a plan"))?,
+    };
+    let literal = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
+    let schema = found
+        .schema
+        .as_deref()
+        .map(literal)
+        .unwrap_or_else(|| "DATABASE()".into());
+    let engine = first_text(
+        session,
+        &format!(
+            "SELECT ENGINE FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {}",
+            literal(&found.table)
+        ),
+    )
+    .unwrap_or_default();
+    let mut root = PlanNode {
+        operation: format!(
+            "{} {}",
+            if found.verb == "UPDATE" {
+                "Update"
+            } else {
+                "Delete from"
+            },
+            found.table
+        ),
+        cost: rows.root.cost,
+        rows: rows.root.rows,
+        children: vec![rows.root],
+        ..PlanNode::default()
+    };
+    let note = if engine.eq_ignore_ascii_case("InnoDB") {
+        let started = std::time::Instant::now();
+        let result = session.execute(body, &QueryOptions::default())?;
+        root.time_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        root.loops = Some(1.0);
+        root.actual_rows = Some(match result {
+            ExecResult::Affected { count, .. } => count as f64,
+            ExecResult::Rows { rows, .. } => rows.len() as f64,
+        });
+        "MySQL does not analyze a single-table UPDATE or DELETE: below, the SELECT \
+                that finds its rows; on top, the statement's own rows and time (it ran and \
+                was rolled back)"
+            .to_string()
+    } else {
+        format!(
+            "MySQL does not analyze a single-table UPDATE or DELETE: the SELECT that finds \
+             its rows ran; the statement did not, since its table ({}) cannot undo it",
+            if engine.is_empty() {
+                "engine unknown"
+            } else {
+                &engine
+            }
+        )
+    };
+    Ok(Plan {
+        analyzed: true,
+        execution_ms: root.time_ms.or(rows.execution_ms),
+        root,
+        planning_ms: None,
+        raw: rows.raw,
+        note: Some(note),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,11 +1742,24 @@ mod tests {
             // EXPLAIN ANALYZE of a write is rolled back.
             let delete = explain(&mut *s, "DELETE FROM plan_o WHERE total > 0", true)
                 .unwrap_or_else(|e| panic!("{url}: {e:?}"));
-            // MySQL has no analyzed plan of a single-table DELETE.
-            assert!(
-                delete.analyzed || delete.note.is_some(),
-                "{url}: {delete:#?}"
-            );
+            // MySQL: the SELECT that finds the rows, and the DELETE's own
+            // rows on top (L-09).
+            assert!(delete.analyzed, "{url}: {delete:#?}");
+            let mysql = kind == DriverKind::MySql
+                && !first_text(&mut *s, "SELECT VERSION()")
+                    .unwrap()
+                    .contains("MariaDB");
+            if mysql {
+                assert!(
+                    delete
+                        .note
+                        .as_deref()
+                        .is_some_and(|note| note.contains("single-table")),
+                    "{url}: {delete:#?}"
+                );
+                assert_eq!(delete.root.actual_rows, Some(3.0), "{url}: {delete:#?}");
+                assert!(delete.root.children[0].actual_rows.is_some(), "{url}");
+            }
             let ExecResult::Rows { rows, .. } = s
                 .execute("SELECT count(*) FROM plan_o", &QueryOptions::default())
                 .unwrap()

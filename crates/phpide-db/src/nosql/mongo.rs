@@ -238,6 +238,9 @@ pub enum CollectionKind {
     Collection,
     View,
     TimeSeries,
+    /// The server's own (`system.views`, `system.profile`, `system.js`,
+    /// `system.buckets.*`): listed last, apart from the user's (L-15).
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,7 +412,15 @@ impl MongoSession {
                 .collect(),
             Err(error) => return Err(mongo_error("mongo.collections", error)),
         };
-        list.sort_by(|a, b| a.name.cmp(&b.name));
+        for collection in &mut list {
+            if collection.name.starts_with("system.") {
+                collection.kind = CollectionKind::System;
+            }
+        }
+        list.sort_by(|a, b| {
+            (a.kind == CollectionKind::System, &a.name)
+                .cmp(&(b.kind == CollectionKind::System, &b.name))
+        });
         Ok(list)
     }
 

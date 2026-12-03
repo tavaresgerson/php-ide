@@ -13,6 +13,7 @@
 
 pub mod mongo;
 pub mod redis;
+pub mod redis_listen;
 pub(crate) mod tls_bridge;
 
 use std::collections::BTreeMap;
@@ -298,6 +299,78 @@ mod server_tests {
         assert!(session
             .create(DB, b"p:s", &Edit::SetString(b"x".to_vec()))
             .is_err());
+        // A long string: its start at first, the whole on demand (L-12).
+        let long = vec![b'z'; super::redis::STRING_LIMIT + 10];
+        session
+            .create(DB, b"p:long", &Edit::SetString(long.clone()))
+            .unwrap();
+        let first = session
+            .read(DB, b"p:long", &KeyType::String, &Cursor::Start, 10)
+            .unwrap();
+        assert!(first.truncated);
+        assert_eq!(first.rows[0][0].len(), super::redis::STRING_LIMIT);
+        assert_eq!(session.read_string(DB, b"p:long").unwrap(), Some(long));
+        assert_eq!(session.read_string(DB, b"p:none").unwrap(), None);
+        session.command(DB, "DEL p:long", false).unwrap();
+
+        // Streams on connections of their own (L-13).
+        let next = |listener: &mut super::redis_listen::Listener| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(text) = listener.receive().unwrap() {
+                    return text;
+                }
+                assert!(std::time::Instant::now() < deadline, "nothing came");
+            }
+        };
+        let mut news = session.listen("SUBSCRIBE news").unwrap();
+        assert_eq!(
+            next(&mut news),
+            "1) \"subscribe\"\n2) \"news\"\n3) (integer) 1"
+        );
+        assert_eq!(news.receive().unwrap(), None, "nothing yet");
+        let (reply, _) = session
+            .command(DB, "PUBLISH news \"hi there\"", false)
+            .unwrap();
+        assert_eq!(reply, "(integer) 1");
+        assert_eq!(
+            next(&mut news),
+            "1) \"message\"\n2) \"news\"\n3) \"hi there\""
+        );
+        drop(news);
+        let mut monitor = session.listen("MONITOR").unwrap();
+        assert_eq!(next(&mut monitor), "OK");
+        session.command(DB, "GET p:s", false).unwrap();
+        let seen = next(&mut monitor);
+        assert!(seen.contains("\"GET\" \"p:s\""), "{seen}");
+        drop(monitor);
+        assert!(session.listen("GET p:s").is_err());
+        // Commands that change the connection: as the console means them.
+        let (hello, _) = session.command(DB, "HELLO 3", false).unwrap();
+        assert!(hello.contains("\"server\""), "{hello}");
+        let (off, _) = session.command(DB, "CLIENT REPLY OFF", false).unwrap();
+        assert_eq!(off, "");
+        assert_eq!(session.command(DB, "PING", false).unwrap().0, "");
+        assert_eq!(
+            session.command(DB, "CLIENT REPLY ON", false).unwrap().0,
+            "OK"
+        );
+        assert_eq!(session.command(DB, "PING", false).unwrap().0, "PONG");
+        session.command(DB, "CLIENT REPLY SKIP", false).unwrap();
+        assert_eq!(session.command(DB, "PING", false).unwrap().0, "");
+        assert_eq!(session.command(DB, "PING", false).unwrap().0, "PONG");
+        assert_eq!(session.command(DB, "QUIT", false).unwrap().0, "OK");
+        assert_eq!(
+            session.command(DB, "RESET", false).unwrap(),
+            ("RESET".into(), 0)
+        );
+        assert!(session
+            .command(DB, "SYNC", false)
+            .unwrap()
+            .0
+            .starts_with("(error)"));
+        // RESP2 still: a string is a bulk string.
+        assert_eq!(session.command(DB, "ECHO x", false).unwrap().0, "\"x\"");
         for (field, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
             session
                 .edit(
@@ -511,7 +584,7 @@ mod server_tests {
             .command(DB, "SUBSCRIBE news", false)
             .unwrap()
             .0
-            .contains("not available"));
+            .contains("streams"));
         assert!(session.command(DB, "GET 'open", false).is_err());
         assert_eq!(session.command(DB, "SELECT 6", false).unwrap().1, 6);
         // Calls name their database: the next one is back in DB.
@@ -817,6 +890,12 @@ mod server_tests {
         );
         assert!(
             kinds.contains(&("adults", CollectionKind::View)),
+            "{kinds:?}"
+        );
+        // The view made system.views: the server's, listed last (L-15).
+        assert_eq!(
+            kinds.last(),
+            Some(&("system.views", CollectionKind::System)),
             "{kinds:?}"
         );
         let indexes = session.indexes(DB, "people").unwrap();

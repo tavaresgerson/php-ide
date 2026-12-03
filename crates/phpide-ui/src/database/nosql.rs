@@ -38,7 +38,7 @@ pub(crate) const KEYS_PAGE: usize = 500;
 // Sessions and workers
 
 pub(crate) enum Session {
-    Redis(rds::RedisSession),
+    Redis(Box<rds::RedisSession>),
     Mongo(mongo::MongoSession),
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn error_text(error: &phpide_core::IdeError) -> String {
 /// Opens the session of a data source URL.
 fn open_url(driver: DriverKind, url: &str) -> Result<Session, String> {
     let opened = match driver {
-        DriverKind::Redis => rds::connect(url).map(Session::Redis),
+        DriverKind::Redis => rds::connect(url).map(|session| Session::Redis(Box::new(session))),
         DriverKind::MongoDb => mongo::connect(url).map(Session::Mongo),
         other => return Err(format!("{} is not Redis or MongoDB", other.label())),
     };
@@ -124,6 +124,9 @@ pub(crate) enum Answer {
     Count(u64),
     Plan(mongo::Explain),
     Inserted(Bson),
+    /// A Redis console command that streams (SUBSCRIBE, MONITOR…), on a
+    /// connection of its own.
+    Listener(phpide_db::nosql::redis_listen::Listener),
 }
 
 pub(crate) type Job = Box<dyn FnOnce(&mut Session) -> Result<Answer, String> + Send>;
@@ -597,7 +600,7 @@ impl DatabaseState {
 // ---------------------------------------------------------------------------
 // Explorer rows
 
-fn size_text(bytes: u64) -> String {
+pub(crate) fn size_text(bytes: u64) -> String {
     match bytes {
         0 => String::new(),
         b if b < 1024 => format!("{b} B"),
@@ -858,6 +861,7 @@ fn mongo_rows(
                         CollectionKind::Collection => (IconId::Table, Tint::Table, ""),
                         CollectionKind::View => (IconId::Eye, Tint::View, "view"),
                         CollectionKind::TimeSeries => (IconId::Clock, Tint::Table, "time series"),
+                        CollectionKind::System => (IconId::Settings, Tint::Muted, "system"),
                     };
                     out.push(Row {
                         node,

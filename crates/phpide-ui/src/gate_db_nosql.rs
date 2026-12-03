@@ -220,6 +220,30 @@ fn redis_gate(base: &str) {
         "1) \"a\"\n2) \"b\"\n3) \"c\"\n4) \"d\""
     );
 
+    // A long string: its start, then the whole on demand (L-12).
+    direct
+        .create(
+            REDIS_DB,
+            b"blob",
+            &rds::Edit::SetString(vec![b'q'; rds::STRING_LIMIT + 5]),
+        )
+        .unwrap();
+    nosql(
+        &mut h,
+        NosqlAction::Open(Node::Key(id.clone(), db.clone(), b"blob".to_vec())),
+    );
+    step_until(&mut h, "the start of the string", |h| {
+        idle(h) && matches!(view(h), NosqlView::Key(view) if view.truncated)
+    });
+    click(&mut h, "Load Whole Value");
+    step_until(&mut h, "the whole string", |h| {
+        idle(h)
+            && matches!(view(h), NosqlView::Key(view)
+                if !view.truncated && view.text.len() == rds::STRING_LIMIT + 5)
+    });
+    direct.command(REDIS_DB, "DEL blob", false).unwrap();
+    h.state_mut().db.tabs.active = None;
+
     // A string saved: its expiry stays.
     nosql(
         &mut h,
@@ -275,6 +299,34 @@ fn redis_gate(base: &str) {
         }
         _ => unreachable!(),
     }
+    // A stream (L-13): SUBSCRIBE shows what is published, other commands
+    // still run, Stop ends it.
+    h.event(egui::Event::Text("SUBSCRIBE gate-news".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    let streaming = |h: &Harness<'static, PhpIdeApp>, part: &str| {
+        matches!(view(h), NosqlView::Console(view)
+            if view.live.is_some()
+                && view.entries.iter().any(|entry| entry.stream && entry.output.contains(part)))
+    };
+    step_until(&mut h, "the subscription", |h| streaming(h, "(integer) 1"));
+    direct
+        .command(REDIS_DB, "PUBLISH gate-news hello", false)
+        .unwrap();
+    step_until(&mut h, "the message", |h| streaming(h, "\"hello\""));
+    h.event(egui::Event::Text("PING".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    step_until(&mut h, "an answer while streaming", |h| {
+        idle(h)
+            && matches!(view(h), NosqlView::Console(view)
+                if view.entries.last().is_some_and(|entry| entry.output == "PONG"))
+    });
+    click(&mut h, "Stop");
+    step_until(&mut h, "the stop", |h| {
+        matches!(view(h), NosqlView::Console(view)
+            if view.live.is_none() && view.entries.iter().any(|entry| entry.output.ends_with("(stopped)")))
+    });
     h.state_mut().db.tabs.active = None;
 
     // Rename, delete and a new key, from the explorer.
