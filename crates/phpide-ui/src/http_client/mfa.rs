@@ -3,7 +3,6 @@
 //! cancelled), the UI goes on drawing.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -48,9 +47,9 @@ impl Asks {
     /// What a request's thread asks with: the question goes to the
     /// dialog, the thread waits for the answer; `None` when the dialog is
     /// cancelled or the request is.
-    pub(crate) fn prompt(&self, cancel: CancelToken) -> Rc<MfaPrompt> {
+    pub(crate) fn prompt(&self, cancel: CancelToken) -> Arc<MfaPrompt> {
         let queue = self.0.clone();
-        Rc::new(move |text: &str| {
+        Arc::new(move |text: &str| {
             let (tx, rx) = mpsc::channel();
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             {

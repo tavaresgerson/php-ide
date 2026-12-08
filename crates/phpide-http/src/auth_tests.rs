@@ -1446,21 +1446,21 @@ fn aws_mfa_sso_refresh_container_and_instance() {
     // the code (sent with the serial, cached: not asked again).
     let e = profiles.resolve("mfa").unwrap_err();
     assert!(e.contains("MFA") && e.contains("nothing"), "{e}");
-    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-    let answer = std::rc::Rc::new(std::cell::RefCell::new(Some("000000".to_string())));
-    let prompt: std::rc::Rc<crate::aws::MfaPrompt> = {
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let answer = Arc::new(Mutex::new(Some("000000".to_string())));
+    let prompt: Arc<crate::aws::MfaPrompt> = {
         let (asked, answer) = (asked.clone(), answer.clone());
-        std::rc::Rc::new(move |text: &str| {
-            asked.borrow_mut().push(text.to_string());
-            answer.borrow().clone()
+        Arc::new(move |text: &str| {
+            asked.lock().unwrap().push(text.to_string());
+            answer.lock().unwrap().clone()
         })
     };
     let e = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap_err();
     assert!(e.contains("MultiFactorAuthentication failed"), "{e}");
-    *answer.borrow_mut() = None;
+    *answer.lock().unwrap() = None;
     let e = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap_err();
     assert!(e.contains("no MFA code"), "{e}");
-    *answer.borrow_mut() = Some(" 123456 ".to_string());
+    *answer.lock().unwrap() = Some(" 123456 ".to_string());
     let keys = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap();
     assert_eq!(keys.session_token, "role-AKIDSOURCE-with-mfa");
     assert_eq!(
@@ -1470,11 +1470,15 @@ fn aws_mfa_sso_refresh_container_and_instance() {
             ("arn:aws:iam::1:mfa/ana".to_string(), "123456".to_string()),
         ]
     );
-    assert_eq!(asked.borrow().len(), 3);
-    assert!(asked.borrow()[0].contains("arn:aws:iam::1:mfa/ana"));
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert!(asked.lock().unwrap()[0].contains("arn:aws:iam::1:mfa/ana"));
     let again = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap();
     assert_eq!(again, keys);
-    assert_eq!(asked.borrow().len(), 3, "the cached role asks for nothing");
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        3,
+        "the cached role asks for nothing"
+    );
 
     // SSO: the expired token renewed with the refresh token, the cache
     // rewritten as the AWS CLI writes it.

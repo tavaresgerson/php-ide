@@ -189,9 +189,9 @@ impl PhpIdeApp {
                     cancel: &cancel,
                     open_url: &open,
                 };
-                // AWS MFA codes are asked on this thread: the iterations a
-                // parallel run starts on others do not ask (a code asked
-                // before stays cached).
+                // AWS MFA codes are asked in the dialog, for the iterations
+                // a parallel run starts on other threads too (one question
+                // per role and device).
                 let mfa = asks.prompt(cancel.clone());
                 let report = phpide_http::aws::with_mfa_prompt(mfa, || {
                     runner::run(&plan, &shared, &mut |line| out.line(line))

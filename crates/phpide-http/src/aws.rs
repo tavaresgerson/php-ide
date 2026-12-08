@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::client::WireRequest;
 use crate::sign::{encode_rfc3986, hex, hmac_sha256, sha256};
@@ -440,25 +442,48 @@ fn current() -> Profiles {
 }
 
 /// What asks the user for an MFA code (the IDE's dialog), for the
-/// requests sent on this thread.
-pub type MfaPrompt = dyn Fn(&str) -> Option<String>;
+/// requests sent on this thread — and on the threads it hands it to (a
+/// run's parallel iterations: [`mfa_prompt`]).
+pub type MfaPrompt = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 thread_local! {
-    static MFA_PROMPT: std::cell::RefCell<Option<std::rc::Rc<MfaPrompt>>> =
+    static MFA_PROMPT: std::cell::RefCell<Option<Arc<MfaPrompt>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `f` with `prompt` asking for MFA codes on this thread.
-pub fn with_mfa_prompt<R>(prompt: std::rc::Rc<MfaPrompt>, f: impl FnOnce() -> R) -> R {
+pub fn with_mfa_prompt<R>(prompt: Arc<MfaPrompt>, f: impl FnOnce() -> R) -> R {
     let before = MFA_PROMPT.with(|p| p.replace(Some(prompt)));
     let out = f();
     MFA_PROMPT.with(|p| *p.borrow_mut() = before);
     out
 }
 
+/// The prompt of this thread, to hand to the threads it starts.
+pub fn mfa_prompt() -> Option<Arc<MfaPrompt>> {
+    MFA_PROMPT.with(|p| p.borrow().clone())
+}
+
 fn ask_mfa(text: &str) -> Option<Option<String>> {
-    let prompt = MFA_PROMPT.with(|p| p.borrow().clone())?;
+    let prompt = mfa_prompt()?;
     Some(prompt(text))
+}
+
+/// One question at a time for the same role and MFA device: the requests
+/// that need it while it is being asked (parallel iterations) wait for
+/// the answer — the keys it got, from the cache, or its error — instead
+/// of opening a dialog each. The failure kept: when, and what.
+type Gate = Arc<std::sync::Mutex<Option<(Instant, String)>>>;
+
+static GATES: std::sync::Mutex<Option<HashMap<String, Gate>>> = std::sync::Mutex::new(None);
+
+fn gate(key: &str) -> Gate {
+    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+    gates
+        .get_or_insert_with(HashMap::new)
+        .entry(key.to_string())
+        .or_default()
+        .clone()
 }
 
 type Sections = HashMap<String, HashMap<String, String>>;
@@ -845,8 +870,11 @@ impl Profiles {
             s if s.is_empty() => format!("phpide-{}", crate::sign::now().0),
             s => s,
         };
+        // The session's name as configured: a generated one is new each
+        // time, and the keys it got serve the next requests all the same.
         let cache_key = format!(
-            "role|{role}|{session}|{}|{}|{}|{serial}",
+            "role|{role}|{}|{}|{}|{}|{serial}",
+            get("role_session_name"),
             source.access_key_id,
             get("external_id"),
             get("duration_seconds")
@@ -854,6 +882,38 @@ impl Profiles {
         if let Some(keys) = cached(&cache_key) {
             return Ok(keys);
         }
+        let waited = Instant::now();
+        let gate = gate(&cache_key);
+        let mut failed = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(keys) = cached(&cache_key) {
+            return Ok(keys);
+        }
+        // The question asked while this one waited was not answered.
+        if let Some((_, error)) = failed.as_ref().filter(|(at, _)| *at >= waited) {
+            return Err(error.clone());
+        }
+        let got = self.assume_role_now(name, values, source, &serial, &role, &session);
+        match &got {
+            Ok(keys) => {
+                cache(cache_key, keys);
+                *failed = None;
+            }
+            Err(e) => *failed = Some((Instant::now(), e.clone())),
+        }
+        got
+    }
+
+    fn assume_role_now(
+        &self,
+        name: &str,
+        values: &HashMap<String, String>,
+        source: &ProfileKeys,
+        serial: &str,
+        role: &str,
+        session: &str,
+    ) -> Result<ProfileKeys, String> {
+        let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+        let (serial, role, session) = (serial.to_string(), role.to_string(), session.to_string());
         // The MFA code, asked for (the IDE's dialog) when the role needs
         // one.
         let code = if serial.is_empty() {
@@ -929,7 +989,6 @@ impl Profiles {
             region: String::new(),
             expiration: xml_text(&text, "Expiration").and_then(|t| parse_time(&t)),
         };
-        cache(cache_key, &keys);
         Ok(keys)
     }
 

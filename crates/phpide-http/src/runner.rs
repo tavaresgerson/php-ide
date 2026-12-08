@@ -839,22 +839,31 @@ impl Runner<'_> {
         let workers = rows.len().min(PARALLEL);
         let tokens: Vec<CancelToken> = (0..workers).map(|_| CancelToken::new()).collect();
         let next = AtomicUsize::new(0);
+        // The MFA prompt of the run's thread asks for the iterations too
+        // (one question per role and device: the others wait for it).
+        let mfa = crate::aws::mfa_prompt();
         let mut outcomes: Vec<Option<Outcome>> = (0..rows.len()).map(|_| None).collect();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, Outcome)>();
             for token in &tokens {
-                let (tx, next, rows) = (tx.clone(), &next, &rows);
-                scope.spawn(move || loop {
-                    let index = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(data) = rows.get(index) else {
-                        break;
+                let (tx, next, rows, mfa) = (tx.clone(), &next, &rows, mfa.clone());
+                scope.spawn(move || {
+                    let work = || loop {
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(data) = rows.get(index) else {
+                            break;
+                        };
+                        let mut lines = Vec::new();
+                        let outcome = self.iteration(index, data.clone(), token, &mut |line| {
+                            lines.push(line.to_string());
+                        });
+                        if tx.send((index, lines, outcome)).is_err() {
+                            break;
+                        }
                     };
-                    let mut lines = Vec::new();
-                    let outcome = self.iteration(index, data.clone(), token, &mut |line| {
-                        lines.push(line.to_string());
-                    });
-                    if tx.send((index, lines, outcome)).is_err() {
-                        break;
+                    match mfa {
+                        Some(prompt) => crate::aws::with_mfa_prompt(prompt, work),
+                        None => work(),
                     }
                 });
             }
@@ -1454,6 +1463,125 @@ mod tests {
                 ),
                 "{failed}"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_iterations_ask_one_mfa_code_and_all_sign() {
+        use crate::testing::auth::{AWS_ACCESS_KEY, AWS_SECRET_KEY};
+        use std::sync::Arc;
+        // STS: AssumeRole with the device's code (slow, so the iterations
+        // meet while it is asked).
+        let codes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = codes.clone();
+        let sts = TestServer::start(move |req| {
+            let form = req.form();
+            let f = |k: &str| {
+                form.iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            seen.lock().unwrap().push(f("TokenCode"));
+            if f("SerialNumber") != "arn:aws:iam::1:mfa/parallel" || f("TokenCode") != "123456" {
+                return crate::testing::Reply::text(403, "<Error><Message>no</Message></Error>");
+            }
+            crate::testing::Reply::text(
+                200,
+                &format!(
+                    "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>{AWS_ACCESS_KEY}</AccessKeyId><SecretAccessKey>{AWS_SECRET_KEY}</SecretAccessKey><SessionToken>parallel-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+                ),
+            )
+        });
+        let server = TestServer::api();
+        let dir =
+            std::env::temp_dir().join(format!("phpide-http-runner-mfa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No role_session_name: the generated one changes, the keys are
+        // the same role's.
+        std::fs::write(
+            dir.join("aws-config"),
+            "[profile par-source]\naws_access_key_id = AKIDPARALLEL\naws_secret_access_key = parallel-secret\n\n\
+             [profile par-mfa]\nrole_arn = arn:aws:iam::1:role/Parallel\nsource_profile = par-source\nmfa_serial = arn:aws:iam::1:mfa/parallel\n",
+        )
+        .unwrap();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::aws::override_profiles(None);
+            }
+        }
+        crate::aws::override_profiles(Some(crate::aws::Profiles {
+            credentials: None,
+            config: Some(dir.join("aws-config")),
+            sso_cache: None,
+            sts_endpoint: Some(sts.url("")),
+            sso_endpoint: None,
+            oidc_endpoint: None,
+            environment: Some(Default::default()),
+        }));
+        let _restore = Restore;
+        let root = dir.join("api");
+        let c = create_collection(&root, "MFA API", Format::Yaml).unwrap();
+        let mut r = Request::new("Signed", "GET", server.url("/auth/aws/mfa?n={{n}}"));
+        r.auth = Auth {
+            mode: AuthMode::AwsV4,
+            awsv4: Some(AwsV4 {
+                service: "s3".into(),
+                region: "eu-west-1".into(),
+                profile_name: "par-mfa".into(),
+                ..AwsV4::default()
+            }),
+            ..Auth::default()
+        };
+        r.assertions.push(assertion("res.status", "eq 200"));
+        ops::create_request(&c, &root, r).unwrap();
+        std::fs::write(dir.join("rows.csv"), "n\n1\n2\n3\n4\n5\n6\n").unwrap();
+
+        // The dialog: slow to answer, counting its questions.
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompt: Arc<crate::aws::MfaPrompt> = {
+            let asked = asked.clone();
+            Arc::new(move |text: &str| {
+                asked.lock().unwrap().push(text.to_string());
+                std::thread::sleep(Duration::from_millis(300));
+                Some("123456".to_string())
+            })
+        };
+        let jar = Mutex::default();
+        let session = Mutex::default();
+        let cancel = CancelToken::new();
+        let secrets = Secrets::default();
+        let open = |_: &str| Err::<(), String>("no browser".into());
+        let shared = Shared {
+            options: Options::default(),
+            jar: &jar,
+            session: &session,
+            secrets: &secrets,
+            cancel: &cancel,
+            open_url: &open,
+        };
+        let plan = Plan {
+            collection: root.clone(),
+            data_file: Some(dir.join("rows.csv")),
+            parallel: true,
+            ..Plan::default()
+        };
+        let mut lines = Vec::new();
+        let report = crate::aws::with_mfa_prompt(prompt, || {
+            run(&plan, &shared, &mut |l| lines.push(l.to_string())).unwrap()
+        });
+        let text = lines.join("\n");
+        // One question, one code to STS, every iteration signed.
+        assert_eq!(asked.lock().unwrap().len(), 1, "{text}");
+        assert!(asked.lock().unwrap()[0].contains("arn:aws:iam::1:mfa/parallel"));
+        assert_eq!(codes.lock().unwrap().clone(), ["123456"], "{text}");
+        assert_eq!(report.requests.len(), 6);
+        for r in &report.requests {
+            assert_eq!(r.status, Some(200), "{:?}\n{text}", r.error);
+            assert!(r.passed, "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
