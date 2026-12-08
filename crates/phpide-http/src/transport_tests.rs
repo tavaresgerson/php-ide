@@ -607,10 +607,7 @@ fn socks_proxies_with_local_and_remote_names() {
     .unwrap();
     let seen = socks5.seen();
     assert_eq!(seen[0], format!("SOCKS5 localhost:{port}"));
-    assert!(
-        seen[1] == format!("SOCKS5 127.0.0.1:{port}") || seen[1] == format!("SOCKS5 ::1:{port}"),
-        "{seen:?}"
-    );
+    assert!(seen[1] == format!("SOCKS5 127.0.0.1:{port}"), "{seen:?}");
     match send(
         &get(&url),
         &through(socks5.url("socks5", Some(("ana", "no")))),

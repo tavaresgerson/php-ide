@@ -500,12 +500,20 @@ pub(crate) fn socks(
             let literal = host.parse::<IpAddr>().ok();
             let address = match literal {
                 Some(ip) => Some(ip),
-                None if !remote_dns => Some(
-                    local_addresses(host, port, deadline, cancel)?
-                        .first()
-                        .map(SocketAddr::ip)
-                        .ok_or_else(|| Error::Dns(format!("{host}: no address")))?,
-                ),
+                // Resolved here: one address goes to the proxy, which
+                // cannot try the others. IPv4 first, as `localhost` may
+                // list `::1` first for a server that listens on 127.0.0.1.
+                None if !remote_dns => {
+                    let addresses = local_addresses(host, port, deadline, cancel)?;
+                    Some(
+                        addresses
+                            .iter()
+                            .find(|a| a.is_ipv4())
+                            .or(addresses.first())
+                            .map(SocketAddr::ip)
+                            .ok_or_else(|| Error::Dns(format!("{host}: no address")))?,
+                    )
+                }
                 None => None,
             };
             match address {
