@@ -1089,11 +1089,80 @@
   function pbkdf2Sync(password, salt, iterations, keylen, digest) {
     return Buffer.from(native.pbkdf2(algo(digest || "sha1"), toBinary(toBytes(password)), toBinary(toBytes(salt)), iterations >>> 0, keylen >>> 0));
   }
-  const webcrypto = {
-    getRandomValues,
-    randomUUID,
-    subtle: new Proxy({}, { get: (t, k) => (k === "then" ? undefined : unsupported("subtle." + String(k))) }),
+  // WebCrypto: digests, HMAC (raw and JWK keys) and PBKDF2 — what jose
+  // and friends need for HS256 tokens; the public-key algorithms reject.
+  class CryptoKey {
+    constructor(type, algorithm, extractable, usages, key) {
+      this.type = type;
+      this.algorithm = algorithm;
+      this.extractable = extractable;
+      this.usages = usages;
+      Object.defineProperty(this, "_key", { value: key });
+    }
+    get [Symbol.toStringTag]() { return "CryptoKey"; }
+  }
+  const subtleHash = (h) => {
+    const name = String((h && h.name) || h || "").toUpperCase();
+    const map = { "SHA-1": "sha1", "SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512" };
+    if (!map[name]) throw notSupported("Unrecognized hash " + name);
+    return { name, alg: map[name] };
   };
+  const algName = (a) => String((a && a.name) || a || "").toUpperCase();
+  function notSupported(message) {
+    const e = new Error(message + " (WebCrypto in the IDE's scripts: SHA digests, HMAC and PBKDF2)");
+    e.name = "NotSupportedError";
+    return e;
+  }
+  const buffer = (u8) => u8.slice().buffer;
+  const subtle = {
+    async digest(algorithm, data) {
+      return buffer(native.hash(subtleHash(algorithm).alg, toBinary(toBytes(data))));
+    },
+    async importKey(format, keyData, algorithm, extractable, usages) {
+      const name = algName(algorithm);
+      let raw;
+      if (format === "raw") raw = Uint8Array.from(toBytes(keyData));
+      else if (format === "jwk" && keyData && keyData.kty === "oct") raw = b64Decode(keyData.k || "");
+      else throw notSupported("Key format " + format + " for " + name);
+      if (name === "HMAC") {
+        const hash = subtleHash(algorithm.hash);
+        return new CryptoKey("secret", { name, hash: { name: hash.name }, length: raw.length * 8 }, !!extractable, usages || [], raw);
+      }
+      if (name === "PBKDF2") return new CryptoKey("secret", { name }, false, usages || [], raw);
+      throw notSupported("Algorithm " + name);
+    },
+    async exportKey(format, key) {
+      if (!key.extractable) throw new Error("key is not extractable");
+      if (format === "raw") return buffer(key._key);
+      if (format === "jwk") return { kty: "oct", k: b64Encode(key._key, true), alg: "HS" + subtleHash(key.algorithm.hash).name.slice(4), ext: true, key_ops: key.usages };
+      throw notSupported("Key format " + format);
+    },
+    async generateKey(algorithm, extractable, usages) {
+      const name = algName(algorithm);
+      if (name !== "HMAC") throw notSupported("Algorithm " + name);
+      const hash = subtleHash(algorithm.hash);
+      const bytes = native.random(algorithm.length ? algorithm.length / 8 : hash.alg === "sha384" || hash.alg === "sha512" ? 128 : 64);
+      return new CryptoKey("secret", { name, hash: { name: hash.name }, length: bytes.length * 8 }, !!extractable, usages || [], bytes);
+    },
+    async sign(algorithm, key, data) {
+      if (algName(algorithm) !== "HMAC" || algName(key.algorithm) !== "HMAC") throw notSupported("Algorithm " + algName(algorithm));
+      return buffer(native.hmac(subtleHash(key.algorithm.hash).alg, toBinary(key._key), toBinary(toBytes(data))));
+    },
+    async verify(algorithm, key, signature, data) {
+      const mac = new Uint8Array(await subtle.sign(algorithm, key, data));
+      const sig = toBytes(signature);
+      return mac.length === sig.length && timingSafeEqual(mac, sig);
+    },
+    async deriveBits(algorithm, key, length) {
+      if (algName(algorithm) !== "PBKDF2") throw notSupported("Algorithm " + algName(algorithm));
+      return buffer(native.pbkdf2(subtleHash(algorithm.hash).alg, toBinary(key._key), toBinary(toBytes(algorithm.salt)), algorithm.iterations >>> 0, length / 8));
+    },
+  };
+  for (const name of ["encrypt", "decrypt", "deriveKey", "wrapKey", "unwrapKey"]) {
+    subtle[name] = async () => { throw notSupported("crypto.subtle." + name); };
+  }
+  const webcrypto = { getRandomValues, randomUUID, subtle, CryptoKey };
+  if (typeof G.CryptoKey === "undefined") define("CryptoKey", CryptoKey);
   const crypto = {
     createHash: (alg) => new Hash(alg),
     createHmac: (alg, key) => new Hash(alg, toBytes(key)),
@@ -1982,6 +2051,8 @@
           res.rawHeaders = [];
           for (const [k, v] of r.headers) {
             const name = k.toLowerCase();
+            // The transport has decoded the body already.
+            if (name === "content-encoding" || name === "content-length") continue;
             res.rawHeaders.push(k, v);
             if (name === "set-cookie") (res.headers[name] = res.headers[name] || []).push(v);
             else res.headers[name] = res.headers[name] === undefined ? v : res.headers[name] + ", " + v;
@@ -2360,6 +2431,7 @@
   // used.
   const unavailable = (name) => new Proxy({}, {
     get(target, key) {
+      if (key in target) return target[key];
       if (key === "__esModule" || key === "then" || typeof key === "symbol") return undefined;
       return () => {
         throw new Error(name + "." + String(key) + " is not available in the IDE's scripts (they run in QuickJS, without Node.js)");
@@ -2394,7 +2466,16 @@
     async_hooks: () => ({ AsyncLocalStorage, AsyncResource: class AsyncResource { runInAsyncScope(fn, self, ...args) { return fn.apply(self, args); } }, createHook: () => ({ enable() { return this; }, disable() { return this; } }), executionAsyncId: () => 0 }),
     buffer: () => ({ Buffer, SlowBuffer: Buffer, kMaxLength, constants: { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: 0x3fffffe7 }, Blob, atob: G.atob, btoa: G.btoa, isUtf8: () => true, transcode: unavailable("buffer").transcode }),
     child_process: () => unavailable("child_process"),
+    cluster: () => Object.assign(unavailable("cluster"), { isMaster: true, isPrimary: true, isWorker: false }),
     constants: () => ({}),
+    dgram: () => unavailable("dgram"),
+    diagnostics_channel: () => ({ channel: () => ({ hasSubscribers: false, publish() {}, subscribe() {}, unsubscribe() {} }), hasSubscribers: () => false, subscribe() {}, unsubscribe() {} }),
+    domain: () => unavailable("domain"),
+    http2: () => Object.assign(unavailable("http2"), { constants: {} }),
+    inspector: () => unavailable("inspector"),
+    readline: () => unavailable("readline"),
+    repl: () => unavailable("repl"),
+    v8: () => unavailable("v8"),
     crypto: () => crypto,
     dns: () => unavailable("dns"),
     events: () => EventEmitter,

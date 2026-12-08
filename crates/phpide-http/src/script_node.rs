@@ -19,14 +19,21 @@ pub const BUILTINS: &[&str] = &[
     "async_hooks",
     "buffer",
     "child_process",
+    "cluster",
     "constants",
     "crypto",
+    "dgram",
+    "diagnostics_channel",
     "dns",
+    "domain",
     "events",
     "fs",
     "fs/promises",
     "http",
+    "http2",
     "https",
+    "inspector",
+    "module",
     "net",
     "os",
     "path",
@@ -35,6 +42,8 @@ pub const BUILTINS: &[&str] = &[
     "process",
     "punycode",
     "querystring",
+    "readline",
+    "repl",
     "stream",
     "stream/promises",
     "string_decoder",
@@ -45,6 +54,7 @@ pub const BUILTINS: &[&str] = &[
     "url",
     "util",
     "util/types",
+    "v8",
     "vm",
     "worker_threads",
     "zlib",
@@ -816,6 +826,166 @@ pub fn domain_to_ascii(domain: &str) -> String {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// The `v` regular expression flag
+
+/// QuickJS rejects a `-` outside a character class under the `v` flag
+/// (`/(-?\d+)/v`, as jsonpath-plus writes): regular expression literals
+/// with `v` whose classes use none of its own syntax (`--`, `&&`, nested
+/// classes, `\q{}`) mean the same with `u`, and are written so.
+pub fn fix_v_flag(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains('/') {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let b = source.as_bytes();
+    let mut edits: Vec<usize> = Vec::new();
+    let mut i = 0;
+    // Whether a `/` here starts a regular expression.
+    let mut regex_ok = true;
+    let mut templates: Vec<usize> = Vec::new();
+    let mut braces = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != c && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                regex_ok = false;
+                continue;
+            }
+            b'`' => {
+                (i, regex_ok) = template(b, i + 1, &mut templates, braces);
+                continue;
+            }
+            b'}' if templates.last() == Some(&braces) => {
+                templates.pop();
+                (i, regex_ok) = template(b, i + 1, &mut templates, braces);
+                continue;
+            }
+            b'/' if regex_ok => {
+                // A regular expression literal: its body, then its flags.
+                let start = i + 1;
+                let mut j = start;
+                let mut class = false;
+                let mut v_syntax = false;
+                while j < b.len() && b[j] != b'\n' {
+                    match b[j] {
+                        b'\\' => {
+                            if class && b.get(j + 1) == Some(&b'q') {
+                                v_syntax = true;
+                            }
+                            j += 2;
+                            continue;
+                        }
+                        b'[' if class => v_syntax = true,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        b'-' | b'&' if class && b.get(j + 1) == Some(&b[j]) => v_syntax = true,
+                        b'/' if !class => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let mut k = j + 1;
+                while k < b.len() && b[k].is_ascii_alphabetic() {
+                    if b[k] == b'v' && !v_syntax && !b[j + 1..k].contains(&b'u') {
+                        edits.push(k);
+                    }
+                    k += 1;
+                }
+                i = k;
+                regex_ok = false;
+                continue;
+            }
+            b'{' => {
+                braces += 1;
+                regex_ok = true;
+            }
+            b'}' => {
+                braces = braces.saturating_sub(1);
+                regex_ok = true;
+            }
+            b')' | b']' => regex_ok = false,
+            c if c.is_ascii_whitespace() => {}
+            c if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 => {
+                let start = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric()
+                        || b[i] == b'_'
+                        || b[i] == b'$'
+                        || b[i] >= 0x80)
+                {
+                    i += 1;
+                }
+                let word = &source[start..i];
+                regex_ok = matches!(
+                    word,
+                    "return"
+                        | "typeof"
+                        | "case"
+                        | "do"
+                        | "else"
+                        | "in"
+                        | "of"
+                        | "new"
+                        | "delete"
+                        | "void"
+                        | "throw"
+                        | "yield"
+                        | "await"
+                        | "instanceof"
+                );
+                continue;
+            }
+            _ => regex_ok = true,
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut out = source.as_bytes().to_vec();
+    for at in edits {
+        out[at] = b'u';
+    }
+    std::borrow::Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
+}
+
+/// Skips a template literal's text from `i`: past its closing backtick, or
+/// into a `${` (remembered at brace depth `braces`). Returns where it
+/// stopped and whether a regular expression may start there (in a `${`).
+fn template(b: &[u8], mut i: usize, templates: &mut Vec<usize>, braces: usize) -> (usize, bool) {
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'`' => return (i + 1, false),
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                templates.push(braces);
+                return (i + 2, true);
+            }
+            _ => i += 1,
+        }
+    }
+    (i, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,6 +1139,19 @@ mod tests {
         );
         assert!(hash("whirlpool", b"").is_err());
         assert_eq!(bytes("\u{0}\u{ff}a"), vec![0, 255, b'a']);
+    }
+
+    #[test]
+    fn v_flag_literals_become_u_when_they_mean_the_same() {
+        let src = r#"if (/^(-?\d*):(-?\d*)$/v.test(x)) a = b / c / v; const s = "/x/v"; // /y/v
+const t = `/${ /-/v.source }/v`; const k = /[\p{L}--[a-z]]/v; const g = /a-b/gv; return /-/v;"#;
+        let fixed = fix_v_flag(src);
+        assert_eq!(
+            fixed,
+            r#"if (/^(-?\d*):(-?\d*)$/u.test(x)) a = b / c / v; const s = "/x/v"; // /y/v
+const t = `/${ /-/u.source }/v`; const k = /[\p{L}--[a-z]]/v; const g = /a-b/gu; return /-/u;"#
+        );
+        assert!(matches!(fix_v_flag("a / b"), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

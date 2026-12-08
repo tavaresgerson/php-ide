@@ -195,6 +195,16 @@ pub fn run(input: &Value, timeout: Duration) -> Output {
 /// Runs a phase: the engine in a thread of its own, `host` answering its
 /// calls here.
 pub fn run_with(input: &Value, limits: &Limits, host: &dyn Host) -> Output {
+    let mut input = input.clone();
+    for list in ["scripts", "tests"] {
+        for s in input[list].as_array_mut().into_iter().flatten() {
+            if let Some(src) = s.get("src").and_then(Value::as_str) {
+                if let std::borrow::Cow::Owned(fixed) = node::fix_v_flag(src) {
+                    s["src"] = Value::String(fixed);
+                }
+            }
+        }
+    }
     let text = input.to_string();
     let sandbox = Sandbox {
         roots: input
@@ -314,6 +324,7 @@ fn natives<'js>(
                 options.strict = false;
                 options.filename = Some(filename);
                 // On the wrapper's line, so the lines are the file's.
+                let source = node::fix_v_flag(&source);
                 let wrapped = format!(
                     "(function (exports, require, module, __filename, __dirname) {{{source}\n}})"
                 );
@@ -643,6 +654,7 @@ impl Loader for NodeLoader {
                 make.call::<_, String>((kind, rest))?
             }
             _ => std::fs::read_to_string(name)
+                .map(|s| node::fix_v_flag(&s).into_owned())
                 .map_err(|e| throw(ctx, &node::io_error(&e, "open", name)))?,
         };
         Module::declare(ctx.clone(), name, source)
@@ -773,9 +785,13 @@ fn engine(
             }
         }
         if expired.load(Ordering::Relaxed) {
+            let limit = if timeout < Duration::from_secs(1) {
+                format!("{} ms", timeout.as_millis())
+            } else {
+                format!("{} s", timeout.as_secs())
+            };
             problem = Some(format!(
-                "Stopped after {} s: the script took too long",
-                timeout.as_secs()
+                "Stopped after {limit} (the collection's limit): the script took too long"
             ));
         }
         armed.store(false, Ordering::Relaxed);
@@ -1225,6 +1241,11 @@ mod tests {
             "import pad from 'left-pad';\nimport { join } from 'node:path';\nexport const padded = pad('7', 3, '0');\nexport const joined = join('a', 'b');\nexport default function hello(n) { return 'hi ' + n; }",
         );
         write(&root.join("lib/helpers.js"), "const _ = require('left-pad'); module.exports = { three: (s) => _(s, 3, '.'), dir: __dirname };");
+        // A package written with the `v` flag (QuickJS rejects its `-`).
+        write(
+            &nm.join("slice/index.js"),
+            "module.exports = (s) => { const m = /^(-?\\d*):(-?\\d*)$/v.exec(s); return m && [Number(m[1]), Number(m[2])]; };",
+        );
         write(&dir.path().join("outside.js"), "module.exports = 1;");
 
         let out = run(
@@ -1253,12 +1274,14 @@ mod tests {
                 });
                 test('resolve', () => expect(require.resolve('left-pad')).to.match(/pad\.js$/));
                 test('node: prefix', () => expect(require('node:path')).to.equal(require('path')));
+                test('v flag', () => expect(require('slice')('-1:3')).to.deep.equal([-1, 3]));
+                test('stubs load', () => expect(require('http2').constants).to.be.an('object'));
                 "#,
             ),
             TIMEOUT,
         );
         all_pass(&out);
-        assert_eq!(out.tests.len(), 15);
+        assert_eq!(out.tests.len(), 17);
     }
 
     #[test]
@@ -1280,6 +1303,16 @@ mod tests {
                 test('timingSafeEqual', () => { expect(crypto.timingSafeEqual(Buffer.from('ab'), Buffer.from('ab'))).to.be.true; expect(() => crypto.timingSafeEqual(Buffer.from('a'), Buffer.from('ab'))).to.throw(); });
                 test('pbkdf2', () => expect(crypto.pbkdf2Sync('password', 'salt', 2, 20, 'sha1').toString('hex')).to.equal('ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957'));
                 test('webcrypto', () => expect(globalThis.crypto.getRandomValues(new Uint8Array(4))).to.have.length(4));
+                test('subtle HMAC', async () => {
+                  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('Jefe'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+                  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('what do ya want for nothing?'));
+                  expect(Buffer.from(mac).toString('hex')).to.equal('5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843');
+                  expect(await crypto.subtle.verify('HMAC', key, mac, new TextEncoder().encode('what do ya want for nothing?'))).to.be.true;
+                  expect(key).to.be.instanceOf(CryptoKey);
+                  let rejected;
+                  try { await crypto.subtle.encrypt({ name: 'AES-GCM' }, key, new Uint8Array(1)); } catch (e) { rejected = e.name; }
+                  expect(rejected).to.equal('NotSupportedError');
+                });
                 test('Buffer', () => {
                   const b = Buffer.from('olá mundo');
                   expect(b.length).to.equal(10);
