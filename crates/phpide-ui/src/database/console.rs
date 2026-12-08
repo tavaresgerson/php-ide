@@ -253,7 +253,9 @@ pub(crate) struct SqlFiles {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GuardedClose {
     Tab(PathBuf),
-    Others(usize),
+    /// Close Others: the buffer id of the tab to keep (the transactions
+    /// end in the background; the tabs may move meanwhile).
+    Others(u64),
     All {
         keep_pinned: bool,
     },

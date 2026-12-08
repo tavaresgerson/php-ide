@@ -217,7 +217,8 @@ impl PhpIdeApp {
                     let _ = std::fs::create_dir(&path);
                 }
             }
-            app.pending_close = Some(PendingClose::Tab(active));
+            let id = app.ws.buffers.get(active).map(|b| b.id).unwrap_or_default();
+            app.pending_close = Some(PendingClose::Tab(id));
         }
         if let Ok(url) = std::env::var("PHPIDE_DB_URL") {
             app.db.connect_url_for_smoke(&url);

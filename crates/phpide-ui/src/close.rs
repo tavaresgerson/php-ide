@@ -37,12 +37,38 @@ impl SaveReport {
     }
 }
 
-pub fn targets(pending: &PendingClose, buffer_count: usize) -> Vec<usize> {
+/// Where the tab of a buffer is now.
+pub fn index_of(ws: &Workspace, id: u64) -> Option<usize> {
+    ws.buffers.iter().position(|b| b.id == id)
+}
+
+/// The tabs a close closes, as they are now.
+pub fn targets(pending: &PendingClose, ws: &Workspace) -> Vec<usize> {
+    let count = ws.buffers.len();
     match pending {
-        PendingClose::Tab(index) => vec![*index],
-        PendingClose::Others(keep) => (0..buffer_count).filter(|i| i != keep).collect(),
-        PendingClose::All { .. } | PendingClose::Home => (0..buffer_count).collect(),
-        PendingClose::Project(_) | PendingClose::Exit => (0..buffer_count).collect(),
+        PendingClose::Tab(id) => index_of(ws, *id).into_iter().collect(),
+        PendingClose::Others(keep) => (0..count).filter(|i| ws.buffers[*i].id != *keep).collect(),
+        PendingClose::All { .. } | PendingClose::Home => (0..count).collect(),
+        PendingClose::Project(_) | PendingClose::Exit => (0..count).collect(),
+    }
+}
+
+/// Closes the tabs of a pending close that ends with closing tabs (the
+/// tabs are found by buffer id: they may have moved since).
+pub fn close_tabs(ws: &mut Workspace, pending: &PendingClose) {
+    match pending {
+        PendingClose::Tab(id) => {
+            if let Some(index) = index_of(ws, *id) {
+                ws.close_tab(index);
+            }
+        }
+        PendingClose::Others(keep) => match index_of(ws, *keep) {
+            Some(index) => ws.close_other_tabs(index),
+            // The tab to keep was closed meanwhile: the others go all the same.
+            None => ws.close_all_tabs(true),
+        },
+        PendingClose::All { keep_pinned } => ws.close_all_tabs(*keep_pinned),
+        PendingClose::Home | PendingClose::Project(_) | PendingClose::Exit => {}
     }
 }
 
@@ -77,7 +103,7 @@ pub fn after_successful_save(
     pending: &PendingClose,
     report: &SaveReport,
 ) -> CloseAction {
-    let indices = targets(pending, ws.buffers.len());
+    let indices = targets(pending, ws);
     let still_dirty = indices
         .iter()
         .any(|i| ws.buffers.get(*i).map(|b| b.dirty).unwrap_or(true));
@@ -85,20 +111,8 @@ pub fn after_successful_save(
         return CloseAction::Blocked;
     }
     match pending {
-        PendingClose::Tab(index) => {
-            if *index >= ws.buffers.len() {
-                CloseAction::Blocked
-            } else {
-                ws.close_tab(*index);
-                CloseAction::Closed
-            }
-        }
-        PendingClose::Others(keep) => {
-            ws.close_other_tabs(*keep);
-            CloseAction::Closed
-        }
-        PendingClose::All { keep_pinned } => {
-            ws.close_all_tabs(*keep_pinned);
+        PendingClose::Tab(_) | PendingClose::Others(_) | PendingClose::All { .. } => {
+            close_tabs(ws, pending);
             CloseAction::Closed
         }
         PendingClose::Home => CloseAction::Home,
@@ -161,16 +175,16 @@ mod tests {
 
     #[test]
     fn every_close_flow_is_blocked_by_failed_save() {
-        let cases = [
-            PendingClose::Tab(1),
-            PendingClose::Others(0),
-            PendingClose::Project(PathBuf::from("/outro")),
-            PendingClose::Exit,
-        ];
-        for pending in cases {
+        for case in 0..4 {
             let (_dir, mut ws) = workspace();
+            let pending = match case {
+                0 => PendingClose::Tab(ws.buffers[1].id),
+                1 => PendingClose::Others(ws.buffers[0].id),
+                2 => PendingClose::Project(PathBuf::from("/outro")),
+                _ => PendingClose::Exit,
+            };
             let before = (ws.root.clone(), ws.buffers.len());
-            let indices = targets(&pending, ws.buffers.len());
+            let indices = targets(&pending, &ws);
             let action = after_successful_save(&mut ws, &pending, &report(&indices, Some(1)));
             assert_eq!(action, CloseAction::Blocked, "{pending:?}");
             assert_eq!(ws.root, before.0);
@@ -187,8 +201,9 @@ mod tests {
         for buffer in &mut ws.buffers {
             buffer.try_save().unwrap();
         }
+        let first = PendingClose::Tab(ws.buffers[0].id);
         assert_eq!(
-            after_successful_save(&mut ws, &PendingClose::Tab(0), &SaveReport::default()),
+            after_successful_save(&mut ws, &first, &SaveReport::default()),
             CloseAction::Closed
         );
         assert_eq!(ws.buffers.len(), 1);
@@ -212,17 +227,48 @@ mod tests {
         ws.buffers[1].try_save().ok();
         ws.buffers[0].dirty = true;
         ws.buffers[1].dirty = false;
-        let action = after_successful_save(&mut ws, &PendingClose::Others(0), &report(&[1], None));
+        let keep = PendingClose::Others(ws.buffers[0].id);
+        let action = after_successful_save(&mut ws, &keep, &report(&[1], None));
         assert_eq!(action, CloseAction::Closed);
         assert_eq!(ws.buffers.len(), 1);
         assert!(ws.buffers[0].dirty);
     }
 
+    /// The tabs are named by buffer id: a tab closed while the files were
+    /// saved (in the background) does not make another one close.
+    #[test]
+    fn tabs_closed_meanwhile_do_not_shift_the_close() {
+        let (dir, mut ws) = workspace();
+        ws.buffers[1].path = Some(dir.path().join("valid.php"));
+        for buffer in &mut ws.buffers {
+            buffer.try_save().unwrap();
+        }
+        let third = dir.path().join("third.php");
+        std::fs::write(&third, "<?php\n").unwrap();
+        ws.buffers.push(Buffer::open(&third).unwrap());
+        let (a, b, c) = (ws.buffers[0].id, ws.buffers[1].id, ws.buffers[2].id);
+        // Close the second tab; the first closes before the save ends.
+        let pending = PendingClose::Tab(b);
+        ws.close_tab(0);
+        assert_eq!(
+            after_successful_save(&mut ws, &pending, &SaveReport::default()),
+            CloseAction::Closed
+        );
+        let left: Vec<u64> = ws.buffers.iter().map(|b| b.id).collect();
+        assert_eq!(left, [c]);
+        // The tab itself closed meanwhile: nothing else closes.
+        assert_eq!(
+            after_successful_save(&mut ws, &PendingClose::Tab(a), &SaveReport::default()),
+            CloseAction::Closed
+        );
+        assert_eq!(ws.buffers.len(), 1);
+    }
+
     #[test]
     fn cancel_dismisses_every_pending_close_flow() {
         for pending in [
-            PendingClose::Tab(0),
-            PendingClose::Others(0),
+            PendingClose::Tab(1),
+            PendingClose::Others(1),
             PendingClose::Project(PathBuf::from("/outro")),
             PendingClose::Exit,
         ] {

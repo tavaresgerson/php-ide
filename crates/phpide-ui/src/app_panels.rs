@@ -390,7 +390,7 @@ impl PhpIdeApp {
         let Some(pending) = self.pending_close.clone() else {
             return;
         };
-        let indices = close::targets(&pending, self.ws.buffers.len());
+        let indices = close::targets(&pending, &self.ws);
         let dirty: Vec<usize> = indices
             .into_iter()
             .filter(|i| self.ws.buffers.get(*i).is_some_and(|b| b.dirty))
@@ -442,11 +442,9 @@ impl PhpIdeApp {
             return;
         };
         let (title, body) = match &pending {
-            PendingClose::Tab(i) => {
-                let name = self
-                    .ws
-                    .buffers
-                    .get(*i)
+            PendingClose::Tab(id) => {
+                let name = close::index_of(&self.ws, *id)
+                    .and_then(|i| self.ws.buffers.get(i))
                     .map(|b| b.name())
                     .unwrap_or_else(|| "aba".to_string());
                 (
@@ -506,14 +504,8 @@ impl PhpIdeApp {
             Some("save") => self.confirm_save_close(ctx),
             Some("discard") => {
                 match pending {
-                    PendingClose::Tab(i) => {
-                        self.ws.close_tab(i);
-                    }
-                    PendingClose::Others(keep) => {
-                        self.ws.close_other_tabs(keep);
-                    }
-                    PendingClose::All { keep_pinned } => {
-                        self.ws.close_all_tabs(keep_pinned);
+                    PendingClose::Tab(_) | PendingClose::Others(_) | PendingClose::All { .. } => {
+                        close::close_tabs(&mut self.ws, &pending);
                     }
                     PendingClose::Home => {
                         self.pending_close = None;
