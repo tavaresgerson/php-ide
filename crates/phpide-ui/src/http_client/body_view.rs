@@ -259,6 +259,7 @@ pub(crate) fn text_rows(
             let marks = super::highlight::Marks {
                 vars: None,
                 found: &found,
+                ..Default::default()
             };
             let job = super::highlight::job(text, language, marks, &colors);
             ui.add(

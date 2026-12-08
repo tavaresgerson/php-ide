@@ -1,0 +1,1490 @@
+{
+ "version": "16.15.0",
+ "schemas": {
+  "sdl": "\n\"\"\"The root\"\"\"\ntype Query {\n  user(id: ID!): User\n  \"Everyone\"\n  users(role: Role, filter: UserFilter, first: Int = 10): [User!]!\n  search(text: String!): [SearchResult!]!\n  node(id: ID!): Node\n}\ntype Mutation { createUser(input: NewUser!): User }\ninterface Node { id: ID! }\ntype User implements Node {\n  id: ID!\n  name: String\n  email: String @deprecated(reason: \"no\")\n  role: Role!\n  posts: [Post!]!\n}\ntype Post implements Node { id: ID! title: String }\nunion SearchResult = User | Post\nenum Role { ADMIN EDITOR VIEWER @deprecated }\ninput UserFilter { name: String, role: Role, active: Boolean! = true, tags: [String!] }\ninput NewUser { name: String! role: Role = VIEWER }\ndirective @cached(ttl: Int!) on FIELD | QUERY\n",
+  "rules": "\ntype Query {\n  dog(id: ID!): Dog\n  pets(kind: Kind, first: Int = 10, where: Where): [Pet!]!\n  pet(by: PetBy!): Pet\n  search(text: String!, opts: Opts): [Result!]!\n  echo(s: String, n: Int, f: Float, b: Boolean, l: [Int!], m: [[String]], k: Kind, id: ID): String\n}\ntype Mutation { add(input: NewDog!): Dog }\ntype Subscription { barked: Dog, meowed: Cat }\ninterface Pet { id: ID! name: String }\ntype Dog implements Pet {\n  id: ID!\n  name: String\n  nickname: String\n  barks: Boolean\n  owner: Human\n  friends(first: Int): [Pet]\n  size(unit: Unit = CM): Float\n}\ntype Cat implements Pet { id: ID! name: String meows: Boolean owner: Human size: Int }\ntype Human { name: String pets: [Pet] }\nunion Result = Dog | Cat | Human\nenum Kind { DOG CAT }\nenum Unit { CM INCH }\ninput Where { name: String, kind: Kind, tags: [String!], nested: Where, min: Int! = 0 }\ninput PetBy @oneOf { id: ID, name: String }\ninput NewDog { name: String!, kind: Kind = DOG, by: PetBy }\ninput Opts { limit: Int!, deep: Where }\ndirective @tag(name: String!) repeatable on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT | QUERY\ndirective @once on FIELD | QUERY | VARIABLE_DEFINITION | FRAGMENT_DEFINITION | FRAGMENT_SPREAD | INLINE_FRAGMENT\n"
+ },
+ "cases": [
+  {
+   "schema": "sdl",
+   "query": "{ users { id name } }",
+   "errors": []
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($r: Role = ADMIN) { users(role: $r) { id } }",
+   "errors": []
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users { nope } }",
+   "errors": [
+    [
+     "Cannot query field \"nope\" on type \"User\". Did you mean \"name\" or \"role\"?",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(nope: 1) { id } }",
+   "errors": [
+    [
+     "Unknown argument \"nope\" on field \"Query.users\". Did you mean \"role\"?",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ user { id } }",
+   "errors": [
+    [
+     "Field \"user\" argument \"id\" of type \"ID!\" is required, but it was not provided.",
+     1,
+     3
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(first: \"ten\", role: BOSS) { id } }",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: \"ten\"",
+     1,
+     16
+    ],
+    [
+     "Value \"BOSS\" does not exist in \"Role\" enum.",
+     1,
+     29
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(filter: { nope: 1, active: null }) { id } }",
+   "errors": [
+    [
+     "Field \"nope\" is not defined by type \"UserFilter\". Did you mean \"name\" or \"role\"?",
+     1,
+     19
+    ],
+    [
+     "Expected value of type \"Boolean!\", found null.",
+     1,
+     36
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "mutation { createUser(input: {}) { id } }",
+   "errors": [
+    [
+     "Field \"NewUser.name\" of required type \"String!\" was not provided.",
+     1,
+     30
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($x: Nope, $y: Int) { users(first: $z) { id } }",
+   "errors": [
+    [
+     "Unknown type \"Nope\". Did you mean \"Node\" or \"Role\"?",
+     1,
+     13
+    ],
+    [
+     "Variable \"$z\" is not defined by operation \"Q\".",
+     1,
+     43
+    ],
+    [
+     "Variable \"$x\" is never used in operation \"Q\".",
+     1,
+     9
+    ],
+    [
+     "Variable \"$y\" is never used in operation \"Q\".",
+     1,
+     19
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($id: String) { user(id: $id) { id } }",
+   "errors": [
+    [
+     "Variable \"$id\" of type \"String\" used in position expecting type \"ID!\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users @cached { id } }",
+   "errors": [
+    [
+     "Directive \"@cached\" argument \"ttl\" of type \"Int!\" is required, but it was not provided.",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query @include(if: true) { users @nope { id } }",
+   "errors": [
+    [
+     "Directive \"@include\" may not be used on QUERY.",
+     1,
+     7
+    ],
+    [
+     "Unknown directive \"@nope\".",
+     1,
+     34
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users { id { x } role } user(id: 1) }",
+   "errors": [
+    [
+     "Field \"id\" must not have a selection since type \"ID!\" has no subfields.",
+     1,
+     14
+    ],
+    [
+     "Field \"user\" of type \"User\" must have a selection of subfields. Did you mean \"user { ... }\"?",
+     1,
+     27
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users { ...Missing ...P } } fragment P on Post { id } fragment Q on User { id }",
+   "errors": [
+    [
+     "Unknown fragment \"Missing\".",
+     1,
+     14
+    ],
+    [
+     "Fragment \"P\" cannot be spread here as objects of type \"User\" can never be of type \"Post\".",
+     1,
+     22
+    ],
+    [
+     "Fragment \"Q\" is never used.",
+     1,
+     57
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($id: ID!) { node(id: $id) { ...F } } fragment F on Node { id ... on User { posts { id } } }",
+   "errors": []
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users { id }",
+   "errors": [
+    [
+     "Syntax Error: Expected Name, found <EOF>.",
+     1,
+     15
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(first: ) { id } }",
+   "errors": [
+    [
+     "Syntax Error: Unexpected \")\".",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(first: 99999999999, role: \"ADMIN\") { id } }",
+   "errors": [
+    [
+     "Int cannot represent non 32-bit signed integer value: 99999999999",
+     1,
+     16
+    ],
+    [
+     "Enum \"Role\" cannot represent non-enum value: \"ADMIN\". Did you mean the enum value \"ADMIN\"?",
+     1,
+     35
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users(filter: { active: 1, tags: [1, \"a\"] }) { id } }",
+   "errors": [
+    [
+     "Boolean cannot represent a non boolean value: 1",
+     1,
+     27
+    ],
+    [
+     "String cannot represent a non string value: 1",
+     1,
+     37
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ user(id: true) { id } }",
+   "errors": [
+    [
+     "ID cannot represent a non-string and non-integer value: true",
+     1,
+     12
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query A { users { id } } query A { users { id } }",
+   "errors": [
+    [
+     "There can be only one operation named \"A\".",
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ users { id } } query B { users { id } }",
+   "errors": [
+    [
+     "This anonymous operation must be the only defined operation.",
+     1,
+     1
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "{ search(text: \"a\") { ... on Post { title } ... on Nope { x } ... on Role { y } } }",
+   "errors": [
+    [
+     "Unknown type \"Nope\". Did you mean \"Node\" or \"Role\"?",
+     1,
+     52
+    ],
+    [
+     "Fragment cannot condition on non composite type \"Role\".",
+     1,
+     70
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($u: User) { users { id } }",
+   "errors": [
+    [
+     "Variable \"$u\" cannot be non-input type \"User\".",
+     1,
+     13
+    ],
+    [
+     "Variable \"$u\" is never used in operation \"Q\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($f: Boolean) { users @include(if: $f) { id } }",
+   "errors": [
+    [
+     "Variable \"$f\" of type \"Boolean\" used in position expecting type \"Boolean!\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "sdl",
+   "query": "query Q($n: Int) { users(filter: { active: true, tags: $n }) { id } }",
+   "errors": [
+    [
+     "Variable \"$n\" of type \"Int\" used in position expecting type \"[String!]\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { name } } type X { a: Int } schema { query: Query } extend type Dog { z: Int }",
+   "errors": [
+    [
+     "The \"X\" definition is not executable.",
+     1,
+     25
+    ],
+    [
+     "The schema definition is not executable.",
+     1,
+     43
+    ],
+    [
+     "The \"Dog\" definition is not executable.",
+     1,
+     67
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "subscription S { barked { name } meowed { name } }",
+   "errors": [
+    [
+     "Subscription \"S\" must select only one top level field.",
+     1,
+     34
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "subscription { __typename }",
+   "errors": [
+    [
+     "Anonymous Subscription must not select an introspection top level field.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "subscription S { ...F } fragment F on Subscription { barked { id } meowed { id } }",
+   "errors": [
+    [
+     "Subscription \"S\" must select only one top level field.",
+     1,
+     68
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "subscription S { barked { id } } subscription S { meowed { id } }",
+   "errors": [
+    [
+     "There can be only one operation named \"S\".",
+     1,
+     14
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...F } } fragment F on Dog { name } fragment F on Dog { id }",
+   "errors": [
+    [
+     "There can be only one fragment named \"F\".",
+     1,
+     34
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...A } } fragment A on Dog { ...B } fragment B on Dog { ...C } fragment C on Dog { ...A name }",
+   "errors": [
+    [
+     "Cannot spread fragment \"A\" within itself via \"B\", \"C\".",
+     1,
+     45
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...A } } fragment A on Dog { ...A name }",
+   "errors": [
+    [
+     "Cannot spread fragment \"A\" within itself.",
+     1,
+     45
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...A } } fragment A on Dog { friends { ... on Dog { ...B } } } fragment B on Dog { owner { pets { ... on Dog { ...A } } } }",
+   "errors": [
+    [
+     "Cannot spread fragment \"A\" within itself via \"B\".",
+     1,
+     68
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($a: Int, $a: Int, $b: Int) { echo(n: $a) }",
+   "errors": [
+    [
+     "There can be only one variable named \"$a\".",
+     1,
+     10
+    ],
+    [
+     "Variable \"$b\" is never used in operation \"Q\".",
+     1,
+     27
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(s: \"a\", s: \"b\", s: \"c\") }",
+   "errors": [
+    [
+     "There can be only one argument named \"s\".",
+     1,
+     8
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo @tag(name: \"a\", name: \"b\") }",
+   "errors": [
+    [
+     "There can be only one argument named \"name\".",
+     1,
+     13
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo @once @once @tag(name: \"a\") @tag(name: \"b\") }",
+   "errors": [
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     8
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query @once @once { echo }",
+   "errors": [
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($v: Int @once @once) { echo(n: $v) }",
+   "errors": [
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     17
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...F @once @once ... @once @once { name } } } fragment F on Dog @once @once { id }",
+   "errors": [
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     21
+    ],
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     37
+    ],
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     80
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets(where: { name: \"a\", name: \"b\", nested: { kind: DOG, kind: CAT } }) { id } }",
+   "errors": [
+    [
+     "There can be only one input field named \"name\".",
+     1,
+     17
+    ],
+    [
+     "There can be only one input field named \"kind\".",
+     1,
+     49
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { name: nickname name } }",
+   "errors": [
+    [
+     "Fields \"name\" conflict because \"nickname\" and \"name\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { friends(first: 1) { id } friends(first: 2) { id } } }",
+   "errors": [
+    [
+     "Fields \"friends\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { friends(first: 1) { id } friends(first: 1) { id } size(unit: CM) size(unit: INCH) } }",
+   "errors": [
+    [
+     "Fields \"size\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     66
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets { ... on Dog { size } ... on Cat { size } } }",
+   "errors": [
+    [
+     "Fields \"size\" conflict because they return conflicting types \"Float\" and \"Int\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     23
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets { ... on Dog { name } ... on Cat { name: meows } } }",
+   "errors": [
+    [
+     "Fields \"name\" conflict because they return conflicting types \"String\" and \"Boolean\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     23
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets { name ... on Dog { name: nickname } } }",
+   "errors": [
+    [
+     "Fields \"name\" conflict because \"name\" and \"nickname\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     10
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { owner { name } owner { name: pets { id } } } }",
+   "errors": [
+    [
+     "Fields \"owner\" conflict because subfields \"name\" conflict because \"name\" and \"pets\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...A ...B } } fragment A on Dog { x: name } fragment B on Dog { x: nickname }",
+   "errors": [
+    [
+     "Fields \"x\" conflict because \"name\" and \"nickname\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     50
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { x: name ...A } } fragment A on Dog { x: barks }",
+   "errors": [
+    [
+     "Fields \"x\" conflict because \"name\" and \"barks\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...A } } fragment A on Dog { x: name ...B } fragment B on Dog { x: nickname }",
+   "errors": [
+    [
+     "Fields \"x\" conflict because \"name\" and \"nickname\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     45
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets { ... on Dog { friends { name } } ... on Cat { friends: owner { name } } } }",
+   "errors": [
+    [
+     "Fields \"friends\" conflict because they return conflicting types \"[Pet]\" and \"Human\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     23
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { owner { pets { id } } owner { pets { id: name } } } }",
+   "errors": [
+    [
+     "Fields \"owner\" conflict because subfields \"pets\" conflict because subfields \"id\" conflict because \"id\" and \"name\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ a: dog(id: 1) { id } a: dog(id: 2) { id } a: pets { id } }",
+   "errors": [
+    [
+     "Fields \"a\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     3
+    ],
+    [
+     "Fields \"a\" conflict because \"dog\" and \"pets\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     3
+    ],
+    [
+     "Fields \"a\" conflict because \"dog\" and \"pets\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     24
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { x: name x: nickname x: barks } }",
+   "errors": [
+    [
+     "Fields \"x\" conflict because \"name\" and \"nickname\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ],
+    [
+     "Fields \"x\" conflict because \"name\" and \"barks\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     16
+    ],
+    [
+     "Fields \"x\" conflict because \"nickname\" and \"barks\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     24
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ... { x: name } ... { x: nickname } } }",
+   "errors": [
+    [
+     "Fields \"x\" conflict because \"name\" and \"nickname\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     22
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ search(text: \"a\") { ... on Dog { v: size } ... on Cat { v: size } ... on Human { v: name } } }",
+   "errors": [
+    [
+     "Fields \"v\" conflict because they return conflicting types \"Float\" and \"Int\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     36
+    ],
+    [
+     "Fields \"v\" conflict because they return conflicting types \"Float\" and \"String\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     36
+    ],
+    [
+     "Fields \"v\" conflict because they return conflicting types \"Int\" and \"String\". Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     59
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pet(by: { id: 1, name: \"a\" }) { id } }",
+   "errors": [
+    [
+     "OneOf Input Object \"PetBy\" must specify exactly one key.",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pet(by: { id: null }) { id } }",
+   "errors": [
+    [
+     "Field \"PetBy.id\" must be non-null.",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pet(by: {}) { id } }",
+   "errors": [
+    [
+     "OneOf Input Object \"PetBy\" must specify exactly one key.",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($i: ID) { pet(by: { id: $i }) { id } }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($i: ID!) { pet(by: { id: $i }) { id } }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "mutation { add(input: { name: \"a\", by: { id: 1, name: \"b\" } }) { id } }",
+   "errors": [
+    [
+     "OneOf Input Object \"PetBy\" must specify exactly one key.",
+     1,
+     40
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($a: Kind, $a: Int) @once @once { dog(id: $zz, id: 2) { name nickname: name bogus ...Missing } pets(kind: $a) { ... on Human { name } } } fragment Unused on Dog { name }",
+   "errors": [
+    [
+     "There can be only one variable named \"$a\".",
+     1,
+     10
+    ],
+    [
+     "The directive \"@once\" can only be used once at this location.",
+     1,
+     28
+    ],
+    [
+     "There can be only one argument named \"id\".",
+     1,
+     46
+    ],
+    [
+     "Cannot query field \"bogus\" on type \"Dog\". Did you mean \"barks\"?",
+     1,
+     84
+    ],
+    [
+     "Unknown fragment \"Missing\".",
+     1,
+     93
+    ],
+    [
+     "Fragment cannot be spread here as objects of type \"Pet\" can never be of type \"Human\".",
+     1,
+     120
+    ],
+    [
+     "Variable \"$zz\" is not defined by operation \"Q\".",
+     1,
+     50
+    ],
+    [
+     "Variable \"$a\" of type \"Int\" used in position expecting type \"Kind\".",
+     1,
+     19
+    ],
+    [
+     "Fragment \"Unused\" is never used.",
+     1,
+     146
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(l: [1, \"x\", null]) }",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: \"x\"",
+     1,
+     15
+    ],
+    [
+     "Expected value of type \"Int!\", found null.",
+     1,
+     20
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(l: 3.5) }",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: 3.5",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(m: [[\"a\"], [1]]) }",
+   "errors": [
+    [
+     "String cannot represent a non string value: 1",
+     1,
+     20
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(m: \"a\") }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(s: { a: 1 }) }",
+   "errors": [
+    [
+     "String cannot represent a non string value: {a: 1}",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets(where: [1]) { id } }",
+   "errors": [
+    [
+     "Expected value of type \"Where\", found [1].",
+     1,
+     15
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets(where: \"x\") { id } }",
+   "errors": [
+    [
+     "Expected value of type \"Where\", found \"x\".",
+     1,
+     15
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ pets(where: { nested: { tags: [1, { a: [1, 2] }] } }) { id } }",
+   "errors": [
+    [
+     "String cannot represent a non string value: 1",
+     1,
+     34
+    ],
+    [
+     "String cannot represent a non string value: {a: [1, 2]}",
+     1,
+     37
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(k: dog) }",
+   "errors": [
+    [
+     "Value \"dog\" does not exist in \"Kind\" enum. Did you mean the enum value \"DOG\"?",
+     1,
+     11
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(k: \"DOG\", f: \"1.5\", b: 0, id: 1.5, n: 1.0) }",
+   "errors": [
+    [
+     "Enum \"Kind\" cannot represent non-enum value: \"DOG\". Did you mean the enum value \"DOG\"?",
+     1,
+     11
+    ],
+    [
+     "Float cannot represent non numeric value: \"1.5\"",
+     1,
+     21
+    ],
+    [
+     "Boolean cannot represent a non boolean value: 0",
+     1,
+     31
+    ],
+    [
+     "ID cannot represent a non-string and non-integer value: 1.5",
+     1,
+     38
+    ],
+    [
+     "Int cannot represent non-integer value: 1.0",
+     1,
+     46
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(s: \"\"\"block\"\"\", n: -2147483648, f: 1e3) }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo @tag(nam: \"a\") }",
+   "errors": [
+    [
+     "Unknown argument \"nam\" on directive \"@tag\". Did you mean \"name\"?",
+     1,
+     13
+    ],
+    [
+     "Directive \"@tag\" argument \"name\" of type \"String!\" is required, but it was not provided.",
+     1,
+     8
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo @tag }",
+   "errors": [
+    [
+     "Directive \"@tag\" argument \"name\" of type \"String!\" is required, but it was not provided.",
+     1,
+     8
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(nope: 1, s: 1) @once(x: 1) }",
+   "errors": [
+    [
+     "Unknown argument \"nope\" on field \"Query.echo\".",
+     1,
+     8
+    ],
+    [
+     "String cannot represent a non string value: 1",
+     1,
+     20
+    ],
+    [
+     "Unknown argument \"x\" on directive \"@once\".",
+     1,
+     29
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($n: Int = 1) { dog(id: $n) { id } }",
+   "errors": [
+    [
+     "Variable \"$n\" of type \"Int\" used in position expecting type \"ID!\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($k: Kind, $m: Int) { pets(where: { kind: $k, min: $m }) { id } }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($l: [Int]) { echo(l: $l) }",
+   "errors": [
+    [
+     "Variable \"$l\" of type \"[Int]\" used in position expecting type \"[Int!]\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($l: [Int!]!, $m: [[String]!]) { echo(l: $l, m: $m) }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($s: String = null) { search(text: $s) { __typename } }",
+   "errors": [
+    [
+     "Variable \"$s\" of type \"String\" used in position expecting type \"String!\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($s: String = \"x\") { search(text: $s) { __typename } }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($f: Int) { dog(id: 1) { friends(first: $f) { id } size(unit: $u) } }",
+   "errors": [
+    [
+     "Variable \"$u\" is not defined by operation \"Q\".",
+     1,
+     70
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($w: Where) { pets(where: $w) { ...F } } fragment F on Pet { ... on Dog { friends(first: $w) { id } } }",
+   "errors": [
+    [
+     "Variable \"$w\" of type \"Where\" used in position expecting type \"Int\".",
+     1,
+     9
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($o: Opts = { limit: \"x\" }) { search(text: \"a\", opts: $o) { __typename } }",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: \"x\"",
+     1,
+     29
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($v: Dog, $k: [Kind!]! = [DOG, \"CAT\"]) { echo(k: $k) }",
+   "errors": [
+    [
+     "Variable \"$v\" cannot be non-input type \"Dog\".",
+     1,
+     13
+    ],
+    [
+     "Enum \"Kind\" cannot represent non-enum value: \"CAT\". Did you mean the enum value \"CAT\"?",
+     1,
+     39
+    ],
+    [
+     "Variable \"$v\" is never used in operation \"Q\".",
+     1,
+     9
+    ],
+    [
+     "Variable \"$k\" of type \"[Kind!]!\" used in position expecting type \"Kind\".",
+     1,
+     18
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "fragment F on Kind { x } { dog(id: 1) { ...F } }",
+   "errors": [
+    [
+     "Fragment \"F\" cannot condition on non composite type \"Kind\".",
+     1,
+     15
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ... on Kind { x } ... on Cat { meows } } }",
+   "errors": [
+    [
+     "Fragment cannot condition on non composite type \"Kind\".",
+     1,
+     23
+    ],
+    [
+     "Fragment cannot be spread here as objects of type \"Dog\" can never be of type \"Cat\".",
+     1,
+     34
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog(id: 1) { ...H } } fragment H on Human { name }",
+   "errors": [
+    [
+     "Fragment \"H\" cannot be spread here as objects of type \"Dog\" can never be of type \"Human\".",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ search(text: \"a\") { name ... on Pet { name } __typename } }",
+   "errors": [
+    [
+     "Cannot query field \"name\" on type \"Result\". Did you mean to use an inline fragment on \"Pet\", \"Cat\", \"Dog\", or \"Human\"?",
+     1,
+     23
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ __type(name: \"Dog\") { name } __schema { queryType { name } } }",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "{ dog { id } dog(id: 1) { id name { x } } }",
+   "errors": [
+    [
+     "Fields \"dog\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional.",
+     1,
+     3
+    ],
+    [
+     "Field \"dog\" argument \"id\" of type \"ID!\" is required, but it was not provided.",
+     1,
+     3
+    ],
+    [
+     "Field \"name\" must not have a selection since type \"String\" has no subfields.",
+     1,
+     35
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query A { echo } mutation A { add(input: { name: \"x\" }) { id } } subscription A { barked { id } }",
+   "errors": [
+    [
+     "There can be only one operation named \"A\".",
+     1,
+     7
+    ],
+    [
+     "There can be only one operation named \"A\".",
+     1,
+     7
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo } { echo }",
+   "errors": [
+    [
+     "This anonymous operation must be the only defined operation.",
+     1,
+     1
+    ],
+    [
+     "This anonymous operation must be the only defined operation.",
+     1,
+     10
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query { echo } fragment F on Dog { name } query Q { echo }",
+   "errors": [
+    [
+     "This anonymous operation must be the only defined operation.",
+     1,
+     1
+    ],
+    [
+     "Fragment \"F\" is never used.",
+     1,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{}",
+   "errors": [
+    "Variable \"$id\" of required type \"ID!\" was not provided."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": null}",
+   "errors": [
+    "Variable \"$id\" of non-null type \"ID!\" must not be null."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": 1.5, \"n\": 2147483648, \"k\": [\"DOG\", \"dog\", 3, null], \"w\": {\"name\": 1, \"nope\": true, \"nested\": {\"tags\": [1]}}, \"by\": {\"id\": \"1\", \"name\": \"x\"}}",
+   "errors": [
+    "Variable \"$id\" got invalid value 1.5; ID cannot represent value: 1.5",
+    "Variable \"$w\" got invalid value 1 at \"w.name\"; String cannot represent a non string value: 1",
+    "Variable \"$w\" got invalid value 1 at \"w.nested.tags[0]\"; String cannot represent a non string value: 1",
+    "Variable \"$w\" got invalid value { name: 1, nope: true, nested: { tags: [Array] } }; Field \"nope\" is not defined by type \"Where\". Did you mean \"name\"?",
+    "Variable \"$k\" got invalid value \"dog\" at \"k[1]\"; Value \"dog\" does not exist in \"Kind\" enum. Did you mean the enum value \"DOG\"?",
+    "Variable \"$k\" got invalid value 3 at \"k[2]\"; Enum \"Kind\" cannot represent non-string value: 3.",
+    "Variable \"$k\" got invalid value null at \"k[3]\"; Expected non-nullable type \"Kind!\" not to be null.",
+    "Variable \"$by\" got invalid value { id: \"1\", name: \"x\" }; Exactly one key must be specified for OneOf type \"PetBy\".",
+    "Variable \"$n\" got invalid value 2147483648; Int cannot represent non 32-bit signed integer value: 2147483648"
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": \"1\", \"w\": \"x\"}",
+   "errors": [
+    "Variable \"$w\" got invalid value \"x\"; Expected type \"Where\" to be an object."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": \"1\", \"by\": {\"id\": null}}",
+   "errors": [
+    "Variable \"$by\" got invalid value null at \"by.id\"; Field \"id\" must be non-null."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": \"1\", \"by\": {}}",
+   "errors": [
+    "Variable \"$by\" got invalid value {}; Exactly one key must be specified for OneOf type \"PetBy\"."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": \"1\", \"w\": {\"min\": null}}",
+   "errors": [
+    "Variable \"$w\" got invalid value null at \"w.min\"; Expected non-nullable type \"Int!\" not to be null."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": \"1\", \"k\": \"CAT\", \"n\": 1.0}",
+   "errors": []
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": 7, \"n\": \"3\", \"k\": \"CAT\", \"w\": {\"nested\": {\"nested\": {\"nested\": {\"tags\": \"a\", \"kind\": [\"DOG\"]}}}}}",
+   "errors": [
+    "Variable \"$w\" got invalid value [\"DOG\"] at \"w.nested.nested.nested.kind\"; Enum \"Kind\" cannot represent non-string value: [\"DOG\"].",
+    "Variable \"$n\" got invalid value \"3\"; Int cannot represent non-integer value: \"3\""
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": [1,2,3,4,5,6,7,8,9,10,11,12], \"w\": {\"nme\": 1}, \"k\": {\"a\": [1, [2, [3, [4]]]], \"b\": {\"c\": {\"d\": {}}}}}",
+   "errors": [
+    "Variable \"$id\" got invalid value [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ... 2 more items]; ID cannot represent value: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ... 2 more items]",
+    "Variable \"$w\" got invalid value { nme: 1 }; Field \"nme\" is not defined by type \"Where\". Did you mean \"name\"?",
+    "Variable \"$k\" got invalid value { a: [1, [Array]], b: { c: [Object] } }; Enum \"Kind\" cannot represent non-string value: { a: [1, [Array]], b: { c: [Object] } }."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID!, $w: Where, $k: [Kind!], $by: PetBy, $n: Int) { echo }",
+   "variables": "{\"id\": true, \"k\": [], \"by\": {\"name\": \"x\", \"id\": 1}, \"w\": {\"kind\": \"cat\", \"tags\": [\"a\", null]}}",
+   "errors": [
+    "Variable \"$id\" got invalid value true; ID cannot represent value: true",
+    "Variable \"$w\" got invalid value \"cat\" at \"w.kind\"; Value \"cat\" does not exist in \"Kind\" enum. Did you mean the enum value \"CAT\"?",
+    "Variable \"$w\" got invalid value null at \"w.tags[1]\"; Expected non-nullable type \"String!\" not to be null.",
+    "Variable \"$by\" got invalid value { name: \"x\", id: 1 }; Exactly one key must be specified for OneOf type \"PetBy\"."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($id: ID! = 1, $n: Int! = 3, $f: Float!, $s: String, $b: Boolean) { echo }",
+   "variables": "{\"f\": \"x\", \"s\": 1, \"b\": \"true\"}",
+   "errors": [
+    "Variable \"$f\" got invalid value \"x\"; Float cannot represent non numeric value: \"x\"",
+    "Variable \"$s\" got invalid value 1; String cannot represent a non string value: 1",
+    "Variable \"$b\" got invalid value \"true\"; Boolean cannot represent a non boolean value: \"true\""
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($d: Dog, $u: Nope, $l: [Int!]!) { echo }",
+   "variables": "{\"d\": {}, \"l\": [1, 2.5, \"3\"]}",
+   "errors": [
+    "Variable \"$d\" expected value of type \"Dog\" which cannot be used as an input type.",
+    "Variable \"$u\" expected value of type \"Nope\" which cannot be used as an input type.",
+    "Variable \"$l\" got invalid value 2.5 at \"l[1]\"; Int cannot represent non-integer value: 2.5",
+    "Variable \"$l\" got invalid value \"3\" at \"l[2]\"; Int cannot represent non-integer value: \"3\""
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "mutation M($i: NewDog!) { add(input: $i) { id } }",
+   "variables": "{\"i\": {\"kind\": \"DOG\", \"by\": {\"id\": \"1\", \"name\": null}}}",
+   "errors": [
+    "Variable \"$i\" got invalid value { kind: \"DOG\", by: { id: \"1\", name: null } }; Field \"name\" of required type \"String!\" was not provided.",
+    "Variable \"$i\" got invalid value { id: \"1\", name: null } at \"i.by\"; Exactly one key must be specified for OneOf type \"PetBy\"."
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($f: Float, $n: Int) { echo }",
+   "variables": "{\"f\": \"1e400\", \"n\": -2147483649}",
+   "errors": [
+    "Variable \"$f\" got invalid value \"1e400\"; Float cannot represent non numeric value: \"1e400\"",
+    "Variable \"$n\" got invalid value -2147483649; Int cannot represent non 32-bit signed integer value: -2147483649"
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q(\n  $a: Int\n  $b: Kind\n) {\n  dog(id: 1) {\n    # a comment\n    name: nickname\n    name\n  }\n  echo(n: $b)\n}",
+   "errors": [
+    [
+     "Fields \"name\" conflict because \"nickname\" and \"name\" are different fields. Use different aliases on the fields to fetch both if this was intentional.",
+     7,
+     5
+    ],
+    [
+     "Variable \"$a\" is never used in operation \"Q\".",
+     2,
+     3
+    ],
+    [
+     "Variable \"$b\" of type \"Kind\" used in position expecting type \"Int\".",
+     3,
+     3
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{ echo(s: \"çãé — ✓\", n: \"x\") }",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: \"x\"",
+     1,
+     25
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "{\n  echo(s: \"\"\"\n    a\n  \"\"\", n: \"x\", k: CAT)\n  pets { ...F }\n}\nfragment F on Pet {\n  ... on Cat { owner { name } }\n  ... on Dog { owner: friends { name } }\n}",
+   "errors": [
+    [
+     "Int cannot represent non-integer value: \"x\"",
+     4,
+     11
+    ],
+    [
+     "Fields \"owner\" conflict because they return conflicting types \"Human\" and \"[Pet]\". Use different aliases on the fields to fetch both if this was intentional.",
+     8,
+     16
+    ]
+   ]
+  },
+  {
+   "schema": "rules",
+   "query": "query Q($w: Where = { name: \"a\", nested: { min: null, x: 1 } }, $by: PetBy = { id: 1 }) { pets(where: $w) { id } pet(by: $by) { id } }",
+   "errors": [
+    [
+     "Expected value of type \"Int!\", found null.",
+     1,
+     49
+    ],
+    [
+     "Field \"x\" is not defined by type \"Where\".",
+     1,
+     55
+    ]
+   ]
+  }
+ ]
+}

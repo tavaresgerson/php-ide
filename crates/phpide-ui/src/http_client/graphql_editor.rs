@@ -5,8 +5,9 @@
 //! in the query; the operation's declared variables in the variables'
 //! JSON —, opened by typing or Ctrl+Space (↑↓ choose, Enter or Tab
 //! insert, Esc closes); and the query's problems against the schema
-//! (graphql-js's rules and messages) underlined, on hover and listed
-//! under it.
+//! (graphql-js's rules and messages, in its order), and the variables'
+//! against the types they are declared with (its `coerceVariableValues`),
+//! underlined, on hover and listed under each editor.
 
 use std::sync::Arc;
 
@@ -153,22 +154,81 @@ pub(crate) fn show(ui: &mut egui::Ui, text: &mut String, id: egui::Id, schema: O
     }
 }
 
-/// The variables' JSON editor: the declared variables complete.
+/// The problems of the variables' JSON against the types the query
+/// declares (graphql-js's `coerceVariableValues`), with a schema. Kept
+/// while the texts and the schema stay the same.
+pub(crate) fn variable_problems(
+    ctx: &egui::Context,
+    id: egui::Id,
+    query: &str,
+    json: &str,
+    schema: Option<&Schema>,
+) -> Arc<Vec<Diagnostic>> {
+    use std::hash::{Hash, Hasher};
+    let Some(schema) = schema else {
+        return Arc::default();
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (query, json).hash(&mut hasher);
+    (schema as *const Schema as usize).hash(&mut hasher);
+    let key = hasher.finish();
+    let cache_id = id.with("problems");
+    if let Some((k, found)) = ctx.data(|d| d.get_temp::<(u64, Arc<Vec<Diagnostic>>)>(cache_id)) {
+        if k == key {
+            return found;
+        }
+    }
+    let found = Arc::new(schema.validate_variables(query, json));
+    ctx.data_mut(|d| d.insert_temp(cache_id, (key, found.clone())));
+    found
+}
+
+/// The ranges `found` underlines in `text` (one character at least).
+fn ranges(text: &str, found: &[Diagnostic]) -> Vec<(usize, usize)> {
+    found
+        .iter()
+        .map(|d| {
+            let start = d.start.min(text.len());
+            let mut end = d.end.min(text.len()).max(start);
+            if end == start {
+                end = text[start..]
+                    .chars()
+                    .next()
+                    .map_or(start, |c| start + c.len_utf8());
+            }
+            (start, end)
+        })
+        .collect()
+}
+
+/// The variables' JSON editor: the declared variables complete, and
+/// with a schema, the values are checked against their types.
 pub(crate) fn show_variables(
     ui: &mut egui::Ui,
     text: &mut String,
     id: egui::Id,
     query: &str,
     vars: &phpide_http::vars::Vars,
+    schema: Option<&Schema>,
 ) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let colors = super::highlight::Palette::of(ui.ctx(), font);
-    let marks = super::highlight::Marks {
-        vars: Some(vars),
-        found: &[],
+    let found = variable_problems(ui.ctx(), id, query, text, schema);
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let current = variable_problems(ui.ctx(), id, query, buf.as_str(), schema);
+        let errors = ranges(buf.as_str(), &current);
+        let marks = super::highlight::Marks {
+            vars: Some(vars),
+            errors: &errors,
+            ..Default::default()
+        };
+        let language = super::highlight::Language::Json;
+        let mut job =
+            (*super::highlight::cached_job(ui.ctx(), buf.as_str(), language, marks, &colors))
+                .clone();
+        job.wrap.max_width = wrap;
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
     };
-    let mut layouter =
-        super::highlight::layouter(super::highlight::Language::Json, marks, &colors, true);
     let complete =
         |json: &str, at: usize| phpide_http::graphql::variables_completion(query, json, at);
     editor(
@@ -179,8 +239,11 @@ pub(crate) fn show_variables(
         "GraphQL variables",
         &complete,
         &mut layouter,
-        &[],
+        &found,
     );
+    if !found.is_empty() {
+        problem_list(ui, text, &found);
+    }
 }
 
 /// The problems under the query: line, column and message.

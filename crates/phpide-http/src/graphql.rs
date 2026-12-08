@@ -1,9 +1,10 @@
 //! GraphQL (20, L-31): the schema — read by introspection, or from a file
 //! of SDL or introspection JSON, as Bruno takes it —, a parser of queries
-//! and their validation against the schema (graphql-js's rules and
-//! messages: unknown fields, arguments, types, fragments and directives,
-//! literals of the wrong type, missing required arguments, undeclared
-//! and unused variables…), and completion at the cursor: fields with
+//! and their validation against the schema (graphql-js 16's
+//! `specifiedRules`, all 26, with its messages, in the order it reports
+//! them and where: tests/graphql_js.rs compares case by case), the
+//! variables' JSON against the declared types (its
+//! `coerceVariableValues`), and completion at the cursor: fields with
 //! their arguments and types, arguments, values (enums, booleans, input
 //! objects' fields), variables, directives, fragments and type
 //! conditions — and the declared variables in the variables' JSON.
@@ -68,6 +69,8 @@ pub struct Type {
     /// The object types of a union or an interface.
     pub possible_types: Vec<String>,
     pub interfaces: Vec<String>,
+    /// An input object marked `@oneOf`: exactly one field is given.
+    pub one_of: bool,
 }
 
 impl Type {
@@ -90,6 +93,8 @@ pub struct Directive {
     /// `QUERY`, `FIELD`, `FRAGMENT_SPREAD`, `INLINE_FRAGMENT`…
     pub locations: Vec<String>,
     pub args: Vec<InputValue>,
+    /// Can be used more than once at a location.
+    pub repeatable: bool,
 }
 
 /// A schema, as introspection or SDL gave it.
@@ -226,6 +231,7 @@ impl Schema {
                         .collect(),
                     possible_types: names("possibleTypes"),
                     interfaces: names("interfaces"),
+                    one_of: t["isOneOf"].as_bool().unwrap_or(false),
                 },
             );
         }
@@ -239,6 +245,7 @@ impl Schema {
                     .filter_map(|l| l.as_str().map(str::to_string))
                     .collect(),
                 args: list_of(&d["args"]).iter().map(input_value_json).collect(),
+                repeatable: d["isRepeatable"].as_bool().unwrap_or(false),
             })
             .collect();
         out.complete_builtins();
@@ -269,6 +276,7 @@ impl Schema {
                     description: "Included when true.".into(),
                     ..boolean("if")
                 }],
+                repeatable: false,
             },
             Directive {
                 name: "skip".into(),
@@ -278,6 +286,7 @@ impl Schema {
                     description: "Skipped when true.".into(),
                     ..boolean("if")
                 }],
+                repeatable: false,
             },
             Directive {
                 name: "deprecated".into(),
@@ -293,6 +302,7 @@ impl Schema {
                     default: Some("\"No longer supported\"".into()),
                     ..InputValue::default()
                 }],
+                repeatable: false,
             },
             Directive {
                 name: "specifiedBy".into(),
@@ -304,6 +314,14 @@ impl Schema {
                     type_name: "String".into(),
                     ..InputValue::default()
                 }],
+                repeatable: false,
+            },
+            Directive {
+                name: "oneOf".into(),
+                description: "Indicates exactly one field must be supplied and this field must not be `null`.".into(),
+                locations: vec!["INPUT_OBJECT".into()],
+                args: Vec::new(),
+                repeatable: false,
             },
         ];
         for d in builtins {
@@ -736,12 +754,21 @@ enum ValueKind {
     Variable(String),
     Int(String),
     Float(String),
-    Str(String),
+    /// The value, and whether it was a block string.
+    Str(String, bool),
     Bool(bool),
     Null,
     Enum(String),
     List(Vec<Val>),
-    Object(Vec<(String, usize, usize, Val)>),
+    Object(Vec<ObjField>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ObjField {
+    name: String,
+    start: usize,
+    end: usize,
+    value: Val,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -751,13 +778,63 @@ struct Val {
     end: usize,
 }
 
+/// graphql-js's `printString`.
+fn print_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// graphql-js's `printBlockString`.
+fn print_block_string(value: &str) -> String {
+    let escaped = value.replace("\"\"\"", "\\\"\"\"");
+    let lines: Vec<&str> = escaped.split(['\n', '\r']).collect();
+    let single = lines.len() == 1;
+    let force_leading = lines.len() > 1
+        && lines[1..]
+            .iter()
+            .all(|l| l.is_empty() || l.starts_with([' ', '\t']));
+    let trailing_triple = escaped.ends_with("\\\"\"\"");
+    let trailing_quote = value.ends_with('"') && !trailing_triple;
+    let trailing_slash = value.ends_with('\\');
+    let force_trailing = trailing_quote || trailing_slash;
+    let multiple =
+        !single || value.len() > 70 || force_trailing || force_leading || trailing_triple;
+    let skip_leading = single && value.starts_with([' ', '\t']);
+    let mut out = String::new();
+    if (multiple && !skip_leading) || force_leading {
+        out.push('\n');
+    }
+    out.push_str(&escaped);
+    if multiple || force_trailing {
+        out.push('\n');
+    }
+    format!("\"\"\"{out}\"\"\"")
+}
+
 impl Val {
     /// graphql-js's `print` of the value.
     fn print(&self) -> String {
         match &self.kind {
             ValueKind::Variable(n) => format!("${n}"),
             ValueKind::Int(n) | ValueKind::Float(n) | ValueKind::Enum(n) => n.clone(),
-            ValueKind::Str(s) => serde_json::to_string(s).unwrap_or_default(),
+            ValueKind::Str(s, false) => print_string(s),
+            ValueKind::Str(s, true) => print_block_string(s),
             ValueKind::Bool(b) => b.to_string(),
             ValueKind::Null => "null".into(),
             ValueKind::List(items) => format!(
@@ -765,10 +842,10 @@ impl Val {
                 items.iter().map(Val::print).collect::<Vec<_>>().join(", ")
             ),
             ValueKind::Object(fields) => format!(
-                "{{ {} }}",
+                "{{{}}}",
                 fields
                     .iter()
-                    .map(|(n, _, _, v)| format!("{n}: {}", v.print()))
+                    .map(|f| format!("{}: {}", f.name, f.value.print()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -793,78 +870,133 @@ struct DirectiveUse {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct SelSet {
+    /// Its `{`.
+    start: usize,
+    items: Vec<Selection>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FieldSel {
+    alias: Option<String>,
+    name: String,
+    /// The node: its alias, or its name.
+    start: usize,
+    name_start: usize,
+    name_end: usize,
+    args: Vec<Arg>,
+    directives: Vec<DirectiveUse>,
+    selection: Option<SelSet>,
+}
+
+impl FieldSel {
+    fn response_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Selection {
-    Field {
-        alias: Option<String>,
-        name: String,
-        start: usize,
-        end: usize,
-        args: Vec<Arg>,
-        directives: Vec<DirectiveUse>,
-        selection: Option<Vec<Selection>>,
-    },
+    Field(FieldSel),
     Spread {
         name: String,
+        /// The `...`.
         start: usize,
-        end: usize,
+        name_end: usize,
         directives: Vec<DirectiveUse>,
     },
     Inline {
+        start: usize,
         on: Option<(String, usize, usize)>,
         directives: Vec<DirectiveUse>,
-        selection: Vec<Selection>,
+        selection: SelSet,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct VarDef {
     name: String,
+    /// The `$`.
     start: usize,
     end: usize,
     ty: TypeRef,
     ty_start: usize,
     ty_end: usize,
+    /// The named type inside the type.
+    named_start: usize,
+    named_end: usize,
     default: Option<Val>,
+    directives: Vec<DirectiveUse>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Operation {
     kind: String,
-    name: Option<String>,
+    name: Option<(String, usize, usize)>,
+    /// Its keyword, or the `{` of the shorthand.
     start: usize,
-    end: usize,
     vars: Vec<VarDef>,
     directives: Vec<DirectiveUse>,
-    selection: Vec<Selection>,
+    selection: SelSet,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Fragment {
     name: String,
+    /// The `fragment` keyword.
     start: usize,
-    end: usize,
+    name_start: usize,
+    name_end: usize,
     on: (String, usize, usize),
     directives: Vec<DirectiveUse>,
-    selection: Vec<Selection>,
+    selection: SelSet,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Definition {
+    Operation(usize),
+    Fragment(usize),
+    /// A type system definition: its name as graphql-js says it
+    /// (`"User"`, `schema`), and where it starts.
+    Other(String, usize),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Document {
     operations: Vec<Operation>,
     fragments: Vec<Fragment>,
+    definitions: Vec<Definition>,
 }
 
 /// A parser in graphql-js's terms: the first syntax error ends it.
 struct Parser {
     toks: Vec<Token>,
     i: usize,
+    /// Where the block strings start.
+    blocks: Vec<usize>,
 }
 
 type Parsed<T> = Result<T, Diagnostic>;
 
+const SDL_KEYWORDS: [&str; 9] = [
+    "schema",
+    "scalar",
+    "type",
+    "interface",
+    "union",
+    "enum",
+    "input",
+    "directive",
+    "extend",
+];
+
 impl Parser {
     fn peek(&self) -> &Token {
         &self.toks[self.i.min(self.toks.len() - 1)]
+    }
+
+    fn peek_at(&self, k: usize) -> &Token {
+        &self.toks[(self.i + k).min(self.toks.len() - 1)]
     }
 
     fn bump(&mut self) -> Token {
@@ -932,25 +1064,59 @@ impl Parser {
         matches!(&self.peek().tok, Tok::Name(n) if n == word)
     }
 
+    fn expect_keyword(&mut self, word: &str) -> Parsed<()> {
+        if self.keyword(word) {
+            self.bump();
+            Ok(())
+        } else {
+            let t = self.peek();
+            Err(diag(
+                t.start,
+                t.end,
+                format!("Syntax Error: Expected \"{word}\", found {}.", t.describe()),
+            ))
+        }
+    }
+
     fn document(&mut self) -> Parsed<Document> {
         let mut doc = Document::default();
         if self.peek().tok == Tok::Eof {
             let t = self.peek();
-            return Err(diag(
-                t.start,
-                t.end,
-                "Syntax Error: Unexpected <EOF>.".to_string(),
-            ));
+            return Err(diag(t.start, t.end, "Syntax Error: Unexpected <EOF>."));
         }
         while self.peek().tok != Tok::Eof {
+            // A description: only before a type system definition.
+            let described = matches!(self.peek().tok, Tok::Str(_));
+            let keyword = if described {
+                self.peek_at(1)
+            } else {
+                self.peek()
+            };
+            let sdl = matches!(&keyword.tok, Tok::Name(n) if SDL_KEYWORDS.contains(&n.as_str()));
+            if sdl {
+                let start = self.peek().start;
+                let mut scratch = Schema::default();
+                let name = self.sdl_definition(&mut scratch)?;
+                doc.definitions.push(Definition::Other(name, start));
+                continue;
+            }
+            if described {
+                let t = self.peek();
+                return Err(diag(
+                    t.start,
+                    t.end,
+                    "Syntax Error: Unexpected description, descriptions are supported only on type definitions.",
+                ));
+            }
             if self.is('{') {
                 let start = self.peek().start;
                 let selection = self.selection_set()?;
+                doc.definitions
+                    .push(Definition::Operation(doc.operations.len()));
                 doc.operations.push(Operation {
                     kind: "query".into(),
                     name: None,
                     start,
-                    end: start + 1,
                     vars: Vec::new(),
                     directives: Vec::new(),
                     selection,
@@ -959,7 +1125,7 @@ impl Parser {
                 || self.keyword("mutation")
                 || self.keyword("subscription")
             {
-                let (kind, start, end) = self.name()?;
+                let (kind, start, _) = self.name()?;
                 let name = match self.peek().tok {
                     Tok::Name(_) => Some(self.name()?),
                     _ => None,
@@ -967,38 +1133,37 @@ impl Parser {
                 let vars = self.var_defs()?;
                 let directives = self.directives(false)?;
                 let selection = self.selection_set()?;
-                let (start, end) = name.as_ref().map_or((start, end), |n| (n.1, n.2));
+                doc.definitions
+                    .push(Definition::Operation(doc.operations.len()));
                 doc.operations.push(Operation {
                     kind,
-                    name: name.map(|n| n.0),
+                    name,
                     start,
-                    end,
                     vars,
                     directives,
                     selection,
                 });
             } else if self.keyword("fragment") {
-                self.bump();
-                let (name, start, end) = self.name()?;
+                let start = self.bump().start;
+                let (name, name_start, name_end) = self.name()?;
                 if name == "on" {
-                    return Err(diag(start, end, "Syntax Error: Unexpected Name \"on\"."));
-                }
-                if !self.keyword("on") {
-                    let t = self.peek();
                     return Err(diag(
-                        t.start,
-                        t.end,
-                        format!("Syntax Error: Expected \"on\", found {}.", t.describe()),
+                        name_start,
+                        name_end,
+                        "Syntax Error: Unexpected Name \"on\".",
                     ));
                 }
-                self.bump();
+                self.expect_keyword("on")?;
                 let on = self.name()?;
                 let directives = self.directives(false)?;
                 let selection = self.selection_set()?;
+                doc.definitions
+                    .push(Definition::Fragment(doc.fragments.len()));
                 doc.fragments.push(Fragment {
                     name,
                     start,
-                    end,
+                    name_start,
+                    name_end,
                     on,
                     directives,
                     selection,
@@ -1020,14 +1185,14 @@ impl Parser {
             let (name, _, end) = self.name()?;
             self.expect(':')?;
             let ty_start = self.peek().start;
-            let ty = self.type_ref()?;
+            let (ty, named_start, named_end) = self.type_ref_at()?;
             let ty_end = self.toks[self.i.saturating_sub(1)].end;
             let default = if self.eat('=') {
                 Some(self.value(true)?)
             } else {
                 None
             };
-            self.directives(true)?;
+            let directives = self.directives(true)?;
             vars.push(VarDef {
                 name,
                 start: dollar.start,
@@ -1035,7 +1200,10 @@ impl Parser {
                 ty,
                 ty_start,
                 ty_end,
+                named_start,
+                named_end,
                 default,
+                directives,
             });
             if self.eat(')') {
                 break;
@@ -1045,17 +1213,23 @@ impl Parser {
     }
 
     fn type_ref(&mut self) -> Parsed<TypeRef> {
-        let ty = if self.eat('[') {
-            let inner = self.type_ref()?;
+        Ok(self.type_ref_at()?.0)
+    }
+
+    /// A type and where its named type is.
+    fn type_ref_at(&mut self) -> Parsed<(TypeRef, usize, usize)> {
+        let (ty, s, e) = if self.eat('[') {
+            let (inner, s, e) = self.type_ref_at()?;
             self.expect(']')?;
-            TypeRef::List(Box::new(inner))
+            (TypeRef::List(Box::new(inner)), s, e)
         } else {
-            TypeRef::Named(self.name()?.0)
+            let (name, s, e) = self.name()?;
+            (TypeRef::Named(name), s, e)
         };
         Ok(if self.eat('!') {
-            TypeRef::NonNull(Box::new(ty))
+            (TypeRef::NonNull(Box::new(ty)), s, e)
         } else {
-            ty
+            (ty, s, e)
         })
     }
 
@@ -1132,7 +1306,12 @@ impl Parser {
                     let (name, start, end) = self.name()?;
                     self.expect(':')?;
                     let value = self.value(constant)?;
-                    fields.push((name, start, end, value));
+                    fields.push(ObjField {
+                        name,
+                        start,
+                        end,
+                        value,
+                    });
                 }
                 let close = self.bump();
                 return Ok(Val {
@@ -1143,7 +1322,7 @@ impl Parser {
             }
             Tok::Int(n) => ValueKind::Int(n.clone()),
             Tok::Float(n) => ValueKind::Float(n.clone()),
-            Tok::Str(s) => ValueKind::Str(s.clone()),
+            Tok::Str(s) => ValueKind::Str(s.clone(), self.is_block_string(&t)),
             Tok::Name(n) if n == "true" || n == "false" => ValueKind::Bool(n == "true"),
             Tok::Name(n) if n == "null" => ValueKind::Null,
             Tok::Name(n) => ValueKind::Enum(n.clone()),
@@ -1157,56 +1336,67 @@ impl Parser {
         })
     }
 
-    fn selection_set(&mut self) -> Parsed<Vec<Selection>> {
-        self.expect('{')?;
-        let mut out = Vec::new();
+    /// Strings record whether they were block strings by their length:
+    /// a block string token spans its `"""`.
+    fn is_block_string(&self, t: &Token) -> bool {
+        self.blocks.contains(&t.start)
+    }
+
+    fn selection_set(&mut self) -> Parsed<SelSet> {
+        let open = self.expect('{')?;
+        let mut items = Vec::new();
         loop {
-            out.push(self.selection()?);
+            items.push(self.selection()?);
             if self.eat('}') {
                 break;
             }
         }
-        Ok(out)
+        Ok(SelSet {
+            start: open.start,
+            items,
+        })
     }
 
     fn selection(&mut self) -> Parsed<Selection> {
         if self.peek().tok == Tok::Spread {
-            self.bump();
+            let start = self.bump().start;
             if self.keyword("on") {
                 self.bump();
                 let on = self.name()?;
                 let directives = self.directives(false)?;
                 let selection = self.selection_set()?;
                 return Ok(Selection::Inline {
+                    start,
                     on: Some(on),
                     directives,
                     selection,
                 });
             }
             if let Tok::Name(_) = self.peek().tok {
-                let (name, start, end) = self.name()?;
+                let (name, _, name_end) = self.name()?;
                 let directives = self.directives(false)?;
                 return Ok(Selection::Spread {
                     name,
                     start,
-                    end,
+                    name_end,
                     directives,
                 });
             }
             let directives = self.directives(false)?;
             let selection = self.selection_set()?;
             return Ok(Selection::Inline {
+                start,
                 on: None,
                 directives,
                 selection,
             });
         }
-        let (first, start, end) = self.name()?;
-        let (alias, name, start, end) = if self.eat(':') {
+        let (first, start, first_end) = self.name()?;
+        let (alias, name, name_start, name_end) = if self.eat(':') {
             let (name, s, e) = self.name()?;
             (Some(first), name, s, e)
         } else {
-            (None, first, start, end)
+            (None, first, start, first_end)
         };
         let args = self.arguments(false)?;
         let directives = self.directives(false)?;
@@ -1215,15 +1405,16 @@ impl Parser {
         } else {
             None
         };
-        Ok(Selection::Field {
+        Ok(Selection::Field(FieldSel {
             alias,
             name,
             start,
-            end,
+            name_start,
+            name_end,
             args,
             directives,
             selection,
-        })
+        }))
     }
 }
 
@@ -1232,7 +1423,12 @@ fn parse(query: &str) -> Parsed<Document> {
     if let Some(e) = error {
         return Err(e);
     }
-    Parser { toks, i: 0 }.document()
+    let blocks = toks
+        .iter()
+        .filter(|t| matches!(t.tok, Tok::Str(_)) && query[t.start..].starts_with("\"\"\""))
+        .map(|t| t.start)
+        .collect();
+    Parser { toks, i: 0, blocks }.document()
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,12 +1445,9 @@ impl Parser {
         }
     }
 
-    /// Directives on a definition; whether `@deprecated` is among them.
-    fn sdl_directives(&mut self) -> Parsed<bool> {
-        Ok(self
-            .directives(true)?
-            .iter()
-            .any(|d| d.name == "deprecated"))
+    /// The names of the directives on a definition.
+    fn sdl_directives(&mut self) -> Parsed<Vec<String>> {
+        Ok(self.directives(true)?.into_iter().map(|d| d.name).collect())
     }
 
     fn input_values(&mut self, close: char) -> Parsed<Vec<InputValue>> {
@@ -1302,7 +1495,7 @@ impl Parser {
             };
             self.expect(':')?;
             let ty = self.type_ref()?;
-            let deprecated = self.sdl_directives()?;
+            let deprecated = self.sdl_directives()?.iter().any(|d| d == "deprecated");
             out.push(Field {
                 name,
                 type_name: ty.name().to_string(),
@@ -1339,162 +1532,171 @@ impl Parser {
     fn sdl(&mut self) -> Parsed<Schema> {
         let mut schema = Schema::default();
         while self.peek().tok != Tok::Eof {
-            let description = self.description();
-            let extend = if self.keyword("extend") {
-                self.bump();
-                true
-            } else {
-                false
-            };
-            let (word, start, end) = self.name()?;
-            match word.as_str() {
-                "schema" => {
-                    self.sdl_directives()?;
-                    if self.eat('{') {
-                        while !self.eat('}') {
-                            let (kind, _, _) = self.name()?;
-                            self.expect(':')?;
-                            let (ty, _, _) = self.name()?;
-                            match kind.as_str() {
-                                "query" => schema.query = Some(ty),
-                                "mutation" => schema.mutation = Some(ty),
-                                "subscription" => schema.subscription = Some(ty),
-                                _ => {}
-                            }
+            self.sdl_definition(&mut schema)?;
+        }
+        Ok(schema)
+    }
+
+    /// One type system definition into `schema`; its name as graphql-js
+    /// names it in "is not executable" (`"User"`, `schema`).
+    fn sdl_definition(&mut self, schema: &mut Schema) -> Parsed<String> {
+        let description = self.description();
+        let extend = if self.keyword("extend") {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let (word, start, end) = self.name()?;
+        let named = |name: &str| format!("\"{name}\"");
+        Ok(match word.as_str() {
+            "schema" => {
+                self.sdl_directives()?;
+                if self.eat('{') {
+                    while !self.eat('}') {
+                        let (kind, _, _) = self.name()?;
+                        self.expect(':')?;
+                        let (ty, _, _) = self.name()?;
+                        match kind.as_str() {
+                            "query" => schema.query = Some(ty),
+                            "mutation" => schema.mutation = Some(ty),
+                            "subscription" => schema.subscription = Some(ty),
+                            _ => {}
                         }
                     }
                 }
-                "scalar" => {
-                    let (name, _, _) = self.name()?;
-                    self.sdl_directives()?;
-                    let t = schema.types.entry(name).or_default();
-                    t.kind = "SCALAR".into();
-                    if !extend {
-                        t.description = description;
-                    }
+                "schema".to_string()
+            }
+            "scalar" => {
+                let (name, _, _) = self.name()?;
+                self.sdl_directives()?;
+                let t = schema.types.entry(name.clone()).or_default();
+                t.kind = "SCALAR".into();
+                if !extend {
+                    t.description = description;
                 }
-                "type" | "interface" => {
-                    let (name, _, _) = self.name()?;
-                    let interfaces = self.implements()?;
-                    self.sdl_directives()?;
-                    let fields = self.sdl_fields()?;
-                    let t = schema.types.entry(name).or_default();
-                    t.kind = if word == "type" {
-                        "OBJECT"
-                    } else {
-                        "INTERFACE"
-                    }
-                    .into();
-                    if !extend {
-                        t.description = description;
-                    }
-                    t.interfaces.extend(interfaces);
-                    t.fields.extend(fields);
+                named(&name)
+            }
+            "type" | "interface" => {
+                let (name, _, _) = self.name()?;
+                let interfaces = self.implements()?;
+                self.sdl_directives()?;
+                let fields = self.sdl_fields()?;
+                let t = schema.types.entry(name.clone()).or_default();
+                t.kind = if word == "type" {
+                    "OBJECT"
+                } else {
+                    "INTERFACE"
                 }
-                "union" => {
-                    let (name, _, _) = self.name()?;
-                    self.sdl_directives()?;
-                    let mut members = Vec::new();
-                    if self.eat('=') {
-                        self.eat('|');
-                        loop {
-                            members.push(self.name()?.0);
-                            if !self.eat('|') {
-                                break;
-                            }
-                        }
-                    }
-                    let t = schema.types.entry(name).or_default();
-                    t.kind = "UNION".into();
-                    if !extend {
-                        t.description = description;
-                    }
-                    t.possible_types.extend(members);
+                .into();
+                if !extend {
+                    t.description = description;
                 }
-                "enum" => {
-                    let (name, _, _) = self.name()?;
-                    self.sdl_directives()?;
-                    let mut values = Vec::new();
-                    if self.eat('{') {
-                        while !self.eat('}') {
-                            let description = self.description();
-                            let (value, _, _) = self.name()?;
-                            let deprecated = self.sdl_directives()?;
-                            values.push(EnumValue {
-                                name: value,
-                                description,
-                                deprecated,
-                            });
-                        }
-                    }
-                    let t = schema.types.entry(name).or_default();
-                    t.kind = "ENUM".into();
-                    if !extend {
-                        t.description = description;
-                    }
-                    t.enum_values.extend(values);
-                }
-                "input" => {
-                    let (name, _, _) = self.name()?;
-                    self.sdl_directives()?;
-                    let fields = if self.eat('{') {
-                        self.input_values('}')?
-                    } else {
-                        Vec::new()
-                    };
-                    let t = schema.types.entry(name).or_default();
-                    t.kind = "INPUT_OBJECT".into();
-                    if !extend {
-                        t.description = description;
-                    }
-                    t.input_fields.extend(fields);
-                }
-                "directive" => {
-                    self.expect('@')?;
-                    let (name, _, _) = self.name()?;
-                    let args = if self.eat('(') {
-                        self.input_values(')')?
-                    } else {
-                        Vec::new()
-                    };
-                    if self.keyword("repeatable") {
-                        self.bump();
-                    }
-                    if !self.keyword("on") {
-                        let t = self.peek();
-                        return Err(diag(
-                            t.start,
-                            t.end,
-                            format!("Syntax Error: Expected \"on\", found {}.", t.describe()),
-                        ));
-                    }
-                    self.bump();
+                t.interfaces.extend(interfaces);
+                t.fields.extend(fields);
+                named(&name)
+            }
+            "union" => {
+                let (name, _, _) = self.name()?;
+                self.sdl_directives()?;
+                let mut members = Vec::new();
+                if self.eat('=') {
                     self.eat('|');
-                    let mut locations = Vec::new();
                     loop {
-                        locations.push(self.name()?.0);
+                        members.push(self.name()?.0);
                         if !self.eat('|') {
                             break;
                         }
                     }
-                    schema.directives.retain(|d| d.name != name);
-                    schema.directives.push(Directive {
-                        name,
-                        description,
-                        locations,
-                        args,
-                    });
                 }
-                _ => {
-                    return Err(diag(
-                        start,
-                        end,
-                        format!("Syntax Error: Unexpected Name \"{word}\"."),
-                    ))
+                let t = schema.types.entry(name.clone()).or_default();
+                t.kind = "UNION".into();
+                if !extend {
+                    t.description = description;
                 }
+                t.possible_types.extend(members);
+                named(&name)
             }
-        }
-        Ok(schema)
+            "enum" => {
+                let (name, _, _) = self.name()?;
+                self.sdl_directives()?;
+                let mut values = Vec::new();
+                if self.eat('{') {
+                    while !self.eat('}') {
+                        let description = self.description();
+                        let (value, _, _) = self.name()?;
+                        let deprecated = self.sdl_directives()?.iter().any(|d| d == "deprecated");
+                        values.push(EnumValue {
+                            name: value,
+                            description,
+                            deprecated,
+                        });
+                    }
+                }
+                let t = schema.types.entry(name.clone()).or_default();
+                t.kind = "ENUM".into();
+                if !extend {
+                    t.description = description;
+                }
+                t.enum_values.extend(values);
+                named(&name)
+            }
+            "input" => {
+                let (name, _, _) = self.name()?;
+                let one_of = self.sdl_directives()?.iter().any(|d| d == "oneOf");
+                let fields = if self.eat('{') {
+                    self.input_values('}')?
+                } else {
+                    Vec::new()
+                };
+                let t = schema.types.entry(name.clone()).or_default();
+                t.kind = "INPUT_OBJECT".into();
+                t.one_of |= one_of;
+                if !extend {
+                    t.description = description;
+                }
+                t.input_fields.extend(fields);
+                named(&name)
+            }
+            "directive" => {
+                self.expect('@')?;
+                let (name, _, _) = self.name()?;
+                let args = if self.eat('(') {
+                    self.input_values(')')?
+                } else {
+                    Vec::new()
+                };
+                let repeatable = self.keyword("repeatable");
+                if repeatable {
+                    self.bump();
+                }
+                self.expect_keyword("on")?;
+                self.eat('|');
+                let mut locations = Vec::new();
+                loop {
+                    locations.push(self.name()?.0);
+                    if !self.eat('|') {
+                        break;
+                    }
+                }
+                schema.directives.retain(|d| d.name != name);
+                schema.directives.push(Directive {
+                    name: name.clone(),
+                    description,
+                    locations,
+                    args,
+                    repeatable,
+                });
+                named(&name)
+            }
+            _ => {
+                return Err(diag(
+                    start,
+                    end,
+                    format!("Syntax Error: Unexpected Name \"{word}\"."),
+                ))
+            }
+        })
     }
 }
 
@@ -1509,7 +1711,13 @@ impl Schema {
         if let Some(e) = error {
             return Err(at(e));
         }
-        let mut schema = Parser { toks, i: 0 }.sdl().map_err(at)?;
+        let mut schema = Parser {
+            toks,
+            i: 0,
+            blocks: Vec::new(),
+        }
+        .sdl()
+        .map_err(at)?;
         if schema.types.is_empty() {
             return Err("The file has no GraphQL types".into());
         }
@@ -1648,20 +1856,18 @@ impl Schema {
     }
 }
 
-/// A variable used where a value of `expected` goes.
+/// A variable used where a value of `ty` goes (graphql-js's
+/// `getVariableUsages`, with what `TypeInfo` knows there).
 struct Usage {
     name: String,
     start: usize,
     end: usize,
-    expected: Option<TypeRef>,
-    /// The argument there has a default.
-    location_default: bool,
-}
-
-struct Validator<'a> {
-    schema: &'a Schema,
-    doc: &'a Document,
-    out: Vec<Diagnostic>,
+    ty: Option<TypeRef>,
+    /// The argument or input field there has a default.
+    default: bool,
+    /// The type of the list or input object the variable is in
+    /// (`getParentInputType`: wrapped as it is there).
+    parent: Option<TypeRef>,
 }
 
 fn type_of(input: &InputValue) -> TypeRef {
@@ -1680,197 +1886,206 @@ fn subtype(var: &TypeRef, location: &TypeRef) -> bool {
     }
 }
 
-impl Validator<'_> {
+/// A field as `OverlappingFieldsCanBeMerged` collects it.
+#[derive(Clone)]
+struct FieldDetail<'a> {
+    parent: Option<String>,
+    node: &'a FieldSel,
+    def: Option<Field>,
+}
+
+/// The fields of a selection set by response name, and the fragments it
+/// spreads.
+struct Collected<'a> {
+    key: (Option<String>, usize),
+    grouped: Vec<(String, Vec<FieldDetail<'a>>)>,
+    fragments: Vec<String>,
+}
+
+struct Conflict<'a> {
+    response: String,
+    reason: String,
+    fields1: Vec<&'a FieldSel>,
+    fields2: Vec<&'a FieldSel>,
+}
+
+/// graphql-js's `validate` with its `specifiedRules`: one walk of the
+/// document, the rules in their order at each node (entering, then
+/// leaving), so the problems come in the order graphql-js reports them.
+struct Validator<'a> {
+    schema: &'a Schema,
+    doc: &'a Document,
+    out: Vec<Diagnostic>,
+    operation_names: HashMap<String, (usize, usize)>,
+    fragment_names: HashMap<String, (usize, usize)>,
+    anonymous: usize,
+    cycles_visited: BTreeSet<String>,
+    spread_path: Vec<(String, usize, usize)>,
+    spread_index: HashMap<String, usize>,
+    compared_pairs: HashMap<(String, String), bool>,
+    collected: HashMap<(Option<String>, usize), std::rc::Rc<Collected<'a>>>,
+    compared_fragments: HashMap<((Option<String>, usize), String), bool>,
+}
+
+impl<'a> Validator<'a> {
     fn push(&mut self, start: usize, end: usize, message: String) {
         self.out.push(diag(start, end, message));
     }
 
-    fn run(&mut self) {
-        let schema = self.schema;
+    fn fragment(&self, name: &str) -> Option<&'a Fragment> {
         let doc = self.doc;
-        // Operations' names, the anonymous one alone.
-        let mut seen = BTreeSet::new();
-        for op in &doc.operations {
-            match &op.name {
-                Some(name) if !seen.insert(name.clone()) => self.push(
-                    op.start,
-                    op.end,
-                    format!("There can be only one operation named \"{name}\"."),
+        doc.fragments.iter().find(|f| f.name == name)
+    }
+
+    /// The type of a type condition, when the schema has it.
+    fn known(&self, name: &str) -> Option<&'a Type> {
+        let schema = self.schema;
+        schema.get(name)
+    }
+
+    /// The type `TypeInfo` gives a value position: known, and an input
+    /// type.
+    fn input(&self, ty: Option<TypeRef>) -> Option<TypeRef> {
+        ty.filter(|t| self.known(t.name()).is_some_and(Type::is_input))
+    }
+
+    fn is_leaf(&self, name: &str) -> bool {
+        self.known(name)
+            .is_some_and(|t| matches!(t.kind.as_str(), "SCALAR" | "ENUM"))
+    }
+
+    fn is_object(&self, name: Option<&str>) -> bool {
+        name.and_then(|n| self.known(n))
+            .is_some_and(|t| t.kind == "OBJECT")
+    }
+
+    fn unknown_type(&mut self, name: &str, start: usize, end: usize) {
+        let schema = self.schema;
+        if schema.get(name).is_none() {
+            self.push(
+                start,
+                end,
+                format!(
+                    "Unknown type \"{name}\".{}",
+                    did_you_mean(None, &suggestion_list(name, &schema.type_names()))
                 ),
-                None if doc.operations.len() > 1 => self.push(
-                    op.start,
-                    op.end,
-                    "This anonymous operation must be the only defined operation.".into(),
-                ),
-                _ => {}
-            }
+            );
         }
-        // Fragments: their types, and that something spreads them.
-        let mut spread: BTreeSet<String> = BTreeSet::new();
-        for op in &doc.operations {
-            self.spreads(&op.selection, &mut spread);
-        }
-        let mut seen = BTreeSet::new();
-        for f in &doc.fragments {
-            if !seen.insert(f.name.clone()) {
+    }
+
+    fn run(&mut self) {
+        let doc = self.doc;
+        // Document, entering: ExecutableDefinitions, LoneAnonymousOperation.
+        for def in &doc.definitions {
+            if let Definition::Other(name, start) = def {
                 self.push(
-                    f.start,
-                    f.end,
-                    format!("There can be only one fragment named \"{}\".", f.name),
+                    *start,
+                    *start + 1,
+                    format!("The {name} definition is not executable."),
                 );
             }
-            if !spread.contains(&f.name) {
+        }
+        self.anonymous = doc.operations.len();
+        for def in &doc.definitions {
+            match def {
+                Definition::Operation(i) => self.operation(&doc.operations[*i]),
+                Definition::Fragment(i) => self.fragment_definition(&doc.fragments[*i]),
+                Definition::Other(..) => {}
+            }
+        }
+        // Leaving: NoUnusedFragments.
+        let mut used = BTreeSet::new();
+        for op in &doc.operations {
+            for f in self.recursive_fragments(&op.selection) {
+                used.insert(f.name.clone());
+            }
+        }
+        for f in &doc.fragments {
+            if !used.contains(&f.name) {
                 self.push(
                     f.start,
-                    f.end,
+                    f.name_end,
                     format!("Fragment \"{}\" is never used.", f.name),
                 );
             }
-            let (on, s, e) = &f.on;
-            match schema.get(on) {
-                None => self.push(
-                    *s,
-                    *e,
-                    format!(
-                        "Unknown type \"{on}\".{}",
-                        did_you_mean(None, &suggestion_list(on, &schema.type_names()))
-                    ),
-                ),
-                Some(t) if !t.is_composite() => self.push(
-                    *s,
-                    *e,
-                    format!(
-                        "Fragment \"{}\" cannot condition on non composite type \"{on}\".",
-                        f.name
-                    ),
-                ),
-                Some(_) => {
-                    self.directives(&f.directives, "FRAGMENT_DEFINITION", true, &mut Vec::new());
-                    let mut usages = Vec::new();
-                    self.selection(on, &f.selection, true, &mut usages, &mut BTreeSet::new());
-                }
-            }
-        }
-        for op in &doc.operations {
-            self.operation(op);
-        }
-        self.out.sort_by_key(|d| (d.start, d.end));
-        self.out.dedup();
-    }
-
-    /// The fragments `selection` spreads, and theirs.
-    fn spreads(&self, selection: &[Selection], out: &mut BTreeSet<String>) {
-        let doc = self.doc;
-        for s in selection {
-            match s {
-                Selection::Field {
-                    selection: Some(inner),
-                    ..
-                } => self.spreads(inner, out),
-                Selection::Field { .. } => {}
-                Selection::Inline { selection, .. } => self.spreads(selection, out),
-                Selection::Spread { name, .. } => {
-                    if out.insert(name.clone()) {
-                        if let Some(f) = doc.fragments.iter().find(|f| &f.name == name) {
-                            self.spreads(&f.selection, out);
-                        }
-                    }
-                }
-            }
         }
     }
 
-    fn operation(&mut self, op: &Operation) {
+    fn operation(&mut self, op: &'a Operation) {
         let schema = self.schema;
-        let location = op.kind.to_uppercase();
-        let root = schema.root(&op.kind).map(str::to_string);
-        let mut usages = Vec::new();
-        let mut names = BTreeSet::new();
+        let location = match op.kind.as_str() {
+            "mutation" => "MUTATION",
+            "subscription" => "SUBSCRIPTION",
+            _ => "QUERY",
+        };
+        // Entering.
+        if let Some((name, s, e)) = &op.name {
+            match self.operation_names.get(name) {
+                Some(&(fs, fe)) => self.push(
+                    fs,
+                    fe,
+                    format!("There can be only one operation named \"{name}\"."),
+                ),
+                None => {
+                    self.operation_names.insert(name.clone(), (*s, *e));
+                }
+            }
+        }
+        if op.name.is_none() && self.anonymous > 1 {
+            self.push(
+                op.start,
+                op.start + 1,
+                "This anonymous operation must be the only defined operation.".into(),
+            );
+        }
+        self.single_field_subscription(op);
+        let mut seen: Vec<(&str, Vec<&VarDef>)> = Vec::new();
         for v in &op.vars {
-            if !names.insert(v.name.clone()) {
+            match seen.iter_mut().find(|(n, _)| *n == v.name) {
+                Some((_, defs)) => defs.push(v),
+                None => seen.push((&v.name, vec![v])),
+            }
+        }
+        for (name, defs) in seen {
+            if defs.len() > 1 {
                 self.push(
-                    v.start,
-                    v.end,
-                    format!("There can be only one variable named \"${}\".", v.name),
+                    defs[0].start + 1,
+                    defs[0].start + 1 + name.len(),
+                    format!("There can be only one variable named \"${name}\"."),
                 );
             }
-            match schema.get(v.ty.name()) {
-                None => self.push(
-                    v.ty_start,
-                    v.ty_end,
-                    format!(
-                        "Unknown type \"{}\".{}",
-                        v.ty.name(),
-                        did_you_mean(None, &suggestion_list(v.ty.name(), &schema.type_names()))
-                    ),
-                ),
-                Some(t) if !t.is_input() => self.push(
-                    v.ty_start,
-                    v.ty_end,
-                    format!(
-                        "Variable \"${}\" cannot be non-input type \"{}\".",
-                        v.name, v.ty
-                    ),
-                ),
-                Some(_) => {
-                    if let Some(default) = &v.default {
-                        self.value(default, &v.ty, true, &mut Vec::new());
-                    }
-                }
-            }
         }
-        self.directives(&op.directives, &location, true, &mut usages);
-        match &root {
-            Some(root) => {
-                let mut visited = BTreeSet::new();
-                self.selection(root, &op.selection, true, &mut usages, &mut visited);
-            }
-            None => self.push(
-                op.start,
-                op.end,
-                format!("Schema is not configured to execute {} operation.", op.kind),
-            ),
+        self.unique_directives(&op.directives);
+        // Its parts.
+        for v in &op.vars {
+            self.variable_definition(v);
         }
-        // Variables: defined, used, in places of their type.
-        let of_operation = match &op.name {
-            Some(name) => format!(" by operation \"{name}\""),
+        for d in &op.directives {
+            self.directive(d, location);
+        }
+        let root = schema
+            .root(&op.kind)
+            .filter(|r| schema.get(r).is_some())
+            .map(str::to_string);
+        self.selection_set(&op.selection, root.as_deref(), false);
+        // Leaving: NoUndefinedVariables, NoUnusedVariables,
+        // VariablesInAllowedPosition.
+        let usages = self.operation_usages(op);
+        let by = match &op.name {
+            Some((name, _, _)) => format!(" by operation \"{name}\""),
             None => String::new(),
         };
         for u in &usages {
-            match op.vars.iter().find(|v| v.name == u.name) {
-                None => self.push(
+            if !op.vars.iter().any(|v| v.name == u.name) {
+                self.push(
                     u.start,
                     u.end,
-                    format!("Variable \"${}\" is not defined{of_operation}.", u.name),
-                ),
-                Some(v) => {
-                    let Some(expected) = &u.expected else {
-                        continue;
-                    };
-                    let default = v
-                        .default
-                        .as_ref()
-                        .is_some_and(|d| d.kind != ValueKind::Null);
-                    let ok = if expected.non_null() && !v.ty.non_null() {
-                        (default || u.location_default) && subtype(&v.ty, expected.nullable())
-                    } else {
-                        subtype(&v.ty, expected)
-                    };
-                    if !ok {
-                        self.push(
-                            u.start,
-                            u.end,
-                            format!(
-                                "Variable \"${}\" of type \"{}\" used in position expecting type \"{expected}\".",
-                                u.name, v.ty
-                            ),
-                        );
-                    }
-                }
+                    format!("Variable \"${}\" is not defined{by}.", u.name),
+                );
             }
         }
         let in_operation = match &op.name {
-            Some(name) => format!(" in operation \"{name}\""),
+            Some((name, _, _)) => format!(" in operation \"{name}\""),
             None => String::new(),
         };
         for v in &op.vars {
@@ -1882,488 +2097,1334 @@ impl Validator<'_> {
                 );
             }
         }
+        for u in &usages {
+            // The last definition of the name, as graphql-js keeps it.
+            let Some(v) = op.vars.iter().rev().find(|v| v.name == u.name) else {
+                continue;
+            };
+            let Some(location_type) = &u.ty else {
+                continue;
+            };
+            if self.known(v.ty.name()).is_none() {
+                continue;
+            }
+            let var_type = &v.ty;
+            let default = v
+                .default
+                .as_ref()
+                .is_some_and(|d| d.kind != ValueKind::Null);
+            let allowed = if location_type.non_null() && !var_type.non_null() {
+                (default || u.default) && subtype(var_type, location_type.nullable())
+            } else {
+                subtype(var_type, location_type)
+            };
+            if !allowed {
+                self.push(
+                    v.start,
+                    v.end,
+                    format!(
+                        "Variable \"${}\" of type \"{var_type}\" used in position expecting type \"{location_type}\".",
+                        u.name
+                    ),
+                );
+            }
+            let parent = match &u.parent {
+                Some(TypeRef::Named(p)) => Some(p.as_str()),
+                _ => None,
+            };
+            let one_of = parent
+                .and_then(|p| self.known(p))
+                .is_some_and(|t| t.kind == "INPUT_OBJECT" && t.one_of);
+            if one_of && !var_type.non_null() {
+                self.push(
+                    v.start,
+                    v.end,
+                    format!(
+                        "Variable \"${}\" is of type \"{var_type}\" but must be non-nullable to be used for OneOf Input Object \"{}\".",
+                        u.name,
+                        parent.unwrap_or_default()
+                    ),
+                );
+            }
+        }
     }
 
-    /// `report`: report problems (a fragment's are reported once, where it
-    /// is defined; its variables count in every operation that spreads it).
-    fn selection(
-        &mut self,
-        parent: &str,
-        selection: &[Selection],
-        report: bool,
-        usages: &mut Vec<Usage>,
+    /// `SingleFieldSubscriptionsRule`, with the execution's
+    /// `collectFields` (literal `@skip`/`@include` only).
+    fn single_field_subscription(&mut self, op: &'a Operation) {
+        let schema = self.schema;
+        if op.kind != "subscription" {
+            return;
+        }
+        let Some(root) = schema
+            .subscription
+            .clone()
+            .filter(|r| schema.get(r).is_some())
+        else {
+            return;
+        };
+        let mut fields: Vec<(String, Vec<&'a FieldSel>)> = Vec::new();
+        let mut visited = BTreeSet::new();
+        self.execution_fields(&root, &op.selection, &mut fields, &mut visited);
+        let name = op.name.as_ref().map(|(n, _, _)| n.as_str());
+        let who = match name {
+            Some(n) => format!("Subscription \"{n}\""),
+            None => "Anonymous Subscription".to_string(),
+        };
+        if fields.len() > 1 {
+            let extra = fields[1].1[0];
+            self.push(
+                extra.start,
+                extra.name_end,
+                format!("{who} must select only one top level field."),
+            );
+        }
+        for (_, nodes) in &fields {
+            if nodes[0].name.starts_with("__") {
+                self.push(
+                    nodes[0].start,
+                    nodes[0].name_end,
+                    format!("{who} must not select an introspection top level field."),
+                );
+            }
+        }
+    }
+
+    fn included(directives: &[DirectiveUse]) -> bool {
+        let literal = |d: &DirectiveUse| {
+            d.args
+                .iter()
+                .find(|a| a.name == "if")
+                .and_then(|a| match a.value.kind {
+                    ValueKind::Bool(b) => Some(b),
+                    _ => None,
+                })
+        };
+        !directives.iter().any(|d| {
+            (d.name == "skip" && literal(d) == Some(true))
+                || (d.name == "include" && literal(d) == Some(false))
+        })
+    }
+
+    fn execution_fields(
+        &self,
+        ty: &str,
+        set: &'a SelSet,
+        out: &mut Vec<(String, Vec<&'a FieldSel>)>,
         visited: &mut BTreeSet<String>,
     ) {
         let schema = self.schema;
-        let doc = self.doc;
-        for s in selection {
-            match s {
-                Selection::Field {
-                    name,
-                    start,
-                    end,
-                    args,
-                    directives,
-                    selection,
-                    ..
-                } => {
-                    self.directives(directives, "FIELD", report, usages);
-                    let Some(field) = schema.field(parent, name) else {
-                        if report {
-                            let types = schema.types_with_field(parent, name);
-                            let suggestion = if types.is_empty() {
-                                let fields: Vec<String> = schema
-                                    .get(parent)
-                                    .filter(|t| matches!(t.kind.as_str(), "OBJECT" | "INTERFACE"))
-                                    .map(|t| t.fields.iter().map(|f| f.name.clone()).collect())
-                                    .unwrap_or_default();
-                                did_you_mean(None, &suggestion_list(name, &fields))
-                            } else {
-                                did_you_mean(Some("to use an inline fragment on"), &types)
-                            };
-                            self.push(
-                                *start,
-                                *end,
-                                format!(
-                                    "Cannot query field \"{name}\" on type \"{parent}\".{suggestion}"
-                                ),
-                            );
-                        }
-                        for a in args {
-                            self.value_usages(&a.value, usages);
-                        }
+        let applies = |on: &str| {
+            on == ty
+                || schema
+                    .get(on)
+                    .is_some_and(|t| t.possible_types.iter().any(|p| p == ty))
+        };
+        for sel in &set.items {
+            match sel {
+                Selection::Field(f) => {
+                    if !Self::included(&f.directives) {
                         continue;
-                    };
-                    for a in args {
-                        match field.arguments.iter().find(|d| d.name == a.name) {
-                            Some(def) => {
-                                let before = usages.len();
-                                self.value(&a.value, &type_of(def), report, usages);
-                                for u in &mut usages[before..] {
-                                    if u.start == a.value.start {
-                                        u.location_default = def.default.is_some();
-                                    }
-                                }
-                            }
-                            None => {
-                                if report {
-                                    let known: Vec<String> =
-                                        field.arguments.iter().map(|d| d.name.clone()).collect();
-                                    self.push(
-                                        a.start,
-                                        a.end,
-                                        format!(
-                                            "Unknown argument \"{}\" on field \"{parent}.{name}\".{}",
-                                            a.name,
-                                            did_you_mean(None, &suggestion_list(&a.name, &known))
-                                        ),
-                                    );
-                                }
-                                self.value_usages(&a.value, usages);
-                            }
-                        }
                     }
-                    if report {
-                        for def in field.arguments.iter().filter(|d| d.required()) {
-                            if !args.iter().any(|a| a.name == def.name) {
-                                self.push(
-                                    *start,
-                                    *end,
-                                    format!(
-                                        "Field \"{name}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
-                                        def.name, def.type_text
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    let composite = self
-                        .schema
-                        .get(&field.type_name)
-                        .is_some_and(Type::is_composite);
-                    match selection {
-                        Some(inner) if composite => {
-                            self.selection(&field.type_name, inner, report, usages, visited)
-                        }
-                        Some(_) => {
-                            if report {
-                                self.push(
-                                    *start,
-                                    *end,
-                                    format!(
-                                        "Field \"{name}\" must not have a selection since type \"{}\" has no subfields.",
-                                        field.type_text
-                                    ),
-                                );
-                            }
-                        }
-                        None if composite && report => self.push(
-                            *start,
-                            *end,
-                            format!(
-                                "Field \"{name}\" of type \"{}\" must have a selection of subfields. Did you mean \"{name} {{ ... }}\"?",
-                                field.type_text
-                            ),
-                        ),
-                        None => {}
-                    }
-                }
-                Selection::Spread {
-                    name,
-                    start,
-                    end,
-                    directives,
-                } => {
-                    self.directives(directives, "FRAGMENT_SPREAD", report, usages);
-                    let Some(f) = doc.fragments.iter().find(|f| &f.name == name) else {
-                        if report {
-                            self.push(*start, *end, format!("Unknown fragment \"{name}\"."));
-                        }
-                        continue;
-                    };
-                    let on = f.on.0.clone();
-                    if report
-                        && schema.get(&on).is_some_and(Type::is_composite)
-                        && !schema.overlap(parent, &on)
-                    {
-                        self.push(
-                            *start,
-                            *end,
-                            format!(
-                                "Fragment \"{name}\" cannot be spread here as objects of type \"{parent}\" can never be of type \"{on}\"."
-                            ),
-                        );
-                    }
-                    if visited.insert(name.clone()) {
-                        let inner = f.selection.clone();
-                        if schema.get(&on).is_some_and(Type::is_composite) {
-                            // Its problems are reported where it is defined.
-                            self.selection(&on, &inner, false, usages, visited);
-                        }
+                    let key = f.response_name().to_string();
+                    match out.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, list)) => list.push(f),
+                        None => out.push((key, vec![f])),
                     }
                 }
                 Selection::Inline {
                     on,
                     directives,
                     selection,
+                    ..
                 } => {
-                    self.directives(directives, "INLINE_FRAGMENT", report, usages);
-                    let ty = match on {
-                        Some((on, s, e)) => match schema.get(on) {
-                            None => {
-                                if report {
-                                    let names = schema.type_names();
-                                    self.push(
-                                        *s,
-                                        *e,
-                                        format!(
-                                            "Unknown type \"{on}\".{}",
-                                            did_you_mean(None, &suggestion_list(on, &names))
-                                        ),
-                                    );
-                                }
-                                continue;
-                            }
-                            Some(t) if !t.is_composite() => {
-                                if report {
-                                    self.push(
-                                        *s,
-                                        *e,
-                                        format!(
-                                            "Fragment cannot condition on non composite type \"{on}\"."
-                                        ),
-                                    );
-                                }
-                                continue;
-                            }
-                            Some(_) => {
-                                if report && !schema.overlap(parent, on) {
-                                    self.push(
-                                        *s,
-                                        *e,
-                                        format!(
-                                            "Fragment cannot be spread here as objects of type \"{parent}\" can never be of type \"{on}\"."
-                                        ),
-                                    );
-                                }
-                                on.clone()
-                            }
-                        },
-                        None => parent.to_string(),
-                    };
-                    self.selection(&ty, selection, report, usages, visited);
+                    if Self::included(directives) && on.as_ref().is_none_or(|(n, _, _)| applies(n))
+                    {
+                        self.execution_fields(ty, selection, out, visited);
+                    }
+                }
+                Selection::Spread {
+                    name, directives, ..
+                } => {
+                    if visited.contains(name) || !Self::included(directives) {
+                        continue;
+                    }
+                    visited.insert(name.clone());
+                    if let Some(f) = self.fragment(name).filter(|f| applies(&f.on.0)) {
+                        self.execution_fields(ty, &f.selection, out, visited);
+                    }
                 }
             }
         }
     }
 
-    fn directives(
+    fn variable_definition(&mut self, v: &'a VarDef) {
+        if let Some(t) = self.known(v.ty.name()) {
+            if !t.is_input() {
+                self.push(
+                    v.ty_start,
+                    v.ty_end,
+                    format!(
+                        "Variable \"${}\" cannot be non-input type \"{}\".",
+                        v.name, v.ty
+                    ),
+                );
+            }
+        }
+        self.unique_directives(&v.directives);
+        self.unknown_type(v.ty.name(), v.named_start, v.named_end);
+        if let Some(default) = &v.default {
+            let ty = self.input(Some(v.ty.clone()));
+            self.value(default, ty, true);
+        }
+        for d in &v.directives {
+            self.directive(d, "VARIABLE_DEFINITION");
+        }
+    }
+
+    fn fragment_definition(&mut self, f: &'a Fragment) {
+        let (on, s, e) = &f.on;
+        if let Some(t) = self.known(on) {
+            if !t.is_composite() {
+                self.push(
+                    *s,
+                    *e,
+                    format!(
+                        "Fragment \"{}\" cannot condition on non composite type \"{on}\".",
+                        f.name
+                    ),
+                );
+            }
+        }
+        match self.fragment_names.get(&f.name) {
+            Some(&(fs, fe)) => self.push(
+                fs,
+                fe,
+                format!("There can be only one fragment named \"{}\".", f.name),
+            ),
+            None => {
+                self.fragment_names
+                    .insert(f.name.clone(), (f.name_start, f.name_end));
+            }
+        }
+        self.detect_cycles(f);
+        self.unique_directives(&f.directives);
+        self.unknown_type(on, *s, *e);
+        for d in &f.directives {
+            self.directive(d, "FRAGMENT_DEFINITION");
+        }
+        let parent = self
+            .known(on)
+            .filter(|t| t.is_composite())
+            .map(|_| on.clone());
+        self.selection_set(&f.selection, parent.as_deref(), false);
+    }
+
+    /// `NoFragmentCyclesRule`'s `detectCycleRecursive`.
+    fn detect_cycles(&mut self, f: &'a Fragment) {
+        if !self.cycles_visited.insert(f.name.clone()) {
+            return;
+        }
+        let spreads = fragment_spreads(&f.selection);
+        if spreads.is_empty() {
+            return;
+        }
+        self.spread_index
+            .insert(f.name.clone(), self.spread_path.len());
+        for (name, start, end) in spreads {
+            let cycle = self.spread_index.get(&name).copied();
+            self.spread_path.push((name.clone(), start, end));
+            match cycle {
+                None => {
+                    if let Some(next) = self.fragment(&name) {
+                        self.detect_cycles(next);
+                    }
+                }
+                Some(at) => {
+                    let path = self.spread_path[at..].to_vec();
+                    let via: Vec<String> = path[..path.len() - 1]
+                        .iter()
+                        .map(|(n, _, _)| format!("\"{n}\""))
+                        .collect();
+                    let tail = if via.is_empty() {
+                        ".".to_string()
+                    } else {
+                        format!(" via {}.", via.join(", "))
+                    };
+                    self.push(
+                        path[0].1,
+                        path[0].2,
+                        format!("Cannot spread fragment \"{name}\" within itself{tail}"),
+                    );
+                }
+            }
+            self.spread_path.pop();
+        }
+        self.spread_index.remove(&f.name);
+    }
+
+    fn selection_set(&mut self, set: &'a SelSet, parent: Option<&str>, in_inline: bool) {
+        let single =
+            set.items.len() <= 1 && !matches!(set.items.first(), Some(Selection::Inline { .. }));
+        if !in_inline && !single {
+            for c in self.conflicts_within(parent.map(str::to_string), set) {
+                let first = c.fields1[0];
+                self.push(
+                    first.start,
+                    first.name_end,
+                    format!(
+                        "Fields \"{}\" conflict because {}. Use different aliases on the fields to fetch both if this was intentional.",
+                        c.response, c.reason
+                    ),
+                );
+            }
+        }
+        for sel in &set.items {
+            match sel {
+                Selection::Field(f) => self.field(f, parent),
+                Selection::Spread {
+                    name,
+                    start,
+                    name_end,
+                    directives,
+                } => self.spread(name, *start, *name_end, directives, parent),
+                Selection::Inline {
+                    start,
+                    on,
+                    directives,
+                    selection,
+                } => self.inline(*start, on.as_ref(), directives, selection, parent),
+            }
+        }
+    }
+
+    fn field(&mut self, f: &'a FieldSel, parent: Option<&str>) {
+        let schema = self.schema;
+        let def = parent.and_then(|p| schema.field(p, &f.name));
+        // ScalarLeafs.
+        if let Some(def) = &def {
+            let leaf = self.is_leaf(&def.type_name);
+            match &f.selection {
+                Some(set) if leaf => self.push(
+                    set.start,
+                    set.start + 1,
+                    format!(
+                        "Field \"{}\" must not have a selection since type \"{}\" has no subfields.",
+                        f.name, def.type_text
+                    ),
+                ),
+                None if !leaf => self.push(
+                    f.start,
+                    f.name_end,
+                    format!(
+                        "Field \"{}\" of type \"{}\" must have a selection of subfields. Did you mean \"{} {{ ... }}\"?",
+                        f.name, def.type_text, f.name
+                    ),
+                ),
+                _ => {}
+            }
+        }
+        // FieldsOnCorrectType.
+        if let (Some(parent), None) = (parent, &def) {
+            let types = schema.types_with_field(parent, &f.name);
+            let suggestion = if types.is_empty() {
+                let fields: Vec<String> = schema
+                    .get(parent)
+                    .filter(|t| matches!(t.kind.as_str(), "OBJECT" | "INTERFACE"))
+                    .map(|t| t.fields.iter().map(|x| x.name.clone()).collect())
+                    .unwrap_or_default();
+                did_you_mean(None, &suggestion_list(&f.name, &fields))
+            } else {
+                did_you_mean(Some("to use an inline fragment on"), &types)
+            };
+            self.push(
+                f.start,
+                f.name_end,
+                format!(
+                    "Cannot query field \"{}\" on type \"{parent}\".{suggestion}",
+                    f.name
+                ),
+            );
+        }
+        self.unique_directives(&f.directives);
+        self.unique_arguments(&f.args);
+        for a in &f.args {
+            let arg_def = def
+                .as_ref()
+                .and_then(|d| d.arguments.iter().find(|x| x.name == a.name));
+            if arg_def.is_none() {
+                if let Some(def) = &def {
+                    let known: Vec<String> = def.arguments.iter().map(|x| x.name.clone()).collect();
+                    self.push(
+                        a.start,
+                        a.end,
+                        format!(
+                            "Unknown argument \"{}\" on field \"{}.{}\".{}",
+                            a.name,
+                            parent.unwrap_or_default(),
+                            f.name,
+                            did_you_mean(None, &suggestion_list(&a.name, &known))
+                        ),
+                    );
+                }
+            }
+            let ty = self.input(arg_def.map(type_of));
+            self.value(&a.value, ty, true);
+        }
+        for d in &f.directives {
+            self.directive(d, "FIELD");
+        }
+        if let Some(set) = &f.selection {
+            let inner = def
+                .as_ref()
+                .filter(|d| self.known(&d.type_name).is_some_and(Type::is_composite))
+                .map(|d| d.type_name.clone());
+            self.selection_set(set, inner.as_deref(), false);
+        }
+        // Leaving: ProvidedRequiredArguments.
+        if let Some(def) = &def {
+            for x in def.arguments.iter().filter(|x| x.required()) {
+                if !f.args.iter().any(|a| a.name == x.name) {
+                    self.push(
+                        f.start,
+                        f.name_end,
+                        format!(
+                            "Field \"{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
+                            def.name, x.name, x.type_text
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn spread(
         &mut self,
-        list: &[DirectiveUse],
-        location: &str,
-        report: bool,
-        usages: &mut Vec<Usage>,
+        name: &str,
+        start: usize,
+        end: usize,
+        directives: &'a [DirectiveUse],
+        parent: Option<&str>,
     ) {
         let schema = self.schema;
-        for d in list {
-            let Some(def) = schema.directive(&d.name).cloned() else {
-                if report {
+        let fragment = self.fragment(name);
+        if fragment.is_none() {
+            self.push(
+                end - name.len(),
+                end,
+                format!("Unknown fragment \"{name}\"."),
+            );
+        }
+        if let (Some(f), Some(parent)) = (fragment, parent) {
+            let composite = schema.get(&f.on.0).is_some_and(Type::is_composite);
+            if composite && !schema.overlap(parent, &f.on.0) {
+                self.push(
+                    start,
+                    end,
+                    format!(
+                        "Fragment \"{name}\" cannot be spread here as objects of type \"{parent}\" can never be of type \"{}\".",
+                        f.on.0
+                    ),
+                );
+            }
+        }
+        self.unique_directives(directives);
+        for d in directives {
+            self.directive(d, "FRAGMENT_SPREAD");
+        }
+    }
+
+    fn inline(
+        &mut self,
+        start: usize,
+        on: Option<&(String, usize, usize)>,
+        directives: &'a [DirectiveUse],
+        selection: &'a SelSet,
+        parent: Option<&str>,
+    ) {
+        let schema = self.schema;
+        if let Some((name, s, e)) = on {
+            if self.known(name).is_some_and(|t| !t.is_composite()) {
+                self.push(
+                    *s,
+                    *e,
+                    format!("Fragment cannot condition on non composite type \"{name}\"."),
+                );
+            }
+        }
+        let fragment_type = match on {
+            Some((name, _, _)) => self
+                .known(name)
+                .filter(|t| t.is_composite())
+                .map(|_| name.clone()),
+            None => parent.map(str::to_string),
+        };
+        if let (Some(f), Some(p)) = (&fragment_type, parent) {
+            if !schema.overlap(p, f) {
+                self.push(
+                    start,
+                    start + 3,
+                    format!(
+                        "Fragment cannot be spread here as objects of type \"{p}\" can never be of type \"{f}\"."
+                    ),
+                );
+            }
+        }
+        self.unique_directives(directives);
+        if let Some((name, s, e)) = on {
+            self.unknown_type(name, *s, *e);
+        }
+        for d in directives {
+            self.directive(d, "INLINE_FRAGMENT");
+        }
+        self.selection_set(selection, fragment_type.as_deref(), true);
+    }
+
+    fn directive(&mut self, d: &'a DirectiveUse, location: &str) {
+        let schema = self.schema;
+        let def = schema.directive(&d.name);
+        match def {
+            None => self.push(
+                d.start,
+                d.end,
+                format!("Unknown directive \"@{}\".", d.name),
+            ),
+            Some(def) if !def.locations.iter().any(|l| l == location) => self.push(
+                d.start,
+                d.end,
+                format!("Directive \"@{}\" may not be used on {location}.", d.name),
+            ),
+            Some(_) => {}
+        }
+        if let Some(def) = def {
+            let known: Vec<String> = def.args.iter().map(|x| x.name.clone()).collect();
+            for a in &d.args {
+                if !known.contains(&a.name) {
+                    self.push(
+                        a.start,
+                        a.end,
+                        format!(
+                            "Unknown argument \"{}\" on directive \"@{}\".{}",
+                            a.name,
+                            d.name,
+                            did_you_mean(None, &suggestion_list(&a.name, &known))
+                        ),
+                    );
+                }
+            }
+        }
+        self.unique_arguments(&d.args);
+        for a in &d.args {
+            let ty = self.input(
+                def.and_then(|x| x.args.iter().find(|y| y.name == a.name))
+                    .map(type_of),
+            );
+            self.value(&a.value, ty, true);
+        }
+        // Leaving: ProvidedRequiredArguments.
+        if let Some(def) = def {
+            for x in def.args.iter().filter(|x| x.required()) {
+                if !d.args.iter().any(|a| a.name == x.name) {
                     self.push(
                         d.start,
                         d.end,
-                        format!("Unknown directive \"@{}\".", d.name),
+                        format!(
+                            "Directive \"@{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
+                            d.name, x.name, x.type_text
+                        ),
                     );
-                }
-                for a in &d.args {
-                    self.value_usages(&a.value, usages);
-                }
-                continue;
-            };
-            if report && !def.locations.iter().any(|l| l == location) {
-                self.push(
-                    d.start,
-                    d.end,
-                    format!("Directive \"@{}\" may not be used on {location}.", d.name),
-                );
-            }
-            for a in &d.args {
-                match def.args.iter().find(|x| x.name == a.name) {
-                    Some(x) => self.value(&a.value, &type_of(x), report, usages),
-                    None => {
-                        if report {
-                            let known: Vec<String> =
-                                def.args.iter().map(|x| x.name.clone()).collect();
-                            self.push(
-                                a.start,
-                                a.end,
-                                format!(
-                                    "Unknown argument \"{}\" on directive \"@{}\".{}",
-                                    a.name,
-                                    d.name,
-                                    did_you_mean(None, &suggestion_list(&a.name, &known))
-                                ),
-                            );
-                        }
-                        self.value_usages(&a.value, usages);
-                    }
-                }
-            }
-            if report {
-                for x in def.args.iter().filter(|x| x.required()) {
-                    if !d.args.iter().any(|a| a.name == x.name) {
-                        self.push(
-                            d.start,
-                            d.end,
-                            format!(
-                                "Directive \"@{}\" argument \"{}\" of type \"{}\" is required, but it was not provided.",
-                                d.name, x.name, x.type_text
-                            ),
-                        );
-                    }
                 }
             }
         }
     }
 
-    /// The variables in a value of no known type.
-    fn value_usages(&mut self, v: &Val, usages: &mut Vec<Usage>) {
+    fn unique_directives(&mut self, list: &[DirectiveUse]) {
+        let schema = self.schema;
+        let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+        for d in list {
+            let unique = schema.directive(&d.name).is_some_and(|x| !x.repeatable);
+            if !unique {
+                continue;
+            }
+            match seen.get(d.name.as_str()) {
+                Some(&(s, e)) => self.push(
+                    s,
+                    e,
+                    format!(
+                        "The directive \"@{}\" can only be used once at this location.",
+                        d.name
+                    ),
+                ),
+                None => {
+                    seen.insert(&d.name, (d.start, d.end));
+                }
+            }
+        }
+    }
+
+    fn unique_arguments(&mut self, args: &[Arg]) {
+        let mut groups: Vec<(&str, Vec<&Arg>)> = Vec::new();
+        for a in args {
+            match groups.iter_mut().find(|(n, _)| *n == a.name) {
+                Some((_, list)) => list.push(a),
+                None => groups.push((&a.name, vec![a])),
+            }
+        }
+        for (name, list) in groups {
+            if list.len() > 1 {
+                self.push(
+                    list[0].start,
+                    list[0].end,
+                    format!("There can be only one argument named \"{name}\"."),
+                );
+            }
+        }
+    }
+
+    /// A value where a value of `ty` goes; `check`: `ValuesOfCorrectType`
+    /// still looks (it stops below a value of the wrong kind).
+    fn value(&mut self, v: &'a Val, ty: Option<TypeRef>, check: bool) {
         match &v.kind {
-            ValueKind::Variable(name) => usages.push(Usage {
-                name: name.clone(),
-                start: v.start,
-                end: v.end,
-                expected: None,
-                location_default: false,
-            }),
+            ValueKind::Variable(_) => {}
+            ValueKind::Null => {
+                if let Some(t) = ty.as_ref().filter(|t| check && t.non_null()) {
+                    self.push(
+                        v.start,
+                        v.end,
+                        format!("Expected value of type \"{t}\", found null."),
+                    );
+                }
+            }
             ValueKind::List(items) => {
-                for item in items {
-                    self.value_usages(item, usages);
+                let item = ty.as_ref().map(|t| match t.nullable() {
+                    TypeRef::List(inner) => (**inner).clone(),
+                    other => other.clone(),
+                });
+                let mut check_items = check;
+                if check
+                    && !ty
+                        .as_ref()
+                        .is_some_and(|t| matches!(t.nullable(), TypeRef::List(_)))
+                {
+                    self.valid_value_node(v, item.as_ref());
+                    check_items = false;
+                }
+                for i in items {
+                    self.value(i, item.clone(), check_items);
                 }
             }
             ValueKind::Object(fields) => {
-                for (_, _, _, item) in fields {
-                    self.value_usages(item, usages);
+                let named = ty
+                    .as_ref()
+                    .and_then(|t| self.known(t.name()))
+                    .filter(|t| t.kind == "INPUT_OBJECT");
+                let mut check_fields = check;
+                if check {
+                    match named {
+                        None => {
+                            self.valid_value_node(v, ty.as_ref());
+                            check_fields = false;
+                        }
+                        Some(t) => {
+                            let name = ty
+                                .as_ref()
+                                .map(|t| t.name().to_string())
+                                .unwrap_or_default();
+                            for x in t.input_fields.iter().filter(|x| x.required()) {
+                                if !fields.iter().any(|f| f.name == x.name) {
+                                    self.push(
+                                        v.start,
+                                        v.end,
+                                        format!(
+                                            "Field \"{name}.{}\" of required type \"{}\" was not provided.",
+                                            x.name, x.type_text
+                                        ),
+                                    );
+                                }
+                            }
+                            if t.one_of {
+                                let mut keys: Vec<&str> = Vec::new();
+                                for f in fields {
+                                    if !keys.contains(&f.name.as_str()) {
+                                        keys.push(&f.name);
+                                    }
+                                }
+                                if keys.len() != 1 {
+                                    self.push(
+                                        v.start,
+                                        v.end,
+                                        format!("OneOf Input Object \"{name}\" must specify exactly one key."),
+                                    );
+                                } else if fields
+                                    .iter()
+                                    .find(|f| f.name == keys[0])
+                                    .is_some_and(|f| f.value.kind == ValueKind::Null)
+                                {
+                                    self.push(
+                                        v.start,
+                                        v.end,
+                                        format!("Field \"{name}.{}\" must be non-null.", keys[0]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+                for f in fields {
+                    let def = named.and_then(|t| t.input_fields.iter().find(|x| x.name == f.name));
+                    let field_type = self.input(def.map(type_of));
+                    if check_fields && field_type.is_none() {
+                        if let Some(t) = named {
+                            let known: Vec<String> =
+                                t.input_fields.iter().map(|x| x.name.clone()).collect();
+                            let name = ty
+                                .as_ref()
+                                .map(|t| t.name().to_string())
+                                .unwrap_or_default();
+                            self.push(
+                                f.start,
+                                f.end,
+                                format!(
+                                    "Field \"{}\" is not defined by type \"{name}\".{}",
+                                    f.name,
+                                    did_you_mean(None, &suggestion_list(&f.name, &known))
+                                ),
+                            );
+                        }
+                    }
+                    match seen.get(f.name.as_str()) {
+                        Some(&(s, e)) => self.push(
+                            s,
+                            e,
+                            format!("There can be only one input field named \"{}\".", f.name),
+                        ),
+                        None => {
+                            seen.insert(&f.name, (f.start, f.end));
+                        }
+                    }
+                    self.value(&f.value, field_type, check_fields);
+                }
+            }
+            _ => {
+                if check {
+                    self.valid_value_node(v, ty.as_ref());
+                }
+            }
+        }
+    }
+
+    /// `isValidValueNode`: a literal against a leaf type's
+    /// `parseLiteral`, or an input object's type.
+    fn valid_value_node(&mut self, v: &Val, ty: Option<&TypeRef>) {
+        let Some(ty) = ty else {
+            return;
+        };
+        let Some(t) = self.known(ty.name()) else {
+            return;
+        };
+        let printed = v.print();
+        if !matches!(t.kind.as_str(), "SCALAR" | "ENUM") {
+            self.push(
+                v.start,
+                v.end,
+                format!("Expected value of type \"{ty}\", found {printed}."),
+            );
+            return;
+        }
+        let name = ty.name();
+        let message = if t.kind == "ENUM" {
+            let known: Vec<String> = t.enum_values.iter().map(|e| e.name.clone()).collect();
+            match &v.kind {
+                ValueKind::Enum(value) if known.contains(value) => None,
+                ValueKind::Enum(value) => Some(format!(
+                    "Value \"{value}\" does not exist in \"{name}\" enum.{}",
+                    did_you_mean(Some("the enum value"), &suggestion_list(value, &known))
+                )),
+                _ => Some(format!(
+                    "Enum \"{name}\" cannot represent non-enum value: {printed}.{}",
+                    did_you_mean(Some("the enum value"), &suggestion_list(&printed, &known))
+                )),
+            }
+        } else {
+            match (name, &v.kind) {
+                ("Int", ValueKind::Int(n)) => n
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .map_or_else(
+                        || {
+                            Some(format!(
+                                "Int cannot represent non 32-bit signed integer value: {n}"
+                            ))
+                        },
+                        |_| None,
+                    ),
+                ("Int", _) => Some(format!("Int cannot represent non-integer value: {printed}")),
+                ("Float", ValueKind::Int(_) | ValueKind::Float(_)) => None,
+                ("Float", _) => Some(format!(
+                    "Float cannot represent non numeric value: {printed}"
+                )),
+                ("String", ValueKind::Str(..)) => None,
+                ("String", _) => Some(format!(
+                    "String cannot represent a non string value: {printed}"
+                )),
+                ("Boolean", ValueKind::Bool(_)) => None,
+                ("Boolean", _) => Some(format!(
+                    "Boolean cannot represent a non boolean value: {printed}"
+                )),
+                ("ID", ValueKind::Str(..) | ValueKind::Int(_)) => None,
+                ("ID", _) => Some(format!(
+                    "ID cannot represent a non-string and non-integer value: {printed}"
+                )),
+                // A custom scalar takes any literal.
+                _ => None,
+            }
+        };
+        if let Some(message) = message {
+            self.push(v.start, v.end, message);
+        }
+    }
+
+    // -- Variable usages (getVariableUsages with TypeInfo) --
+
+    fn recursive_fragments(&self, set: &'a SelSet) -> Vec<&'a Fragment> {
+        let mut out: Vec<&'a Fragment> = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut stack = vec![set];
+        while let Some(s) = stack.pop() {
+            for (name, _, _) in fragment_spreads(s) {
+                if names.insert(name.clone()) {
+                    if let Some(f) = self.fragment(&name) {
+                        out.push(f);
+                        stack.push(&f.selection);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn operation_usages(&self, op: &'a Operation) -> Vec<Usage> {
+        let schema = self.schema;
+        let mut out = Vec::new();
+        for d in &op.directives {
+            self.directive_usages(d, &mut out);
+        }
+        let root = schema
+            .root(&op.kind)
+            .filter(|r| schema.get(r).is_some())
+            .map(str::to_string);
+        self.selection_usages(&op.selection, root.as_deref(), &mut out);
+        for f in self.recursive_fragments(&op.selection) {
+            for d in &f.directives {
+                self.directive_usages(d, &mut out);
+            }
+            let parent = self
+                .known(&f.on.0)
+                .filter(|t| t.is_composite())
+                .map(|_| f.on.0.clone());
+            self.selection_usages(&f.selection, parent.as_deref(), &mut out);
+        }
+        out
+    }
+
+    fn directive_usages(&self, d: &'a DirectiveUse, out: &mut Vec<Usage>) {
+        let schema = self.schema;
+        let def = schema.directive(&d.name);
+        for a in &d.args {
+            let arg = def.and_then(|x| x.args.iter().find(|y| y.name == a.name));
+            let ty = self.input(arg.map(type_of));
+            self.value_usages(
+                &a.value,
+                ty,
+                arg.is_some_and(|x| x.default.is_some()),
+                None,
+                out,
+            );
+        }
+    }
+
+    fn selection_usages(&self, set: &'a SelSet, parent: Option<&str>, out: &mut Vec<Usage>) {
+        let schema = self.schema;
+        for sel in &set.items {
+            match sel {
+                Selection::Field(f) => {
+                    let def = parent.and_then(|p| schema.field(p, &f.name));
+                    for a in &f.args {
+                        let arg = def
+                            .as_ref()
+                            .and_then(|d| d.arguments.iter().find(|x| x.name == a.name));
+                        let ty = self.input(arg.map(type_of));
+                        self.value_usages(
+                            &a.value,
+                            ty,
+                            arg.is_some_and(|x| x.default.is_some()),
+                            None,
+                            out,
+                        );
+                    }
+                    for d in &f.directives {
+                        self.directive_usages(d, out);
+                    }
+                    if let Some(inner) = &f.selection {
+                        let next = def
+                            .as_ref()
+                            .filter(|d| self.known(&d.type_name).is_some_and(Type::is_composite))
+                            .map(|d| d.type_name.clone());
+                        self.selection_usages(inner, next.as_deref(), out);
+                    }
+                }
+                Selection::Spread { directives, .. } => {
+                    for d in directives {
+                        self.directive_usages(d, out);
+                    }
+                }
+                Selection::Inline {
+                    on,
+                    directives,
+                    selection,
+                    ..
+                } => {
+                    for d in directives {
+                        self.directive_usages(d, out);
+                    }
+                    let next = match on {
+                        Some((n, _, _)) => self
+                            .known(n)
+                            .filter(|t| t.is_composite())
+                            .map(|_| n.clone()),
+                        None => parent.map(str::to_string),
+                    };
+                    self.selection_usages(selection, next.as_deref(), out);
+                }
+            }
+        }
+    }
+
+    fn value_usages(
+        &self,
+        v: &'a Val,
+        ty: Option<TypeRef>,
+        default: bool,
+        parent: Option<TypeRef>,
+        out: &mut Vec<Usage>,
+    ) {
+        match &v.kind {
+            ValueKind::Variable(name) => out.push(Usage {
+                name: name.clone(),
+                start: v.start,
+                end: v.end,
+                ty,
+                default,
+                parent,
+            }),
+            ValueKind::List(items) => {
+                let item = self.input(ty.as_ref().map(|t| match t.nullable() {
+                    TypeRef::List(inner) => (**inner).clone(),
+                    other => other.clone(),
+                }));
+                for i in items {
+                    self.value_usages(i, item.clone(), false, ty.clone(), out);
+                }
+            }
+            ValueKind::Object(fields) => {
+                let named = ty
+                    .as_ref()
+                    .and_then(|t| self.known(t.name()))
+                    .filter(|t| t.kind == "INPUT_OBJECT");
+                for f in fields {
+                    let def = named.and_then(|t| t.input_fields.iter().find(|x| x.name == f.name));
+                    let field_type = self.input(def.map(type_of));
+                    self.value_usages(
+                        &f.value,
+                        field_type,
+                        def.is_some_and(|d| d.default.is_some()),
+                        ty.clone(),
+                        out,
+                    );
                 }
             }
             _ => {}
         }
     }
 
-    /// A literal where a value of `expected` goes (`ValuesOfCorrectType`).
-    fn value(&mut self, v: &Val, expected: &TypeRef, report: bool, usages: &mut Vec<Usage>) {
-        let schema = self.schema;
-        if let ValueKind::Variable(name) = &v.kind {
-            usages.push(Usage {
-                name: name.clone(),
-                start: v.start,
-                end: v.end,
-                expected: Some(expected.clone()),
-                location_default: false,
-            });
-            return;
+    // -- OverlappingFieldsCanBeMerged --
+
+    fn collect(&mut self, parent: Option<String>, set: &'a SelSet) -> std::rc::Rc<Collected<'a>> {
+        let key = (parent.clone(), set as *const SelSet as usize);
+        if let Some(c) = self.collected.get(&key) {
+            return c.clone();
         }
-        let fail = |this: &mut Self, message: String| {
-            if report {
-                this.push(v.start, v.end, message);
-            }
-        };
-        if v.kind == ValueKind::Null {
-            if expected.non_null() {
-                fail(
-                    self,
-                    format!("Expected value of type \"{expected}\", found null."),
-                );
-            }
-            return;
-        }
-        let ty = expected.nullable();
-        if let TypeRef::List(item) = ty {
-            match &v.kind {
-                ValueKind::List(items) => {
-                    for i in items {
-                        self.value(i, item, report, usages);
-                    }
-                }
-                _ => self.value(v, item, report, usages),
-            }
-            return;
-        }
-        let name = ty.name();
-        let Some(t) = schema.get(name) else {
-            self.value_usages(v, usages);
-            return;
-        };
-        let printed = v.print();
-        match t.kind.as_str() {
-            "SCALAR" => {
-                let ok = match (name, &v.kind) {
-                    ("Int", ValueKind::Int(n)) => {
-                        if n.parse::<i32>().is_err() {
-                            fail(
-                                self,
-                                format!(
-                                    "Int cannot represent non 32-bit signed integer value: {n}"
-                                ),
-                            );
-                        }
-                        true
-                    }
-                    ("Int", _) => false,
-                    ("Float", ValueKind::Int(_) | ValueKind::Float(_)) => true,
-                    ("Float", _) => false,
-                    ("String", ValueKind::Str(_)) => true,
-                    ("String", _) => false,
-                    ("Boolean", ValueKind::Bool(_)) => true,
-                    ("Boolean", _) => false,
-                    ("ID", ValueKind::Str(_) | ValueKind::Int(_)) => true,
-                    ("ID", _) => false,
-                    _ => {
-                        // A custom scalar takes anything.
-                        self.value_usages(v, usages);
-                        true
-                    }
-                };
-                if !ok {
-                    let message = match name {
-                        "Int" => format!("Int cannot represent non-integer value: {printed}"),
-                        "Float" => format!("Float cannot represent non numeric value: {printed}"),
-                        "String" => {
-                            format!("String cannot represent a non string value: {printed}")
-                        }
-                        "Boolean" => {
-                            format!("Boolean cannot represent a non boolean value: {printed}")
-                        }
-                        _ => format!(
-                            "ID cannot represent a non-string and non-integer value: {printed}"
-                        ),
+        let mut grouped: Vec<(String, Vec<FieldDetail<'a>>)> = Vec::new();
+        let mut fragments: Vec<String> = Vec::new();
+        self.collect_into(parent, set, &mut grouped, &mut fragments);
+        let c = std::rc::Rc::new(Collected {
+            key: key.clone(),
+            grouped,
+            fragments,
+        });
+        self.collected.insert(key, c.clone());
+        c
+    }
+
+    fn collect_into(
+        &self,
+        parent: Option<String>,
+        set: &'a SelSet,
+        grouped: &mut Vec<(String, Vec<FieldDetail<'a>>)>,
+        fragments: &mut Vec<String>,
+    ) {
+        for sel in &set.items {
+            match sel {
+                Selection::Field(f) => {
+                    let def = parent
+                        .as_deref()
+                        .and_then(|p| self.known(p))
+                        .filter(|t| matches!(t.kind.as_str(), "OBJECT" | "INTERFACE"))
+                        .and_then(|t| t.fields.iter().find(|x| x.name == f.name).cloned());
+                    let detail = FieldDetail {
+                        parent: parent.clone(),
+                        node: f,
+                        def,
                     };
-                    fail(self, message);
-                    self.value_usages(v, usages);
+                    let key = f.response_name().to_string();
+                    match grouped.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, list)) => list.push(detail),
+                        None => grouped.push((key, vec![detail])),
+                    }
+                }
+                Selection::Spread { name, .. } => {
+                    if !fragments.contains(name) {
+                        fragments.push(name.clone());
+                    }
+                }
+                Selection::Inline { on, selection, .. } => {
+                    let ty = match on {
+                        Some((n, _, _)) => self.known(n).map(|_| n.clone()),
+                        None => parent.clone(),
+                    };
+                    self.collect_into(ty, selection, grouped, fragments);
                 }
             }
-            "ENUM" => match &v.kind {
-                ValueKind::Enum(value) => {
-                    if !t.enum_values.iter().any(|e| &e.name == value) {
-                        let known: Vec<String> =
-                            t.enum_values.iter().map(|e| e.name.clone()).collect();
-                        fail(
-                            self,
-                            format!(
-                                "Value \"{value}\" does not exist in \"{name}\" enum.{}",
-                                did_you_mean(
-                                    Some("the enum value"),
-                                    &suggestion_list(value, &known)
-                                )
-                            ),
-                        );
-                    }
-                }
-                _ => {
-                    let known: Vec<String> = t.enum_values.iter().map(|e| e.name.clone()).collect();
-                    fail(
-                        self,
-                        format!(
-                            "Enum \"{name}\" cannot represent non-enum value: {printed}.{}",
-                            did_you_mean(
-                                Some("the enum value"),
-                                &suggestion_list(&printed, &known)
-                            )
-                        ),
-                    );
-                    self.value_usages(v, usages);
-                }
-            },
-            "INPUT_OBJECT" => match &v.kind {
-                ValueKind::Object(fields) => {
-                    let defs = t.input_fields.clone();
-                    for (field, s, e, value) in fields {
-                        match defs.iter().find(|d| &d.name == field) {
-                            Some(def) => self.value(value, &type_of(def), report, usages),
-                            None => {
-                                if report {
-                                    let known: Vec<String> =
-                                        defs.iter().map(|d| d.name.clone()).collect();
-                                    self.push(
-                                        *s,
-                                        *e,
-                                        format!(
-                                            "Field \"{field}\" is not defined by type \"{name}\".{}",
-                                            did_you_mean(None, &suggestion_list(field, &known))
-                                        ),
-                                    );
-                                }
-                                self.value_usages(value, usages);
-                            }
-                        }
-                    }
-                    for def in defs.iter().filter(|d| d.required()) {
-                        if !fields.iter().any(|(f, _, _, _)| f == &def.name) {
-                            fail(
-                                self,
-                                format!(
-                                    "Field \"{name}.{}\" of required type \"{}\" was not provided.",
-                                    def.name, def.type_text
-                                ),
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    fail(
-                        self,
-                        format!("Expected value of type \"{name}\", found {printed}."),
-                    );
-                    self.value_usages(v, usages);
-                }
-            },
-            _ => self.value_usages(v, usages),
         }
+    }
+
+    fn collect_fragment(&mut self, name: &str) -> Option<std::rc::Rc<Collected<'a>>> {
+        let f = self.fragment(name)?;
+        let ty = self.known(&f.on.0).map(|_| f.on.0.clone());
+        Some(self.collect(ty, &f.selection))
+    }
+
+    fn conflicts_within(&mut self, parent: Option<String>, set: &'a SelSet) -> Vec<Conflict<'a>> {
+        let mut conflicts = Vec::new();
+        let c = self.collect(parent, set);
+        for (name, fields) in &c.grouped {
+            if fields.len() > 1 {
+                for i in 0..fields.len() {
+                    for j in i + 1..fields.len() {
+                        if let Some(x) = self.find_conflict(false, name, &fields[i], &fields[j]) {
+                            conflicts.push(x);
+                        }
+                    }
+                }
+            }
+        }
+        if !c.fragments.is_empty() && (!c.grouped.is_empty() || c.fragments.len() > 1) {
+            for i in 0..c.fragments.len() {
+                self.fields_and_fragment(&mut conflicts, false, &c, &c.fragments[i]);
+                for j in i + 1..c.fragments.len() {
+                    self.between_fragments(&mut conflicts, false, &c.fragments[i], &c.fragments[j]);
+                }
+            }
+        }
+        conflicts
+    }
+
+    fn fields_and_fragment(
+        &mut self,
+        conflicts: &mut Vec<Conflict<'a>>,
+        exclusive: bool,
+        c: &std::rc::Rc<Collected<'a>>,
+        fragment: &str,
+    ) {
+        if c.grouped.is_empty() {
+            return;
+        }
+        let memo = (c.key.clone(), fragment.to_string());
+        match self.compared_fragments.get(&memo) {
+            Some(false) => return,
+            Some(true) if exclusive => return,
+            _ => {}
+        }
+        self.compared_fragments.insert(memo, exclusive);
+        let Some(c2) = self.collect_fragment(fragment) else {
+            return;
+        };
+        if c2.key == c.key {
+            return;
+        }
+        self.conflicts_between(conflicts, exclusive, c, &c2);
+        for name in c2.fragments.clone() {
+            self.fields_and_fragment(conflicts, exclusive, c, &name);
+        }
+    }
+
+    fn pair_seen(&self, a: &str, b: &str, exclusive: bool) -> bool {
+        let has = |x: &str, y: &str| match self.compared_pairs.get(&(x.to_string(), y.to_string()))
+        {
+            None => false,
+            Some(stored) => exclusive || !*stored,
+        };
+        has(a, b) || has(b, a)
+    }
+
+    fn between_fragments(
+        &mut self,
+        conflicts: &mut Vec<Conflict<'a>>,
+        exclusive: bool,
+        f1: &str,
+        f2: &str,
+    ) {
+        if f1 == f2 || self.pair_seen(f1, f2, exclusive) {
+            return;
+        }
+        self.compared_pairs
+            .insert((f1.to_string(), f2.to_string()), exclusive);
+        let (Some(c1), Some(c2)) = (self.collect_fragment(f1), self.collect_fragment(f2)) else {
+            return;
+        };
+        self.conflicts_between(conflicts, exclusive, &c1, &c2);
+        for r2 in c2.fragments.clone() {
+            self.between_fragments(conflicts, exclusive, f1, &r2);
+        }
+        for r1 in c1.fragments.clone() {
+            self.between_fragments(conflicts, exclusive, &r1, f2);
+        }
+    }
+
+    fn conflicts_between(
+        &mut self,
+        conflicts: &mut Vec<Conflict<'a>>,
+        exclusive: bool,
+        c1: &std::rc::Rc<Collected<'a>>,
+        c2: &std::rc::Rc<Collected<'a>>,
+    ) {
+        if c1.grouped.is_empty() || c2.grouped.is_empty() {
+            return;
+        }
+        for (name, fields1) in &c1.grouped {
+            let Some((_, fields2)) = c2.grouped.iter().find(|(n, _)| n == name) else {
+                continue;
+            };
+            for a in fields1 {
+                for b in fields2 {
+                    if let Some(x) = self.find_conflict(exclusive, name, a, b) {
+                        conflicts.push(x);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sub_selections(
+        &mut self,
+        exclusive: bool,
+        p1: Option<String>,
+        s1: &'a SelSet,
+        p2: Option<String>,
+        s2: &'a SelSet,
+    ) -> Vec<Conflict<'a>> {
+        let mut conflicts = Vec::new();
+        let c1 = self.collect(p1, s1);
+        let c2 = self.collect(p2, s2);
+        self.conflicts_between(&mut conflicts, exclusive, &c1, &c2);
+        for f2 in c2.fragments.clone() {
+            self.fields_and_fragment(&mut conflicts, exclusive, &c1, &f2);
+        }
+        for f1 in c1.fragments.clone() {
+            self.fields_and_fragment(&mut conflicts, exclusive, &c2, &f1);
+        }
+        for f1 in c1.fragments.clone() {
+            for f2 in c2.fragments.clone() {
+                self.between_fragments(&mut conflicts, exclusive, &f1, &f2);
+            }
+        }
+        conflicts
+    }
+
+    fn types_conflict(&self, a: &TypeRef, b: &TypeRef) -> bool {
+        if a == b {
+            return false;
+        }
+        match (a, b) {
+            (TypeRef::List(x), TypeRef::List(y)) | (TypeRef::NonNull(x), TypeRef::NonNull(y)) => {
+                self.types_conflict(x, y)
+            }
+            (TypeRef::List(_), _) | (_, TypeRef::List(_)) => true,
+            (TypeRef::NonNull(_), _) | (_, TypeRef::NonNull(_)) => true,
+            (TypeRef::Named(x), TypeRef::Named(y)) => {
+                (self.is_leaf(x) || self.is_leaf(y)) && x != y
+            }
+        }
+    }
+
+    fn find_conflict(
+        &mut self,
+        parent_exclusive: bool,
+        response: &str,
+        d1: &FieldDetail<'a>,
+        d2: &FieldDetail<'a>,
+    ) -> Option<Conflict<'a>> {
+        let exclusive = parent_exclusive
+            || (d1.parent != d2.parent
+                && self.is_object(d1.parent.as_deref())
+                && self.is_object(d2.parent.as_deref()));
+        let (n1, n2) = (d1.node, d2.node);
+        let t1 = d1
+            .def
+            .as_ref()
+            .map(|d| TypeRef::parse(&d.type_text).unwrap_or(TypeRef::Named(d.type_name.clone())));
+        let t2 = d2
+            .def
+            .as_ref()
+            .map(|d| TypeRef::parse(&d.type_text).unwrap_or(TypeRef::Named(d.type_name.clone())));
+        let conflict = |reason: String| Conflict {
+            response: response.to_string(),
+            reason,
+            fields1: vec![n1],
+            fields2: vec![n2],
+        };
+        if !exclusive {
+            if n1.name != n2.name {
+                return Some(conflict(format!(
+                    "\"{}\" and \"{}\" are different fields",
+                    n1.name, n2.name
+                )));
+            }
+            if !same_arguments(&n1.args, &n2.args) {
+                return Some(conflict("they have differing arguments".into()));
+            }
+        }
+        if let (Some(a), Some(b)) = (&t1, &t2) {
+            if self.types_conflict(a, b) {
+                return Some(conflict(format!(
+                    "they return conflicting types \"{a}\" and \"{b}\""
+                )));
+            }
+        }
+        if let (Some(s1), Some(s2)) = (&n1.selection, &n2.selection) {
+            let p1 = t1.as_ref().map(|t| t.name().to_string());
+            let p2 = t2.as_ref().map(|t| t.name().to_string());
+            let inner = self.sub_selections(exclusive, p1, s1, p2, s2);
+            if !inner.is_empty() {
+                let mut message = String::new();
+                for c in &inner {
+                    if !message.is_empty() {
+                        message.push_str(" and ");
+                    }
+                    message.push_str(&format!(
+                        "subfields \"{}\" conflict because {}",
+                        c.response, c.reason
+                    ));
+                    if message.len() > 1000 {
+                        break;
+                    }
+                }
+                if message.len() > 1000 {
+                    message.truncate(1000);
+                    message.push_str("...");
+                }
+                let mut fields1 = vec![n1];
+                let mut fields2 = vec![n2];
+                for c in &inner {
+                    fields1.extend(c.fields1.iter().copied());
+                    fields2.extend(c.fields2.iter().copied());
+                }
+                return Some(Conflict {
+                    response: response.to_string(),
+                    reason: message,
+                    fields1,
+                    fields2,
+                });
+            }
+        }
+        None
     }
 }
 
+/// The fragment spreads of a selection set, its fields' and inline
+/// fragments' too, in `getFragmentSpreads`'s order.
+fn fragment_spreads(set: &SelSet) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut stack = vec![set];
+    while let Some(s) = stack.pop() {
+        for sel in &s.items {
+            match sel {
+                Selection::Spread {
+                    name,
+                    start,
+                    name_end,
+                    ..
+                } => out.push((name.clone(), *start, *name_end)),
+                Selection::Field(FieldSel {
+                    selection: Some(inner),
+                    ..
+                }) => stack.push(inner),
+                Selection::Inline { selection, .. } => stack.push(selection),
+                Selection::Field(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// Arguments that are the same (`sameArguments`): the same names and
+/// values, objects compared by their fields' names.
+fn same_arguments(a: &[Arg], b: &[Arg]) -> bool {
+    fn canon(v: &Val) -> String {
+        match &v.kind {
+            ValueKind::Variable(n) => format!("$({n})"),
+            ValueKind::Object(fields) => {
+                let mut fields: Vec<&ObjField> = fields.iter().collect();
+                fields.sort_by(|x, y| x.name.cmp(&y.name));
+                format!(
+                    "{{{}}}",
+                    fields
+                        .iter()
+                        .map(|f| format!("{}:{}", f.name, canon(&f.value)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+            ValueKind::List(items) => format!(
+                "[{}]",
+                items.iter().map(canon).collect::<Vec<_>>().join(",")
+            ),
+            ValueKind::Str(s, block) => format!("s({s:?},{block})"),
+            ValueKind::Int(n) => format!("i({n})"),
+            ValueKind::Float(n) => format!("f({n})"),
+            ValueKind::Bool(x) => format!("b({x})"),
+            ValueKind::Null => "null".into(),
+            ValueKind::Enum(e) => format!("e({e})"),
+        }
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|x| {
+        b.iter()
+            .rev()
+            .find(|y| y.name == x.name)
+            .is_some_and(|y| canon(&x.value) == canon(&y.value))
+    })
+}
+
 impl Schema {
-    /// The problems of `query` against the schema: its first syntax
-    /// error, or what the validation rules find, in the order of the text.
+    /// The problems of `query` against the schema, as graphql-js's
+    /// `validate` reports them (its rules, in its order): or its first
+    /// syntax error. A schema without the operation's root type says so
+    /// after them (graphql-js 17's `KnownOperationTypes`).
     pub fn validate(&self, query: &str) -> Vec<Diagnostic> {
         if query.trim().is_empty() {
             return Vec::new();
@@ -2376,9 +3437,28 @@ impl Schema {
             schema: self,
             doc: &doc,
             out: Vec::new(),
+            operation_names: HashMap::new(),
+            fragment_names: HashMap::new(),
+            anonymous: 0,
+            cycles_visited: BTreeSet::new(),
+            spread_path: Vec::new(),
+            spread_index: HashMap::new(),
+            compared_pairs: HashMap::new(),
+            collected: HashMap::new(),
+            compared_fragments: HashMap::new(),
         };
         v.run();
-        v.out
+        let mut out = v.out;
+        for op in &doc.operations {
+            if self.root(&op.kind).and_then(|r| self.get(r)).is_none() {
+                out.push(diag(
+                    op.start,
+                    op.start + op.kind.len().min(1),
+                    format!("Schema is not configured to execute {} operation.", op.kind),
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -2388,6 +3468,392 @@ pub fn syntax_error(query: &str) -> Option<Diagnostic> {
         return None;
     }
     parse(query).err()
+}
+
+// ---------------------------------------------------------------------------
+// Variables (graphql-js's `coerceVariableValues`)
+
+/// graphql-js's `inspect` of a JSON value.
+fn inspect(v: &Json) -> String {
+    fn go(v: &Json, depth: usize) -> String {
+        match v {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            // JavaScript's numbers: `1.0` is `1`.
+            Json::Number(n) => match n.as_f64() {
+                Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+                _ => n.to_string(),
+            },
+            Json::String(s) => serde_json::to_string(s).unwrap_or_default(),
+            Json::Array(items) => {
+                if items.is_empty() {
+                    return "[]".into();
+                }
+                if depth > 2 {
+                    return "[Array]".into();
+                }
+                let mut parts: Vec<String> =
+                    items.iter().take(10).map(|i| go(i, depth + 1)).collect();
+                if items.len() > 10 {
+                    let more = items.len() - 10;
+                    parts.push(if more == 1 {
+                        "... 1 more item".into()
+                    } else {
+                        format!("... {more} more items")
+                    });
+                }
+                format!("[{}]", parts.join(", "))
+            }
+            Json::Object(map) => {
+                if map.is_empty() {
+                    return "{}".into();
+                }
+                if depth > 2 {
+                    return "[Object]".into();
+                }
+                format!(
+                    "{{ {} }}",
+                    map.iter()
+                        .map(|(k, v)| format!("{k}: {}", go(v, depth + 1)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+    }
+    go(v, 1)
+}
+
+/// Where an invalid value is: `.field`, `[2]`.
+#[derive(Debug, Clone)]
+enum PathKey {
+    Field(String),
+    Index(usize),
+}
+
+impl Schema {
+    /// `coerceInputValue`: `errors` gets the path, the value and why.
+    fn coerce(
+        &self,
+        value: &Json,
+        ty: &TypeRef,
+        path: &mut Vec<PathKey>,
+        errors: &mut Vec<(Vec<PathKey>, Json, String)>,
+    ) {
+        if let TypeRef::NonNull(inner) = ty {
+            if !value.is_null() {
+                self.coerce(value, inner, path, errors);
+            } else {
+                errors.push((
+                    path.clone(),
+                    value.clone(),
+                    format!("Expected non-nullable type \"{ty}\" not to be null."),
+                ));
+            }
+            return;
+        }
+        if value.is_null() {
+            return;
+        }
+        if let TypeRef::List(item) = ty {
+            match value {
+                Json::Array(items) => {
+                    for (i, x) in items.iter().enumerate() {
+                        path.push(PathKey::Index(i));
+                        self.coerce(x, item, path, errors);
+                        path.pop();
+                    }
+                }
+                other => self.coerce(other, item, path, errors),
+            }
+            return;
+        }
+        let name = ty.name();
+        let Some(t) = self.get(name) else {
+            return;
+        };
+        match t.kind.as_str() {
+            "INPUT_OBJECT" => {
+                let Json::Object(map) = value else {
+                    errors.push((
+                        path.clone(),
+                        value.clone(),
+                        format!("Expected type \"{name}\" to be an object."),
+                    ));
+                    return;
+                };
+                let mut keys: Vec<String> = Vec::new();
+                for f in &t.input_fields {
+                    match map.get(&f.name) {
+                        None => {
+                            if f.default.is_some() {
+                                keys.push(f.name.clone());
+                            } else if f.type_text.ends_with('!') {
+                                errors.push((
+                                    path.clone(),
+                                    value.clone(),
+                                    format!(
+                                        "Field \"{}\" of required type \"{}\" was not provided.",
+                                        f.name, f.type_text
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(x) => {
+                            keys.push(f.name.clone());
+                            path.push(PathKey::Field(f.name.clone()));
+                            self.coerce(x, &type_of(f), path, errors);
+                            path.pop();
+                        }
+                    }
+                }
+                let known: Vec<String> = t.input_fields.iter().map(|f| f.name.clone()).collect();
+                for k in map.keys() {
+                    if !known.contains(k) {
+                        errors.push((
+                            path.clone(),
+                            value.clone(),
+                            format!(
+                                "Field \"{k}\" is not defined by type \"{name}\".{}",
+                                did_you_mean(None, &suggestion_list(k, &known))
+                            ),
+                        ));
+                    }
+                }
+                if t.one_of {
+                    if keys.len() != 1 {
+                        errors.push((
+                            path.clone(),
+                            value.clone(),
+                            format!("Exactly one key must be specified for OneOf type \"{name}\"."),
+                        ));
+                    }
+                    if let Some(key) = keys.first() {
+                        if map.get(key).is_some_and(Json::is_null) {
+                            let mut at = path.clone();
+                            at.push(PathKey::Field(key.clone()));
+                            errors.push((
+                                at,
+                                Json::Null,
+                                format!("Field \"{key}\" must be non-null."),
+                            ));
+                        }
+                    }
+                }
+            }
+            "ENUM" => {
+                let known: Vec<String> = t.enum_values.iter().map(|e| e.name.clone()).collect();
+                let message = match value {
+                    Json::String(s) if known.contains(s) => None,
+                    Json::String(s) => Some(format!(
+                        "Value \"{s}\" does not exist in \"{name}\" enum.{}",
+                        did_you_mean(Some("the enum value"), &suggestion_list(s, &known))
+                    )),
+                    other => {
+                        let shown = inspect(other);
+                        Some(format!(
+                            "Enum \"{name}\" cannot represent non-string value: {shown}.{}",
+                            did_you_mean(Some("the enum value"), &suggestion_list(&shown, &known))
+                        ))
+                    }
+                };
+                if let Some(m) = message {
+                    errors.push((path.clone(), value.clone(), m));
+                }
+            }
+            "SCALAR" => {
+                let shown = inspect(value);
+                let integer = value.as_f64().filter(|f| f.fract() == 0.0 && f.is_finite());
+                let message = match name {
+                    "Int" => match integer {
+                        None => Some(format!("Int cannot represent non-integer value: {shown}")),
+                        Some(n) if n > f64::from(i32::MAX) || n < f64::from(i32::MIN) => {
+                            Some(format!(
+                                "Int cannot represent non 32-bit signed integer value: {shown}"
+                            ))
+                        }
+                        Some(_) => None,
+                    },
+                    "Float" => (!value.is_number())
+                        .then(|| format!("Float cannot represent non numeric value: {shown}")),
+                    "String" => (!value.is_string())
+                        .then(|| format!("String cannot represent a non string value: {shown}")),
+                    "Boolean" => (!value.is_boolean())
+                        .then(|| format!("Boolean cannot represent a non boolean value: {shown}")),
+                    "ID" => (!(value.is_string() || integer.is_some()))
+                        .then(|| format!("ID cannot represent value: {shown}")),
+                    _ => None,
+                };
+                if let Some(m) = message {
+                    errors.push((path.clone(), value.clone(), m));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The variables' JSON against the variables the query's first
+    /// operation declares, as graphql-js's `coerceVariableValues` says
+    /// it; the problems are placed at the variable's key in `json` (or
+    /// on the whole text when it is missing).
+    pub fn validate_variables(&self, query: &str, json: &str) -> Vec<Diagnostic> {
+        let Ok(doc) = parse(query) else {
+            return Vec::new();
+        };
+        let Some(op) = doc.operations.first() else {
+            return Vec::new();
+        };
+        let text = json.trim();
+        let whole = |m: String| diag(0, json.len(), m);
+        let value: Json = if text.is_empty() {
+            Json::Object(Default::default())
+        } else {
+            match serde_json::from_str(json) {
+                Ok(v) => v,
+                // `{{variables}}` are replaced before it is sent.
+                Err(_) if json.contains("{{") => return Vec::new(),
+                Err(e) => {
+                    let at = byte_of(json, e.line(), e.column());
+                    return vec![diag(
+                        at,
+                        (at + 1).min(json.len()),
+                        format!("The variables are not JSON: {e}"),
+                    )];
+                }
+            }
+        };
+        let Json::Object(inputs) = &value else {
+            return vec![whole(
+                "Variables must be provided as an Object where each property is a variable value."
+                    .into(),
+            )];
+        };
+        let keys = top_level_keys(json);
+        let at_key = |name: &str| {
+            keys.iter()
+                .find(|(k, _, _)| k == name)
+                .map(|(_, s, e)| (*s, *e))
+                .unwrap_or((0, json.len()))
+        };
+        let mut out = Vec::new();
+        for v in &op.vars {
+            let known = self.get(v.ty.name()).filter(|t| t.is_input());
+            if known.is_none() {
+                out.push(whole(format!(
+                    "Variable \"${}\" expected value of type \"{}\" which cannot be used as an input type.",
+                    v.name, v.ty
+                )));
+                continue;
+            }
+            let Some(input) = inputs.get(&v.name) else {
+                if v.default.is_none() && v.ty.non_null() {
+                    out.push(whole(format!(
+                        "Variable \"${}\" of required type \"{}\" was not provided.",
+                        v.name, v.ty
+                    )));
+                }
+                continue;
+            };
+            let (s, e) = at_key(&v.name);
+            if input.is_null() && v.ty.non_null() {
+                out.push(diag(
+                    s,
+                    e,
+                    format!(
+                        "Variable \"${}\" of non-null type \"{}\" must not be null.",
+                        v.name, v.ty
+                    ),
+                ));
+                continue;
+            }
+            let mut errors = Vec::new();
+            self.coerce(input, &v.ty, &mut Vec::new(), &mut errors);
+            for (path, invalid, message) in errors {
+                let mut prefix = format!(
+                    "Variable \"${}\" got invalid value {}",
+                    v.name,
+                    inspect(&invalid)
+                );
+                if !path.is_empty() {
+                    let mut at = v.name.clone();
+                    for k in &path {
+                        match k {
+                            PathKey::Field(f) => at.push_str(&format!(".{f}")),
+                            PathKey::Index(i) => at.push_str(&format!("[{i}]")),
+                        }
+                    }
+                    prefix.push_str(&format!(" at \"{at}\""));
+                }
+                out.push(diag(s, e, format!("{prefix}; {message}")));
+            }
+        }
+        out
+    }
+}
+
+/// The byte offset of a line and column (from 1).
+fn byte_of(text: &str, line: usize, column: usize) -> usize {
+    let mut at = 0;
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i + 1 == line {
+            return (at + column.saturating_sub(1)).min(text.len());
+        }
+        at += l.len();
+    }
+    text.len()
+}
+
+/// The keys of a JSON object's top level, and where each key and its
+/// value are.
+fn top_level_keys(json: &str) -> Vec<(String, usize, usize)> {
+    let bytes = json.as_bytes();
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut expecting_key = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                let end = (i + 1).min(bytes.len());
+                if depth == 1 && expecting_key {
+                    let key = serde_json::from_str::<String>(&json[start..end]).unwrap_or_default();
+                    out.push((key, start, end));
+                    expecting_key = false;
+                }
+                i = end;
+                continue;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                expecting_key = depth == 1 && bytes[i] == b'{';
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 1 {
+                    if let Some(last) = out.last_mut() {
+                        last.2 = i + 1;
+                    }
+                }
+            }
+            b',' if depth == 1 => expecting_key = true,
+            c if depth == 1 && !c.is_ascii_whitespace() && c != b':' => {
+                if let Some(last) = out.last_mut() {
+                    last.2 = last.2.max(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3427,44 +4893,9 @@ directive @cached(ttl: Int!) on FIELD | QUERY
     #[test]
     fn validation_says_what_graphql_says() {
         let s = sdl();
-        // What graphql-js 16.15 says of each query against the same
-        // schema (`buildSchema` + `validate`; its order is the rules',
-        // the IDE's the text's).
-        let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("{ users { id name } }", vec![]),
-            ("query Q($r: Role = ADMIN) { users(role: $r) { id } }", vec![]),
-            ("{ users { nope } }", vec!["Cannot query field \"nope\" on type \"User\". Did you mean \"name\" or \"role\"?"]),
-            ("{ users(nope: 1) { id } }", vec!["Unknown argument \"nope\" on field \"Query.users\". Did you mean \"role\"?"]),
-            ("{ user { id } }", vec!["Field \"user\" argument \"id\" of type \"ID!\" is required, but it was not provided."]),
-            ("{ users(first: \"ten\", role: BOSS) { id } }", vec!["Int cannot represent non-integer value: \"ten\"", "Value \"BOSS\" does not exist in \"Role\" enum."]),
-            ("{ users(filter: { nope: 1, active: null }) { id } }", vec!["Field \"nope\" is not defined by type \"UserFilter\". Did you mean \"name\" or \"role\"?", "Expected value of type \"Boolean!\", found null."]),
-            ("mutation { createUser(input: {}) { id } }", vec!["Field \"NewUser.name\" of required type \"String!\" was not provided."]),
-            ("query Q($x: Nope, $y: Int) { users(first: $z) { id } }", vec!["Unknown type \"Nope\". Did you mean \"Node\" or \"Role\"?", "Variable \"$z\" is not defined by operation \"Q\".", "Variable \"$x\" is never used in operation \"Q\".", "Variable \"$y\" is never used in operation \"Q\"."]),
-            ("query Q($id: String) { user(id: $id) { id } }", vec!["Variable \"$id\" of type \"String\" used in position expecting type \"ID!\"."]),
-            ("{ users @cached { id } }", vec!["Directive \"@cached\" argument \"ttl\" of type \"Int!\" is required, but it was not provided."]),
-            ("query @include(if: true) { users @nope { id } }", vec!["Directive \"@include\" may not be used on QUERY.", "Unknown directive \"@nope\"."]),
-            ("{ users { id { x } role } user(id: 1) }", vec!["Field \"id\" must not have a selection since type \"ID!\" has no subfields.", "Field \"user\" of type \"User\" must have a selection of subfields. Did you mean \"user { ... }\"?"]),
-            ("{ users { ...Missing ...P } } fragment P on Post { id } fragment Q on User { id }", vec!["Unknown fragment \"Missing\".", "Fragment \"P\" cannot be spread here as objects of type \"User\" can never be of type \"Post\".", "Fragment \"Q\" is never used."]),
-            ("query Q($id: ID!) { node(id: $id) { ...F } } fragment F on Node { id ... on User { posts { id } } }", vec![]),
-            ("{ users { id }", vec!["Syntax Error: Expected Name, found <EOF>."]),
-            ("{ users(first: ) { id } }", vec!["Syntax Error: Unexpected \")\"."]),
-            ("{ users(first: 99999999999, role: \"ADMIN\") { id } }", vec!["Int cannot represent non 32-bit signed integer value: 99999999999", "Enum \"Role\" cannot represent non-enum value: \"ADMIN\". Did you mean the enum value \"ADMIN\"?"]),
-            ("{ users(filter: { active: 1, tags: [1, \"a\"] }) { id } }", vec!["Boolean cannot represent a non boolean value: 1", "String cannot represent a non string value: 1"]),
-            ("{ user(id: true) { id } }", vec!["ID cannot represent a non-string and non-integer value: true"]),
-            ("query A { users { id } } query A { users { id } }", vec!["There can be only one operation named \"A\"."]),
-            ("{ users { id } } query B { users { id } }", vec!["This anonymous operation must be the only defined operation."]),
-            ("{ search(text: \"a\") { ... on Post { title } ... on Nope { x } ... on Role { y } } }", vec!["Unknown type \"Nope\". Did you mean \"Node\" or \"Role\"?", "Fragment cannot condition on non composite type \"Role\"."]),
-            ("query Q($u: User) { users { id } }", vec!["Variable \"$u\" cannot be non-input type \"User\".", "Variable \"$u\" is never used in operation \"Q\"."]),
-            ("query Q($f: Boolean) { users @include(if: $f) { id } }", vec!["Variable \"$f\" of type \"Boolean\" used in position expecting type \"Boolean!\"."]),
-            ("query Q($n: Int) { users(filter: { active: true, tags: $n }) { id } }", vec!["Variable \"$n\" of type \"Int\" used in position expecting type \"[String!]\"."]),
-        ];
-        for (query, expected) in cases {
-            let mut ours = problems(&s, query);
-            let mut theirs: Vec<String> = expected.iter().map(|m| m.to_string()).collect();
-            ours.sort();
-            theirs.sort();
-            assert_eq!(ours, theirs, "{query}");
-        }
+        // The comparison with graphql-js itself, case by case, is
+        // tests/graphql_js.rs; here, what the IDE adds.
+        assert!(problems(&s, "{ users { id } }").is_empty());
         // A schema without subscriptions says so (graphql-js 17's rule).
         assert_eq!(
             problems(&s, "subscription { x }"),
@@ -3484,6 +4915,48 @@ directive @cached(ttl: Int!) on FIELD | QUERY
         assert_eq!(&q[d[0].start..d[0].end], "nope");
         assert_eq!(syntax_error("{ a"), s.validate("{ a").pop());
         assert!(s.validate("  ").is_empty());
+    }
+
+    #[test]
+    fn the_variables_are_checked_against_their_types() {
+        let s = sdl();
+        let query = "query Q($id: ID!, $f: UserFilter) { user(id: $id) { id } }";
+        let at = |json: &str| -> Vec<(String, String)> {
+            s.validate_variables(query, json)
+                .into_iter()
+                .map(|d| (json[d.start..d.end].to_string(), d.message))
+                .collect()
+        };
+        // Each problem under its variable: the key and its value.
+        let json = "{\n  \"id\": \"1\",\n  \"f\": { \"active\": 3 }\n}";
+        assert_eq!(
+            at(json),
+            [(
+                "\"f\": { \"active\": 3 }".to_string(),
+                "Variable \"$f\" got invalid value 3 at \"f.active\"; Boolean cannot represent a non boolean value: 3".to_string()
+            )]
+        );
+        // A missing one: the whole text.
+        let missing = s.validate_variables(query, "{}");
+        assert_eq!(
+            missing[0].message,
+            "Variable \"$id\" of required type \"ID!\" was not provided."
+        );
+        assert_eq!((missing[0].start, missing[0].end), (0, 2));
+        // Nothing to say of an empty text when nothing is required, nor
+        // of `{{variables}}` replaced before sending.
+        assert!(s
+            .validate_variables("query Q($f: UserFilter) { users { id } }", " ")
+            .is_empty());
+        assert!(s.validate_variables(query, "{\"id\": {{id}}}").is_empty());
+        // JSON that is not: where it breaks.
+        let d = s.validate_variables(query, "{\"id\": 1,}");
+        assert_eq!(d.len(), 1);
+        assert!(d[0].message.starts_with("The variables are not JSON"));
+        assert_eq!(d[0].start, 9);
+        assert!(s.validate_variables(query, "[1]")[0]
+            .message
+            .starts_with("Variables must be provided as an Object"));
     }
 
     #[test]

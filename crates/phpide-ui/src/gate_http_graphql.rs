@@ -176,6 +176,23 @@ fn gate_http_graphql_schema_file_completion_and_problems() {
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
     assert_eq!(tab_body(&h).graphql_variables, "{\"id\": ");
+    // A value of the wrong type, as graphql-js's coerceVariableValues
+    // words it, under the variables.
+    for c in "true}".chars() {
+        h.event(egui::Event::Text(c.to_string()));
+        h.run_steps(1);
+    }
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(
+        h.query_all_by_label_contains(
+            "Variable \"$id\" got invalid value true; ID cannot represent value: true"
+        )
+        .next()
+        .is_some(),
+        "{:?}",
+        tab_body(&h).graphql_variables
+    );
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::S);
     h.run_steps(3);
     drop(h);

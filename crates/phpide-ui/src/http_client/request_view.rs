@@ -120,7 +120,10 @@ pub(crate) fn code_area(
 ) -> bool {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let colors = super::highlight::Palette::of(ui.ctx(), font);
-    let marks = super::highlight::Marks { vars, found: &[] };
+    let marks = super::highlight::Marks {
+        vars,
+        ..Default::default()
+    };
     let mut layouter = super::highlight::layouter(language, marks, &colors, true);
     let response = ui.add(
         egui::TextEdit::multiline(text)
@@ -970,6 +973,7 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
                 egui::Id::new(("http-gql-vars", id)),
                 &query,
                 vars,
+                schema,
             );
             if browse && !tab.schema_file.busy() {
                 tab.schema_file.start(
