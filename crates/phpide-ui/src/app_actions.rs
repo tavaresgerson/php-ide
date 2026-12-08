@@ -118,6 +118,7 @@ impl PhpIdeApp {
                 Some(index) => crate::http_client::save_tab(self, index),
                 None => self.save_command(),
             },
+            Command::SaveAll => self.save_all_command(),
             Command::NewFile => {
                 self.ws.new_file();
                 // New files use the separator chosen in the settings.
@@ -498,18 +499,30 @@ impl PhpIdeApp {
         }
     }
 
-    pub(crate) fn save_active(&mut self) {
+    /// Ctrl+S: a file with actions on save runs them first (it is saved
+    /// when they end); anything else is saved now.
+    pub(crate) fn save_command(&mut self) {
         let active = self.ws.active;
-        self.save_buffer_at(active);
+        if active < self.ws.buffers.len() {
+            self.save_files_then(vec![active], None);
+        }
     }
 
-    /// Ctrl+S: a JavaScript/TypeScript file with actions on save runs them
-    /// first (the file is saved when they end); anything else is saved now.
-    /// Saving before a run stays immediate (`save_active`).
-    pub(crate) fn save_command(&mut self) {
-        if !self.start_save_actions(self.ws.active) {
-            self.save_active();
+    /// Save All: every modified file, each after its actions on save.
+    pub(crate) fn save_all_command(&mut self) {
+        let dirty: Vec<usize> = (0..self.ws.buffers.len())
+            .filter(|i| self.ws.buffers[*i].dirty)
+            .collect();
+        if dirty.is_empty() {
+            self.ws.message = "Nothing to save".to_string();
+            return;
         }
+        self.save_files_then(
+            dirty,
+            Some(Box::new(|app, report| {
+                app.ws.message = report.summary();
+            })),
+        );
     }
 
     /// Salva um buffer específico: escrita atômica (NFR-007-01), erro com
@@ -564,28 +577,6 @@ impl PhpIdeApp {
             }
         }
         true
-    }
-
-    pub(crate) fn save_all_dirty(&mut self) -> close::SaveReport {
-        let indices: Vec<usize> = (0..self.ws.buffers.len()).collect();
-        self.save_dirty_indices(&indices)
-    }
-
-    pub(crate) fn save_dirty_indices(&mut self, indices: &[usize]) -> close::SaveReport {
-        let descriptors: Vec<_> = indices
-            .iter()
-            .map(|index| {
-                (
-                    *index,
-                    self.ws
-                        .buffers
-                        .get(*index)
-                        .and_then(|buffer| buffer.path.clone()),
-                    self.ws.buffers.get(*index).map(|b| b.dirty).unwrap_or(true),
-                )
-            })
-            .collect();
-        close::save_dirty_indices(&descriptors, |index| self.save_buffer_at(index))
     }
 
     pub(crate) fn any_dirty(&self) -> bool {
@@ -789,7 +780,11 @@ impl PhpIdeApp {
     /// temporária sobre o RunManager (T-RUN-002-01): validação de campos,
     /// cwd, env e sessão com output/estado no painel Run.
     pub(crate) fn run_current_php(&mut self) {
-        self.save_active();
+        // The file is saved first (after its actions on save).
+        self.save_active_then(|app| app.run_current_php_saved());
+    }
+
+    fn run_current_php_saved(&mut self) {
         let Some(path) = self.ws.active_buffer().and_then(|b| b.path.clone()) else {
             self.ws.message = "save the file before running it".to_string();
             return;
@@ -892,7 +887,10 @@ impl PhpIdeApp {
             self.ws.message = "a debug session is already active".to_string();
             return;
         }
-        self.save_active();
+        self.save_active_then(|app| app.debug_run_saved());
+    }
+
+    fn debug_run_saved(&mut self) {
         let Some(path) = self.ws.active_buffer().and_then(|b| b.path.clone()) else {
             self.ws.message = "save the file before debugging it".to_string();
             return;

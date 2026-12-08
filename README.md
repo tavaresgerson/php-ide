@@ -76,15 +76,35 @@ offline through tree-sitter.
   info, go to declaration/implementation/type/source definition, find
   usages, call hierarchy, rename, quick fixes and refactorings, optimize
   imports (Ctrl+Alt+O), reformat, code lenses, inlay hints, semantic
-  highlighting, folding, extend selection, JSX tags renamed in pairs, and
-  imports updated when a file moves in the Project view.
+  highlighting, folding, extend selection, and the names of a JSX or HTML
+  tag and its closing tag edited together (typing, several carets, paste,
+  fragments; one undo step).
+- Imports and references updated when a file or folder moves — in the
+  Project view, outside the IDE (`git mv`, a terminal, another program),
+  or while it was closed (found when the project opens, from what the IDE
+  kept of its files and from Git); offered in a notification, or applied
+  at once if Settings say so. Besides the TypeScript server's imports, the
+  IDE itself updates what no server does: `@import`/`@use`/`@forward`/
+  `url()` in CSS, SCSS and Less, `src`/`href`/`srcset` in HTML, imports in
+  Vue, Svelte and Astro components, and imports of styles and assets in
+  code. The files move at once; the edits follow when the server answers,
+  with progress and Cancel in the status bar, as one step of Undo Last
+  Refactoring.
 - The project's linters and formatter beside the language server, each
   with its own problems and fixes: ESLint, Biome, Oxlint, Oxfmt and dprint
-  start when the project configures and installs them. A project formatted
-  by Prettier is not reformatted by the IDE.
+  start when the project configures and installs them; Prettier runs from
+  the project's `node_modules` (2 or 3, with its configuration, plugins and
+  ignore files) for every file type it formats.
+- What is missing can be installed from the status bar, Settings and
+  Services: the language servers into the IDE's own folder, the project's
+  tools into its `devDependencies` (with its package manager, after you
+  confirm), and Node.js itself (the official LTS build, checked against
+  its SHA-256) when the system has none.
 - Optional actions on save (organize imports, fix what the linters can fix,
-  reformat) and format while typing, in Settings › Languages & Frameworks ›
-  JavaScript and TypeScript.
+  reformat) on every save — Ctrl+S, Save All, before a run or a Git
+  command, on close — in the background with progress and Cancel, and
+  format while typing with whoever formats the project, in Settings ›
+  Languages & Frameworks › JavaScript and TypeScript.
 
 ### Editor and navigation
 

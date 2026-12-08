@@ -72,6 +72,9 @@ pub fn status_bar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     Some(path) => frontend_server_widget(app, ui, &path),
                     None => language_server_widget(app, ui),
                 }
+                save_actions_widget(app, ui);
+                imports_widget(app, ui);
+                fe_install_widget(app, ui);
                 debug_listen_widget(app, ui);
                 readonly_widget(app, ui);
                 branch_widget(app, ui);
@@ -441,17 +444,36 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
             format!("{label}: {}", crate::settings_frontend::status_text(status))
         })
         .collect();
-    if !servers.is_empty() {
+    if let Some(helper) = app
+        .fe
+        .prettier
+        .as_ref()
+        .filter(|_| crate::prettier::accepts(path))
+    {
+        lines.push(format!(
+            "{}: {}",
+            helper.label(),
+            crate::settings_frontend::prettier_status(&helper.state())
+        ));
+    }
+    if !servers.is_empty() || app.fe.prettier.is_some() {
         lines.push(format!("Formats with: {}", app.fe.plan.formatter_name()));
     }
-    lines.extend(app.fe.plan.missing.iter().cloned());
+    lines.extend(app.fe.plan.missing.iter().map(|m| m.reason.clone()));
     lines.extend(app.fe.failed.iter().cloned());
+    let installs = app.fe.plan.installs();
     let (text, icon, tone) = if !app.settings.frontend_servers {
         lines.push("Turned off in Settings › JavaScript and TypeScript".into());
         (
             "Frontend servers off".to_string(),
             IconId::Info,
             Tone::Neutral,
+        )
+    } else if servers.is_empty() && !installs.is_empty() {
+        (
+            "Frontend tools missing".to_string(),
+            IconId::Warning,
+            Tone::Warning,
         )
     } else if servers.is_empty() {
         (
@@ -480,6 +502,8 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
             .any(|(_, _, s)| matches!(s, LspStatus::Failed(_)))
         {
             (text, IconId::Error, Tone::Error)
+        } else if !installs.is_empty() {
+            (text, IconId::Warning, Tone::Warning)
         } else if servers
             .iter()
             .any(|(_, _, s)| matches!(s, LspStatus::Starting))
@@ -500,6 +524,20 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
             ui.label(egui::RichText::new(line).weak().small());
         }
         menu_separator(ui);
+        let busy = app.fe_install.as_ref().is_some_and(|j| j.running());
+        for install in &installs {
+            let label = match install {
+                crate::fe_install::Install::Project(package) => {
+                    format!("Add {package} to the Project…")
+                }
+                crate::fe_install::Install::Ide { set, .. } => format!("Install {}…", set.label()),
+                crate::fe_install::Install::Node => "Download Node.js…".to_string(),
+            };
+            if menu_item(ui, Some(IconId::Download), &label, "", !busy).clicked() {
+                app.request_fe_install(install.clone());
+                ui.close();
+            }
+        }
         if menu_item(
             ui,
             Some(IconId::Refresh),
@@ -538,6 +576,114 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
         {
             app.settings_dialog
                 .open(crate::settings_dialog::SettingsPage::JavaScript);
+            ui.close();
+        }
+    });
+}
+
+/// Actions on save running: the step and the file, with Cancel.
+fn save_actions_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
+    let Some(progress) = app.save_actions.progress() else {
+        return;
+    };
+    let response = StatusItem::new(format!("Actions on save: {progress}"))
+        .icon(IconId::Loader)
+        .tooltip("The file is saved when its actions end — click to cancel them")
+        .show(ui);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
+    egui::Popup::menu(&response).show(|ui| {
+        if menu_item(ui, Some(IconId::Close), "Cancel (save as is)", "", true).clicked() {
+            app.cancel_save_actions();
+            ui.close();
+        }
+    });
+}
+
+/// Imports updated after a move: in progress (with Cancel), or offered
+/// for files moved outside the IDE.
+fn imports_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
+    if let Some((moved, elapsed)) = app.moves.progress() {
+        let tooltip = if moved == 0 {
+            "Reading the moved files — click to cancel".to_string()
+        } else {
+            format!(
+                "{} moved; the language server is computing the imports to update ({} s) — \
+                 click to cancel",
+                crate::fe_moves::count(moved, "item"),
+                elapsed.as_secs()
+            )
+        };
+        let response = StatusItem::new("Updating imports…")
+            .icon(IconId::Loader)
+            .tooltip(tooltip)
+            .show(ui);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        egui::Popup::menu(&response).show(|ui| {
+            if menu_item(
+                ui,
+                Some(IconId::Close),
+                "Cancel (leave the imports)",
+                "",
+                true,
+            )
+            .clicked()
+            {
+                app.cancel_import_updates();
+                ui.close();
+            }
+        });
+        return;
+    }
+    let Some(pending) = &app.moves.pending else {
+        return;
+    };
+    let response = StatusItem::new("Update imports?")
+        .icon(IconId::Info)
+        .tone(Tone::Info)
+        .tooltip(pending.question())
+        .show(ui);
+    egui::Popup::menu(&response).show(|ui| {
+        if menu_item(ui, Some(IconId::Success), "Update Imports", "", true).clicked() {
+            app.answer_moved_outside(true);
+            ui.close();
+        }
+        if menu_item(ui, Some(IconId::Close), "Ignore", "", true).clicked() {
+            app.answer_moved_outside(false);
+            ui.close();
+        }
+        if menu_item(
+            ui,
+            Some(IconId::Settings),
+            "Always Update Imports",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.settings.js_imports_on_outside_move = "always".to_string();
+            app.persist_settings();
+            app.answer_moved_outside(true);
+            ui.close();
+        }
+    });
+}
+
+/// An install of a frontend tool running, with Cancel.
+fn fe_install_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
+    let Some(job) = app.fe_install.as_ref().filter(|j| j.running()) else {
+        return;
+    };
+    let response = StatusItem::new(job.title.clone())
+        .icon(IconId::Loader)
+        .tooltip(job.status().to_string())
+        .show(ui);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(200));
+    egui::Popup::menu(&response).show(|ui| {
+        if menu_item(ui, Some(IconId::Close), "Cancel Install", "", true).clicked() {
+            app.cancel_fe_install();
             ui.close();
         }
     });

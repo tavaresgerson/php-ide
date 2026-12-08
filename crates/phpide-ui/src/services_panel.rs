@@ -19,6 +19,9 @@ use crate::PhpIdeApp;
 pub(crate) enum ServiceAction {
     RestartPhpServer,
     RestartFrontendServers,
+    Install(crate::fe_install::Install),
+    CancelInstall,
+    CancelSaveActions,
     ShowLog(Option<ServerRef>),
     StopRun(phpide_run::SessionId),
     RerunRun(phpide_run::SessionId),
@@ -111,7 +114,34 @@ pub(crate) fn groups(app: &PhpIdeApp) -> Vec<(&'static str, Vec<ServiceRow>)> {
             )],
         });
     }
-    for reason in app.fe.plan.missing.iter().chain(&app.fe.failed) {
+    if let Some(helper) = &app.fe.prettier {
+        let state = helper.state();
+        servers.push(ServiceRow {
+            name: format!("{} (formatter)", helper.label()),
+            state: crate::settings_frontend::prettier_status(&state),
+            health: match state {
+                crate::prettier::HelperState::Starting => Health::Busy,
+                crate::prettier::HelperState::Ready(_) => Health::Running,
+                crate::prettier::HelperState::Failed(_) => Health::Failed,
+            },
+            actions: Vec::new(),
+        });
+    }
+    let installing = app.fe_install.as_ref().is_some_and(|j| j.running());
+    for missing in &app.fe.plan.missing {
+        servers.push(ServiceRow {
+            name: missing.reason.clone(),
+            state: String::new(),
+            health: Health::Stopped,
+            actions: match &missing.install {
+                Some(install) if !installing => {
+                    vec![(install.button(), ServiceAction::Install(install.clone()))]
+                }
+                _ => Vec::new(),
+            },
+        });
+    }
+    for reason in &app.fe.failed {
         servers.push(ServiceRow {
             name: reason.clone(),
             state: String::new(),
@@ -216,25 +246,52 @@ pub(crate) fn groups(app: &PhpIdeApp) -> Vec<(&'static str, Vec<ServiceRow>)> {
     groups.push(("Databases", databases));
 
     // Background.
-    groups.push((
-        "Background",
-        vec![ServiceRow {
-            name: "File watcher".to_string(),
-            state: match &app.watcher {
-                Some(watcher) if watcher.polling => {
-                    "polling the project (the system's watcher was refused)".to_string()
-                }
-                Some(_) => "watching the project".to_string(),
-                None => "stopped".to_string(),
+    let mut background = Vec::new();
+    background.push(ServiceRow {
+        name: "File watcher".to_string(),
+        state: match &app.watcher {
+            Some(watcher) if watcher.polling => {
+                "polling the project (the system's watcher was refused)".to_string()
+            }
+            Some(_) => "watching the project".to_string(),
+            None => "stopped".to_string(),
+        },
+        health: match &app.watcher {
+            Some(watcher) if watcher.polling => Health::Busy,
+            Some(_) => Health::Running,
+            None => Health::Stopped,
+        },
+        actions: Vec::new(),
+    });
+    if let Some(job) = &app.fe_install {
+        background.push(ServiceRow {
+            name: job.title.clone(),
+            state: match &job.result {
+                None => job.status().to_string(),
+                Some(Ok(done)) => done.clone(),
+                Some(Err(error)) => format!("failed: {error}"),
             },
-            health: match &app.watcher {
-                Some(watcher) if watcher.polling => Health::Busy,
-                Some(_) => Health::Running,
-                None => Health::Stopped,
+            health: match &job.result {
+                None => Health::Busy,
+                Some(Ok(_)) => Health::Stopped,
+                Some(Err(_)) => Health::Failed,
             },
-            actions: Vec::new(),
-        }],
-    ));
+            actions: if job.running() {
+                vec![("Cancel", ServiceAction::CancelInstall)]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    if let Some(progress) = app.save_actions.progress() {
+        background.push(ServiceRow {
+            name: "Actions on save".to_string(),
+            state: progress,
+            health: Health::Busy,
+            actions: vec![("Cancel", ServiceAction::CancelSaveActions)],
+        });
+    }
+    groups.push(("Background", background));
     groups
 }
 
@@ -311,6 +368,9 @@ pub(crate) fn run(app: &mut PhpIdeApp, action: ServiceAction) {
     match action {
         ServiceAction::RestartPhpServer => app.restart_lsp(),
         ServiceAction::RestartFrontendServers => app.restart_frontend_servers(),
+        ServiceAction::Install(install) => app.request_fe_install(install),
+        ServiceAction::CancelInstall => app.cancel_fe_install(),
+        ServiceAction::CancelSaveActions => app.cancel_save_actions(),
         ServiceAction::ShowLog(server) => {
             app.intel.log_server = server;
             app.intel.log_open = true;

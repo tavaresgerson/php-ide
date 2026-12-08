@@ -5,14 +5,15 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
 use super::*;
 use crate::app_lsp::{client_of, running_client, ServerRef};
 use crate::design::components::{Dialog, ListRow, TextInput};
 
 /// How long the pointer rests on a word before its documentation shows.
 const HOVER_DELAY: Duration = Duration::from_millis(500);
+/// How long after `;`, `}` or Enter (with no more typing) the project's
+/// formatter formats what was typed.
+pub(crate) const ON_TYPE_DELAY: Duration = Duration::from_millis(300);
 const POPUP_WIDTH: f32 = 460.0;
 /// Quick documentation (hover): as wide as its longest line, up to this.
 const HOVER_MAX_WIDTH: f32 = 600.0;
@@ -30,14 +31,38 @@ pub struct IntelState {
     pub resolving_action: Option<(ServerRef, mpsc::Receiver<Value>)>,
     /// Optimize Imports in flight: its server, file, revision and answer.
     pub organizing: Option<(ServerRef, PathBuf, u64, mpsc::Receiver<Value>)>,
-    /// Format on type in flight: file, revision and answer.
-    pub on_type: Option<(PathBuf, u64, mpsc::Receiver<Value>)>,
+    /// Format on type in flight.
+    pub on_type: Option<OnTypeRequest>,
+    /// A typed `;`, `}` or Enter to format once typing pauses.
+    pub on_type_due: Option<OnTypeDue>,
     /// The other half of the JSX tag at the caret (linked editing).
     pub linked: Option<LinkedState>,
     pub structure: Option<StructureState>,
     pub log_open: bool,
     /// Whose log the log dialog shows (the PHP server when `None`).
     pub log_server: Option<ServerRef>,
+}
+
+/// Format on type asked: the answer, and what of it applies.
+pub struct OnTypeRequest {
+    pub path: PathBuf,
+    pub revision: u64,
+    pub rx: mpsc::Receiver<Value>,
+    /// The chars the typed character formats (`None`: the server's own
+    /// on-type formatting, applied whole).
+    pub range: Option<(usize, usize)>,
+    /// Chars left alone (the new line after Enter: its indentation is the
+    /// user's).
+    pub keep_out: Option<(usize, usize)>,
+}
+
+/// A typed character waiting for typing to pause.
+pub struct OnTypeDue {
+    pub path: PathBuf,
+    pub revision: u64,
+    pub caret: usize,
+    pub typed: char,
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -92,119 +117,50 @@ pub struct ActionsState {
     selected: usize,
 }
 
-impl IntelState {
-    /// Tests: how many linked ranges the caret has.
-    #[cfg(test)]
-    pub(crate) fn linked_ranges(&self) -> usize {
-        self.linked.as_ref().map_or(0, |l| l.ranges.len())
-    }
-}
-
-/// Ranges edited together (a JSX tag's opening and closing names).
+/// Linked ranges asked for the caret (linked editing): the view keeps
+/// the ranges once they arrive ([`phpide_editor::LinkedEditing`]).
 pub struct LinkedState {
     path: PathBuf,
     revision: u64,
     caret: usize,
-    ranges: Vec<(usize, usize)>,
     rx: Option<mpsc::Receiver<Value>>,
 }
 
-/// JSX may be in these files.
-fn jsx_file(path: &Path) -> bool {
+/// Files whose tags have linked names: JSX (TypeScript) and HTML.
+fn linked_file(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("tsx" | "jsx" | "js")
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("tsx" | "jsx" | "js" | "html" | "htm")
     )
 }
 
-/// The caret is in a tag name: `<Name` or `</Name`.
-fn in_tag_name(doc: &phpide_core::Document, caret: usize) -> bool {
-    let (word, start) = completion::word_around(doc, caret);
-    if word.is_empty() || start == 0 {
-        return false;
-    }
-    let rope = doc.rope();
-    match rope.char(start - 1) {
-        '<' => true,
-        '/' => start >= 2 && rope.char(start - 2) == '<',
-        _ => false,
+/// The word pattern of tag names when the server sends none.
+fn fallback_pattern(path: &Path) -> &'static str {
+    if fe_servers::FeKind::Html.accepts(path) {
+        phpide_editor::linked::HTML_WORD_PATTERN
+    } else {
+        phpide_editor::linked::JSX_TAG_PATTERN
     }
 }
 
-/// Text edits to apply, and the linked ranges once they are applied.
-type Mirror = (Vec<Value>, Vec<(usize, usize)>);
-
-/// The edits that copy a change made inside one linked range to the
-/// others, and the ranges once they are applied. `None` unless the only
-/// change since the ranges were asked lies inside one of them, at the caret.
-fn mirror_linked(doc: &phpide_core::Document, state: &LinkedState, caret: usize) -> Option<Mirror> {
-    let applied = doc.changes_since(state.revision)?;
-    let [set] = applied.as_slice() else {
-        return None;
-    };
-    let [change] = set.changes.changes() else {
-        return None;
-    };
-    let k = state
-        .ranges
-        .iter()
-        .position(|(a, b)| *a <= change.start && change.end <= *b)?;
-    let (a, b) = state.ranges[k];
-    let delta = change.text.chars().count() as isize - (change.end - change.start) as isize;
-    let new_b = (b as isize + delta).max(a as isize) as usize;
-    if !(a <= caret && caret <= new_b) || new_b > doc.len_chars() {
-        return None;
+/// The caret is in a tag name: `<Name`, `</Name`, or the empty name of a
+/// fragment (`<>`, `</>`).
+fn in_tag_name(doc: &phpide_core::Document, caret: usize) -> bool {
+    let rope = doc.rope();
+    let caret = caret.min(rope.len_chars());
+    let name = |c: char| c.is_alphanumeric() || matches!(c, ':' | '-' | '.' | '_' | '$');
+    let mut start = caret;
+    while start > 0 && name(rope.char(start - 1)) {
+        start -= 1;
     }
-    let text = doc.rope().slice(a..new_b).to_string();
-    if text
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '/'))
-    {
-        return None;
+    match start.checked_sub(1).map(|i| rope.char(i)) {
+        Some('<') => true,
+        Some('/') => start >= 2 && rope.char(start - 2) == '<',
+        _ => false,
     }
-    // The ranges in the text as it is now, the edited one first.
-    let shift = |p: usize| {
-        if p >= b {
-            (p as isize + delta) as usize
-        } else {
-            p
-        }
-    };
-    let mut now: Vec<(usize, usize, bool)> = state
-        .ranges
-        .iter()
-        .enumerate()
-        .map(|(j, (s, e))| {
-            if j == k {
-                (a, new_b, false)
-            } else {
-                (shift(*s), shift(*e), true)
-            }
-        })
-        .collect();
-    now.sort_by_key(|r| r.0);
-    let enc = phpide_core::PositionEncoding::Utf16;
-    let mut edits = Vec::new();
-    let mut after = Vec::new();
-    let mut moved: isize = 0;
-    let len = text.chars().count();
-    for (s, e, copy) in now {
-        let start = (s as isize + moved) as usize;
-        if copy {
-            if doc.rope().slice(s..e) != text.as_str() {
-                edits.push(json!({
-                    "range": phpide_lsp::lsp_range(
-                        doc.line_col_encoded(s, enc),
-                        doc.line_col_encoded(e, enc)
-                    ),
-                    "newText": text
-                }));
-            }
-            moved += len as isize - (e - s) as isize;
-        }
-        after.push((start, start + len));
-    }
-    Some((edits, after))
 }
 
 pub struct StructureState {
@@ -308,42 +264,80 @@ impl PhpIdeApp {
 
     // ------------------------------------------------------- format on type
 
-    /// After `typed` in a frontend file: the server's formatting of the
-    /// line (`}`, `;`, Enter), when the setting asks for it and no project
-    /// formatter (Biome, Prettier…) owns the formatting.
+    /// After `typed` in a frontend file: `;`, `}` and Enter format what they
+    /// end, with whoever formats the file — the language server, or the
+    /// project's formatter (Biome, Oxfmt, dprint, Prettier). A server's own
+    /// on-type formatting answers at once; otherwise the statement, block
+    /// or line is formatted as a range once typing pauses
+    /// ([`ON_TYPE_DELAY`]), and only if nothing was typed since.
     pub(crate) fn format_on_type(&mut self, typed: char) {
-        if !self.settings.js_format_on_type
-            || self.fe.plan.formatter != fe_servers::Formatter::Language
-        {
+        if !self.settings.js_format_on_type || !matches!(typed, ';' | '}' | '\n') {
             return;
         }
-        let Some((path, _, _, _, _)) = self.caret_position() else {
+        let Some(buf) = self.ws.active_buffer() else {
             return;
         };
+        let Some(path) = buf.path.clone() else { return };
         if phpide_php::Php::is_php_file(&path) {
             return;
         }
-        self.sync_documents();
-        let Some((path, revision, _, line, col)) = self.caret_position() else {
-            return;
+        let revision = buf.document.revision();
+        let caret = self.cursor_char.min(buf.document.len_chars());
+        let own = match self.fe.formatter_for(&path) {
+            Err(_) => return,
+            Ok(fe_servers::FormatWith::Server(server)) => server
+                .client
+                .capabilities()
+                .on_type_formatting_triggers
+                .iter()
+                .any(|t| t.starts_with(typed)),
+            Ok(fe_servers::FormatWith::Prettier(_)) => false,
         };
-        let Some(lsp) = self.running_lsp_for(&path) else {
-            return;
-        };
-        let triggers = lsp.capabilities().on_type_formatting_triggers;
-        if !triggers.iter().any(|t| t.starts_with(typed)) {
+        if own {
+            self.sync_documents();
+            let Some((path, revision, _, line, col)) = self.caret_position() else {
+                return;
+            };
+            let (tab_size, spaces) = self.settings.indent_options();
+            let Ok(fe_servers::FormatWith::Server(server)) = self.fe.formatter_for(&path) else {
+                return;
+            };
+            let rx = server
+                .client
+                .on_type_formatting(&path, (line, col), typed, tab_size, spaces);
+            self.intel.on_type = Some(OnTypeRequest {
+                path,
+                revision,
+                rx,
+                range: None,
+                keep_out: None,
+            });
             return;
         }
-        let (tab_size, spaces) = self.settings.indent_options();
-        let rx = lsp.on_type_formatting(&path, (line, col), typed, tab_size, spaces);
-        self.intel.on_type = Some((path, revision, rx));
+        self.intel.on_type_due = Some(OnTypeDue {
+            path,
+            revision,
+            caret,
+            typed,
+            at: Instant::now(),
+        });
     }
 
     fn poll_on_type_formatting(&mut self) {
-        let Some((path, revision, rx)) = &self.intel.on_type else {
+        if self
+            .intel
+            .on_type_due
+            .as_ref()
+            .is_some_and(|due| due.at.elapsed() >= ON_TYPE_DELAY)
+        {
+            if let Some(due) = self.intel.on_type_due.take() {
+                self.format_typed_range(due);
+            }
+        }
+        let Some(request) = &self.intel.on_type else {
             return;
         };
-        let value = match rx.try_recv() {
+        let value = match request.rx.try_recv() {
             Ok(value) => value,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -351,92 +345,129 @@ impl PhpIdeApp {
                 return;
             }
         };
-        let (path, revision) = (path.clone(), *revision);
-        self.intel.on_type = None;
+        let Some(request) = self.intel.on_type.take() else {
+            return;
+        };
         // Typed on since: the answer is for an older text.
-        let current = self
+        let Some(text) = self
             .ws
             .buffers
             .iter()
-            .find(|b| b.path.as_ref() == Some(&path))
-            .map(|b| b.document.revision());
-        let edits = value.as_array().cloned().unwrap_or_default();
-        if current != Some(revision) || edits.is_empty() {
+            .find(|b| b.path.as_ref() == Some(&request.path))
+            .filter(|b| b.document.revision() == request.revision)
+            .map(|b| b.document.text())
+        else {
             return;
+        };
+        // A syntax error while typing is normal: nothing to say.
+        let edits = value.as_array().cloned().unwrap_or_default();
+        let edits = match request.range {
+            None => edits,
+            Some(range) => {
+                // The formatter's edits may be coarse (one edit for the
+                // whole file): the text they make is diffed again, and only
+                // what changed around the typed range is kept.
+                let Some(formatted) = crate::fe_format::apply_text_edits(&text, &edits) else {
+                    return;
+                };
+                let changes = crate::fe_format::char_changes(&text, &formatted);
+                let kept = crate::fe_format::changes_in(changes, range, request.keep_out);
+                crate::fe_format::chars_to_edits(&text, &kept)
+            }
+        };
+        if !edits.is_empty() {
+            self.apply_format_edits(&request.path, &edits, "Format on type");
         }
-        let edit = json!({ "changes": { phpide_lsp::path_to_uri(&path): edits } });
-        self.apply_workspace_edit(&edit, "Format on type");
+    }
+
+    /// Formats what a typed character ended, if nothing was typed since.
+    fn format_typed_range(&mut self, due: OnTypeDue) {
+        let Some(text) = self
+            .ws
+            .active_buffer()
+            .filter(|b| b.path.as_ref() == Some(&due.path))
+            .filter(|b| b.document.revision() == due.revision)
+            .map(|b| b.document.text())
+        else {
+            return;
+        };
+        let Some(range) = crate::fe_format::on_type_range(&text, due.caret, due.typed) else {
+            return;
+        };
+        let keep_out = (due.typed == '\n').then(|| crate::fe_format::line_bounds(&text, due.caret));
+        self.sync_documents();
+        let (tab_size, spaces) = self.settings.indent_options();
+        if let Ok(rx) = self
+            .fe
+            .format_request(&due.path, &text, Some(range), tab_size, spaces)
+        {
+            self.intel.on_type = Some(OnTypeRequest {
+                path: due.path,
+                revision: due.revision,
+                rx,
+                range: Some(range),
+                keep_out,
+            });
+        }
     }
 
     // -------------------------------------------------------- linked editing
 
-    /// JSX tags: asks for the linked ranges of the tag name at the caret,
-    /// and copies an edit made in one to the others.
+    /// Linked editing (the name of a JSX or HTML tag and of its closing
+    /// tag): asks the server for the ranges at the caret and hands them to
+    /// the editor view, which copies an edit made in one to the others in
+    /// the same undo step. Asked again when the caret leaves them.
     fn poll_linked_editing(&mut self) {
-        if let Some(state) = self.intel.linked.as_mut() {
-            if let Some(rx) = &state.rx {
-                match rx.try_recv() {
-                    Ok(value) => {
-                        state.rx = None;
-                        let doc = self
-                            .ws
-                            .buffers
-                            .iter()
-                            .find(|b| b.path.as_ref() == Some(&state.path))
-                            .map(|b| &b.document)
-                            .filter(|d| d.revision() == state.revision);
-                        state.ranges = match doc {
-                            Some(doc) => value["ranges"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|r| crate::lsp_features::char_range(doc, r))
-                                .collect(),
-                            None => Vec::new(),
-                        };
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => state.rx = None,
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
-            }
-        }
-        let Some(buf) = self.ws.active_buffer() else {
-            return;
-        };
-        let Some(path) = buf.path.clone().filter(|p| jsx_file(p)) else {
+        let Some(index) = self.editors.focused_buffer(&self.ws) else {
             self.intel.linked = None;
             return;
         };
-        let revision = buf.document.revision();
-        let caret = self.cursor_char.min(buf.document.len_chars());
-        // An edit in one range: the same text in the others.
-        let mirror = self
-            .intel
-            .linked
-            .as_ref()
-            .filter(|s| {
-                s.path == path && s.rx.is_none() && s.revision != revision && s.ranges.len() > 1
-            })
-            .and_then(|s| mirror_linked(&buf.document, s, caret));
-        if let Some((edits, ranges)) = mirror {
-            if !edits.is_empty() {
-                let edit = json!({ "changes": { phpide_lsp::path_to_uri(&path): edits } });
-                self.apply_workspace_edit(&edit, "Rename tag");
+        let buffer = &self.ws.buffers[index];
+        let Some(path) = buffer.path.clone().filter(|p| linked_file(p)) else {
+            self.intel.linked = None;
+            return;
+        };
+        let revision = buffer.document.revision();
+        let answer = match self.intel.linked.as_mut() {
+            Some(state) if state.rx.is_some() => {
+                match state.rx.as_ref().map(mpsc::Receiver::try_recv) {
+                    Some(Ok(value)) => {
+                        state.rx = None;
+                        (state.path == path && state.revision == revision).then_some(value)
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                        state.rx = None;
+                        None
+                    }
+                    _ => None,
+                }
             }
-            let revision = self
-                .ws
-                .active_buffer()
-                .map(|b| b.document.revision())
-                .unwrap_or(revision);
-            self.intel.linked = Some(LinkedState {
-                path,
-                revision,
-                caret: self.cursor_char,
+            _ => None,
+        };
+        let Some((_, view)) = self.editors.focused_view(&self.ws) else {
+            return;
+        };
+        let doc = &self.ws.buffers[index].document;
+        view.sync(doc);
+        let caret = view.primary_caret();
+        if let Some(value) = answer {
+            let ranges: Vec<(usize, usize)> = value["ranges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| crate::lsp_features::char_range(doc, r))
+                .collect();
+            view.linked = phpide_editor::LinkedEditing::new(
                 ranges,
-                rx: None,
-            });
+                value["wordPattern"].as_str(),
+                fallback_pattern(&path),
+            )
+            .filter(|l| l.contains(caret));
+        }
+        if view.linked.as_ref().is_some_and(|l| l.contains(caret)) {
             return;
         }
+        view.linked = None;
         let asked = self
             .intel
             .linked
@@ -445,13 +476,11 @@ impl PhpIdeApp {
         if asked {
             return;
         }
-        if !in_tag_name(&buf.document, caret) {
+        if !in_tag_name(doc, caret) {
             self.intel.linked = None;
             return;
         }
-        let (line, col) = buf
-            .document
-            .line_col_encoded(caret, phpide_core::PositionEncoding::Utf16);
+        let (line, col) = doc.line_col_encoded(caret, phpide_core::PositionEncoding::Utf16);
         self.sync_documents();
         let Some(lsp) = self
             .running_lsp_for(&path)
@@ -465,9 +494,17 @@ impl PhpIdeApp {
             path,
             revision,
             caret,
-            ranges: Vec::new(),
             rx: Some(rx),
         });
+    }
+
+    /// Tests: how many linked ranges the caret has.
+    #[cfg(test)]
+    pub(crate) fn linked_ranges(&mut self) -> usize {
+        self.editors
+            .focused_view(&self.ws)
+            .and_then(|(_, view)| view.linked.as_ref().map(|l| l.ranges().len()))
+            .unwrap_or(0)
     }
 
     // ---------------------------------------------------------- parameter info
@@ -1493,27 +1530,40 @@ impl PhpIdeApp {
             }
             _ => None,
         };
-        let lsp = if phpide_php::Php::is_php_file(&path) {
-            let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
-                self.ws.message = "Reformat Code needs a language server".to_string();
-                return;
-            };
-            if !lsp.capabilities().formatting_provider {
-                self.ws.message = format!("{} cannot format files", self.lsp_name);
-                return;
-            }
-            lsp
-        } else {
-            // The project's formatter (Biome, Oxfmt, dprint) or the
-            // language server; none when Prettier formats the project.
-            match self.fe.formatter_for(&path) {
-                Ok(server) => &server.client,
-                Err(reason) => {
-                    self.ws.message = reason;
-                    return;
+        if !phpide_php::Php::is_php_file(&path) {
+            // The project's formatter (Biome, Oxfmt, dprint, Prettier) or
+            // the language server; a selection formats only itself.
+            let (tab_size, spaces) = self.settings.indent_options();
+            let chars = self
+                .editors
+                .selection(&self.ws)
+                .filter(|(a, b)| a != b)
+                .map(|(a, b)| (a.min(b), a.max(b)));
+            let text = self
+                .ws
+                .active_buffer()
+                .map(|b| b.document.text())
+                .unwrap_or_default();
+            match self
+                .fe
+                .format_request(&path, &text, chars, tab_size, spaces)
+            {
+                Ok(rx) => {
+                    self.intel.formatting = Some((path, revision, rx));
+                    self.ws.message = "Reformatting…".to_string();
                 }
+                Err(reason) => self.ws.message = reason,
             }
+            return;
+        }
+        let Some(lsp) = running_client(&self.lsp, &self.fe, &path) else {
+            self.ws.message = "Reformat Code needs a language server".to_string();
+            return;
         };
+        if !lsp.capabilities().formatting_provider {
+            self.ws.message = format!("{} cannot format files", self.lsp_name);
+            return;
+        }
         let (tab_size, spaces) = self.settings.indent_options();
         let rx = match selection {
             Some(range) if lsp.capabilities().range_formatting_provider => {
@@ -1544,19 +1594,23 @@ impl PhpIdeApp {
                         "The file changed while it was being formatted; try again".into();
                     return;
                 }
+                if let Some(message) = value["formatError"]
+                    .as_str()
+                    .or(value["formatMessage"].as_str())
+                {
+                    self.ws.message = message.to_string();
+                    return;
+                }
                 let edits = value.as_array().cloned().unwrap_or_default();
                 if edits.is_empty() {
                     self.ws.message = "The code is already formatted".to_string();
                     return;
                 }
                 let count = edits.len();
-                let edit = serde_json::json!({
-                    "documentChanges": [{
-                        "textDocument": { "uri": phpide_lsp::path_to_uri(&path), "version": revision },
-                        "edits": edits
-                    }]
-                });
-                if self.apply_workspace_edit(&edit, "Reformat Code").is_some() {
+                if self
+                    .apply_format_edits(&path, &edits, "Reformat Code")
+                    .is_some()
+                {
                     self.ws.message = format!(
                         "Reformatted {}: {count} change{}",
                         path.file_name()

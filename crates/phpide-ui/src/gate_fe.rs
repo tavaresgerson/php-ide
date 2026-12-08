@@ -18,17 +18,17 @@ use crate::app_lsp::ServerRef;
 use crate::fe_servers::{FeKind, Formatter};
 use crate::routing::{LspOrigin, RequestOperation};
 
-fn third_party() -> PathBuf {
+pub(crate) fn third_party() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/node_modules")
 }
 
-fn have(bin: &str) -> bool {
+pub(crate) fn have(bin: &str) -> bool {
     third_party().join(".bin").join(bin).is_file()
 }
 
 /// A server the gate needs is missing: skip and say so, or fail where the
 /// servers are required (CI), so a skip never passes for a check.
-fn skip(reason: &str) {
+pub(crate) fn skip(reason: &str) {
     if std::env::var_os("PHPIDE_REQUIRE_FRONTEND").is_some()
         || std::env::var_os("PHPIDE_REQUIRE_INTEGRATIONS").is_some()
     {
@@ -40,7 +40,10 @@ fn skip(reason: &str) {
 /// Writes `files` under a new project whose `node_modules` holds the
 /// packages named in `modules` (links into `third_party`, under the name
 /// the project imports them by).
-fn project(files: &[(&str, &str)], modules: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn project(
+    files: &[(&str, &str)],
+    modules: &[(&str, &str)],
+) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("app");
     for (name, text) in files {
@@ -58,7 +61,7 @@ fn project(files: &[(&str, &str)], modules: &[(&str, &str)]) -> (tempfile::TempD
     (dir, root)
 }
 
-fn pump_app(app: &mut crate::PhpIdeApp) {
+pub(crate) fn pump_app(app: &mut crate::PhpIdeApp) {
     app.poll_lsp();
     app.handle_lsp_refreshes();
     app.poll_code_lenses();
@@ -71,9 +74,10 @@ fn pump_app(app: &mut crate::PhpIdeApp) {
     app.poll_completion();
     app.poll_intel();
     app.poll_save_actions();
+    app.poll_moves();
 }
 
-fn wait_app(
+pub(crate) fn wait_app(
     label: &str,
     timeout: Duration,
     app: &mut crate::PhpIdeApp,
@@ -106,7 +110,7 @@ fn wait_app(
 }
 
 /// Opens the project with its frontend servers and no PHP server.
-fn open(root: &Path, files: Vec<PathBuf>) -> crate::PhpIdeApp {
+pub(crate) fn open(root: &Path, files: Vec<PathBuf>) -> crate::PhpIdeApp {
     let mut app = crate::PhpIdeApp::new(root.to_path_buf(), false, files);
     if let Some(lsp) = app.lsp.take() {
         lsp.stop();
@@ -118,7 +122,7 @@ fn open(root: &Path, files: Vec<PathBuf>) -> crate::PhpIdeApp {
     app
 }
 
-fn text_of(app: &crate::PhpIdeApp, path: &Path) -> String {
+pub(crate) fn text_of(app: &crate::PhpIdeApp, path: &Path) -> String {
     app.ws
         .buffers
         .iter()
@@ -127,7 +131,7 @@ fn text_of(app: &crate::PhpIdeApp, path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn caret_at(app: &mut crate::PhpIdeApp, path: &Path, needle: &str, offset: usize) {
+pub(crate) fn caret_at(app: &mut crate::PhpIdeApp, path: &Path, needle: &str, offset: usize) {
     app.ws.open_file(path);
     let text = text_of(app, path);
     let byte = text
@@ -536,30 +540,28 @@ fn gate_typescript_7_every_feature() {
     let view = root.join("src/view.tsx");
     caret_at(&mut app, &view, "<div>", 2);
     wait_app("linked ranges", Duration::from_secs(15), &mut app, |app| {
-        app.intel.linked_ranges() == 2
+        app.linked_ranges() == 2
     });
-    {
-        let at = app.cursor_char;
-        app.ws.active_buffer_mut().unwrap().insert(at, "x");
-        app.cursor_char = at + 1;
-        app.editors.set_caret(&mut app.ws, at + 1);
-    }
-    wait_app(
-        "the closing tag",
-        Duration::from_secs(15),
-        &mut app,
-        |app| text_of(app, &view).contains("<dxiv>hi</dxiv>"),
+    app.cursor_char = app.editors.type_text(&mut app.ws, "x");
+    assert!(
+        text_of(&app, &view).contains("<dxiv>hi</dxiv>"),
+        "{}",
+        text_of(&app, &view)
     );
 
-    // Moving math.ts updates the import of main.ts.
+    // Moving math.ts updates the import of main.ts (in the background,
+    // after the move; more in gate_fe_edit).
     let moved = root.join("src/lib/math.ts");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
     app.ws.open_file(&main);
-    app.update_imports_before_move(&math, &moved);
-    assert!(
-        text_of(&app, &main).contains("'./lib/math'"),
-        "{}",
-        text_of(&app, &main)
+    std::fs::rename(&math, &moved).unwrap();
+    app.on_path_moved(&math, &moved);
+    app.update_imports_after_move(vec![(math.clone(), moved.clone())]);
+    wait_app(
+        "the moved import",
+        Duration::from_secs(15),
+        &mut app,
+        |app| text_of(app, &main).contains("'./lib/math'"),
     );
 }
 
@@ -662,9 +664,11 @@ fn gate_linters_and_formatter_with_typescript() {
         .all(|s| matches!(s.client.status(), LspStatus::Running(_))));
 }
 
-/// A project formatted by Prettier is not formatted by the IDE.
+/// A project formatted by Prettier, without Prettier installed, is not
+/// formatted another way (that would fight its formatting): the IDE says
+/// so and offers to add Prettier (installed, it formats: `gate_fe_format`).
 #[test]
-fn gate_prettier_projects_are_not_reformatted() {
+fn gate_prettier_projects_without_prettier_are_not_reformatted() {
     if !have("typescript-language-server") {
         skip("typescript-language-server missing");
         return;
@@ -679,8 +683,19 @@ fn gate_prettier_projects_are_not_reformatted() {
     let file = root.join("a.ts");
     let mut app = open(&root, vec![file.clone()]);
     assert_eq!(app.fe.plan.formatter, Formatter::Prettier);
+    assert!(app
+        .fe
+        .plan
+        .installs()
+        .contains(&crate::fe_install::Install::Project("prettier")));
     app.reformat_code();
-    assert!(app.ws.message.contains("Prettier"), "{}", app.ws.message);
+    assert!(
+        app.ws
+            .message
+            .contains("Prettier is configured but not installed"),
+        "{}",
+        app.ws.message
+    );
     assert!(app.intel.formatting.is_none());
     assert_eq!(text_of(&app, &file), "const   a=1\n");
 }

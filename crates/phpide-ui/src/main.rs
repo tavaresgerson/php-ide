@@ -27,6 +27,12 @@ mod diff_view;
 mod editor_area;
 mod editor_menu;
 mod exec;
+#[cfg(test)]
+mod fe_fake;
+mod fe_format;
+mod fe_install;
+mod fe_moves;
+mod fe_refs;
 mod fe_servers;
 mod file_templates;
 mod header;
@@ -44,6 +50,7 @@ mod markdown_view;
 mod notifications;
 mod palette;
 mod plugins;
+mod prettier;
 mod project_marks;
 mod project_tree;
 mod quick_preview;
@@ -353,8 +360,18 @@ struct PhpIdeApp {
     folding_revision: Option<(PathBuf, u64)>,
     /// A frontend tool's configuration changed: detect the tools again.
     fe_plan_dirty: bool,
-    /// Actions on save of a JavaScript/TypeScript file in progress.
+    /// Where the frontend tools are looked for (the IDE's folder, the PATH).
+    fe_env: fe_install::FeEnv,
+    /// An install of a missing frontend tool, running or just ended.
+    fe_install: Option<fe_install::InstallJob>,
+    /// An install waiting for the user's confirmation.
+    fe_install_confirm: Option<fe_install::Install>,
+    /// Actions on save in progress (each file saved when its actions end).
     save_actions: save_actions::SaveActions,
+    /// Files moved (in the IDE or outside it) and their imports updated.
+    moves: fe_moves::Moves,
+    /// The window had the focus last frame.
+    window_focused: bool,
 
     /// Descoberta do projeto Composer (T-PHP-030-01/02).
     composer: Option<phpide_php::composer::ComposerInfo>,
@@ -467,6 +484,8 @@ impl eframe::App for PhpIdeApp {
     fn on_exit(&mut self) {
         // A clean exit: unsaved buffers were saved or discarded.
         self.recovery.clear();
+        // What finds the moves made while the IDE is closed.
+        self.save_move_state();
         self.windows.unregister();
         let report = self.jobs.shutdown(Duration::from_secs(2));
         self.search.cancel();
@@ -563,6 +582,13 @@ impl PhpIdeApp {
             }
         }
         self.poll_watcher(ctx);
+        // The focus back: Git may know of moves the watcher missed.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.window_focused {
+            self.check_moves_with_git();
+        }
+        self.window_focused = focused;
+        self.poll_moves();
         if !self.welcome_open {
             self.poll_project_services(ctx);
             self.poll_vcs(ctx);
@@ -581,6 +607,7 @@ impl PhpIdeApp {
         self.poll_selection_ranges();
         self.poll_hierarchy();
         self.poll_fe();
+        self.poll_fe_install();
         self.poll_active_file();
         self.poll_syntax();
         self.poll_routed_requests();
@@ -658,11 +685,31 @@ impl PhpIdeApp {
         }
         // Keep reading the window mailbox while idle.
         ctx.request_repaint_after(Duration::from_millis(600));
+        // Format on type, actions on save and installs advance between
+        // keystrokes: polled sooner while one is in flight.
+        if self.intel.on_type_due.is_some()
+            || self.intel.on_type.is_some()
+            || self.save_actions.busy()
+            || self.moves.busy()
+            || self.fe_install.as_ref().is_some_and(|j| j.running())
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         self.event_log.observe(&self.ws.message, &mut self.toasts);
         if self.tw.is_visible(ToolWindow::Notifications) {
             self.event_log.mark_read();
         }
-        self.toasts.show(ctx);
+        match self.toasts.show(ctx) {
+            Some(design::components::ToastEvent::Action(key, action))
+                if key == fe_moves::TOAST_KEY =>
+            {
+                self.answer_moved_outside(action == 0);
+            }
+            Some(design::components::ToastEvent::Dismissed(key)) if key == fe_moves::TOAST_KEY => {
+                self.answer_moved_outside(false);
+            }
+            _ => {}
+        }
         self.completion_popup(ctx);
         self.context_actions_popup(ctx);
         self.file_structure_popup(ctx);
@@ -773,6 +820,7 @@ impl PhpIdeApp {
         }
         self.editor(ui);
         self.dirty_close_modal(ctx);
+        self.fe_install_dialog(ctx);
         crate::database::show_transfer(self, ctx);
         crate::database::show_nosql_prompt(self, ctx);
         http_client::dialogs::show(self, ctx);
@@ -798,6 +846,8 @@ mod gate_db_explorer;
 mod gate_db_nosql;
 #[cfg(test)]
 mod gate_db_transfer;
+#[cfg(test)]
+mod gate_fe_edit;
 #[cfg(test)]
 mod gate_git;
 #[cfg(test)]
@@ -825,6 +875,8 @@ mod gate_ui_ed;
 
 #[cfg(test)]
 mod gate_fe;
+#[cfg(test)]
+mod gate_fe_format;
 
 #[cfg(test)]
 mod gate_http_client;

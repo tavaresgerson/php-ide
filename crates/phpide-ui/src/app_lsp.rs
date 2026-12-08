@@ -1095,7 +1095,7 @@ impl PhpIdeApp {
         self.fe.stop_all();
         self.fe = if self.settings.frontend_servers && self.project_open {
             let (tab_size, spaces) = self.settings.indent_options();
-            fe_servers::FeServers::start(&self.ws.root, tab_size, spaces)
+            fe_servers::FeServers::start(&self.ws.root, tab_size, spaces, &self.fe_env)
         } else {
             fe_servers::FeServers::empty()
         };
@@ -1109,40 +1109,6 @@ impl PhpIdeApp {
         } else {
             format!("Frontend language servers: {}", self.fe.summary())
         };
-    }
-
-    /// Before a file or folder moves: the edits of the servers that update
-    /// imports (TypeScript), applied first. Waits up to 2 s for them.
-    pub(crate) fn update_imports_before_move(&mut self, from: &Path, to: &Path) {
-        let renames = [(from.to_path_buf(), to.to_path_buf())];
-        let moves_code = from.is_dir() || fe_servers::FeKind::TypeScript.accepts(from);
-        if !moves_code {
-            return;
-        }
-        self.sync_documents();
-        let answers: Vec<mpsc::Receiver<Value>> = self
-            .fe
-            .iter()
-            .filter(|s| s.running() && s.client.capabilities().will_rename_files)
-            .map(|s| s.client.will_rename_files(&renames))
-            .collect();
-        for rx in answers {
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(edit) if edit.is_object() && edit.get("code").is_none() => {
-                    if let Some((files, edits)) = self.apply_workspace_edit(&edit, "Update imports")
-                    {
-                        if edits > 0 {
-                            self.ws.message = format!(
-                                "Updated {edits} import{} in {files} file{}",
-                                if edits == 1 { "" } else { "s" },
-                                if files == 1 { "" } else { "s" }
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 
     /// After a move: the servers that watch renames are told.

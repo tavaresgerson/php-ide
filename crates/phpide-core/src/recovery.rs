@@ -115,7 +115,7 @@ impl RecoveryStore {
 }
 
 /// Folder name for a project: readable prefix plus a hash of the path.
-fn project_key(project: &Path) -> String {
+pub fn project_key(project: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     project.hash(&mut hasher);

@@ -276,6 +276,81 @@ impl EditorArea {
         Some((range.start(), range.end()))
     }
 
+    fn focused_pane(&self) -> Pane {
+        if self.split.is_some() {
+            self.focus
+        } else {
+            Pane::Primary
+        }
+    }
+
+    /// Index of the buffer the focused pane shows.
+    pub fn focused_buffer(&self, ws: &Workspace) -> Option<usize> {
+        self.pane_buffer(self.focused_pane(), ws)
+    }
+
+    /// The focused pane's view, and the index of its buffer.
+    pub fn focused_view(&mut self, ws: &Workspace) -> Option<(usize, &mut EditorView)> {
+        let pane = self.focused_pane();
+        let index = self.pane_buffer(pane, ws)?;
+        let (view, _) = self.pane_parts(pane, &ws.buffers[index]);
+        Some((index, view))
+    }
+
+    /// Applies `changes` to the active buffer through the view that shows
+    /// it, as an edit made there (linked tag names follow, undo restores
+    /// the caret); the caret goes to `caret`. Returns the caret after it,
+    /// `None` when the focused view shows another buffer (nothing done).
+    pub fn apply_to_active(
+        &mut self,
+        ws: &mut Workspace,
+        changes: phpide_core::ChangeSet,
+        caret: usize,
+    ) -> Option<usize> {
+        let pane = self.focused_pane();
+        let index = self.pane_buffer(pane, ws).filter(|i| *i == ws.active)?;
+        let buffer = &mut ws.buffers[index];
+        let (view, _) = self.pane_parts(pane, buffer);
+        view.sync(&buffer.document);
+        let edit = phpide_editor::Edit {
+            changes,
+            selection: phpide_editor::Selection::point(caret),
+            kind: phpide_core::EditKind::Other,
+        };
+        view.apply(buffer, edit).then(|| view.primary_caret())
+    }
+
+    /// Tests: an edit made in the focused pane as the keyboard makes it
+    /// (`make` builds it from the text, the selection and the settings).
+    /// Returns the primary caret after it.
+    #[cfg(test)]
+    pub fn edit_focused(
+        &mut self,
+        ws: &mut Workspace,
+        make: impl FnOnce(
+            &phpide_editor::selection::Selection,
+            &Buffer,
+            &phpide_editor::EditConfig,
+        ) -> phpide_editor::Edit,
+    ) -> usize {
+        let pane = self.focused_pane();
+        let index = self.pane_buffer(pane, ws).expect("a buffer");
+        let buffer = &mut ws.buffers[index];
+        let (view, _) = self.pane_parts(pane, buffer);
+        view.sync(&buffer.document);
+        let edit = make(&view.selection, buffer, &view.config);
+        view.apply(buffer, edit);
+        view.primary_caret()
+    }
+
+    /// Tests: types `text` at the focused pane's carets.
+    #[cfg(test)]
+    pub fn type_text(&mut self, ws: &mut Workspace, text: &str) -> usize {
+        self.edit_focused(ws, |selection, buffer, config| {
+            phpide_editor::edit::insert_text(buffer.document.rope(), selection, text, config)
+        })
+    }
+
     /// Moves the caret of the active buffer's view (completion, jumps).
     pub fn set_caret(&mut self, ws: &mut Workspace, pos: usize) {
         let pane = if self.split.is_some() {

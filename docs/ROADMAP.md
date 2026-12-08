@@ -759,7 +759,7 @@ CI run.
       Optimize Imports (Ctrl+Alt+O), reformat (file or selection), format
       on type, code lenses, inlay hints, semantic tokens, folding, extend
       selection, document symbols, Go to Symbol, linked editing of JSX
-      tags, imports updated before a move.
+      tags, imports updated when files move.
 - [x] Linters and formatter of the project beside the language server:
       ESLint, Biome, Oxlint, Oxfmt, dprint; one formatter per file;
       Prettier detected and not run (no language server, no consensus on
@@ -772,6 +772,17 @@ CI run.
 - **Done when:** `gate_fe` runs every feature against TypeScript 7 and
   typescript-language-server, ESLint and Biome beside TypeScript, and a
   Prettier project left alone — in the default build.
+- [x] Prettier run from the project (2 and 3), the missing tools and
+      Node.js installed by the IDE, format on type with every formatter,
+      actions on save on every save, in the background (L-41, L-43, L-46;
+      `gate_fe_format`).
+- [x] Imports updated after every move, in the IDE, outside it (the
+      watcher pairs the moves) or while it was closed (kept signatures,
+      Git), with the references no server updates (styles, markup,
+      components) in the same edit, without waiting for the server; linked
+      editing of JSX and HTML tag names with the server's word pattern,
+      several carets, paste and fragments, in one undo step (L-44, L-45;
+      `gate_fe_edit`).
 
 #### Not scheduled yet
 

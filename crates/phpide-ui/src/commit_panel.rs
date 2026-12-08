@@ -473,8 +473,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     Group::Staged => format!("{name} (Staged)"),
                     _ => name,
                 };
-                app.save_all_quietly();
-                app.open_diff(&ctx, diff_request(group, &status), title);
+                let request = diff_request(group, &status);
+                let ctx = ctx.clone();
+                app.save_all_then(move |app| app.open_diff(&ctx, request, title));
             }
             Act::Open(path) => {
                 app.open_file_tab(&path, false);

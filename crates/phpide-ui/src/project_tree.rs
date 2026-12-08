@@ -1520,14 +1520,9 @@ fn paste(app: &mut PhpIdeApp, ctx: &egui::Context, root: &Path) {
     let target = app.tree.target_dir(root);
     let mut last = None;
     let mut errors = Vec::new();
+    let mut moved = Vec::new();
     for path in &paths {
         let result = if cut {
-            if let Some(name) = path.file_name() {
-                let to = target.join(name);
-                if !to.exists() && !target.starts_with(path) {
-                    app.update_imports_before_move(path, &to);
-                }
-            }
             file_ops::move_into(path, &target)
         } else {
             file_ops::copy_into(path, &target)
@@ -1536,6 +1531,7 @@ fn paste(app: &mut PhpIdeApp, ctx: &egui::Context, root: &Path) {
             Ok(new_path) => {
                 if cut {
                     app.on_path_moved(path, &new_path);
+                    moved.push((path.clone(), new_path.clone()));
                     if let Some(parent) = path.parent() {
                         app.files.reload_dir(&app.jobs, ctx, parent);
                     }
@@ -1547,6 +1543,8 @@ fn paste(app: &mut PhpIdeApp, ctx: &egui::Context, root: &Path) {
     }
     if cut {
         app.tree.clipboard = None;
+        // The imports follow in the background.
+        app.update_imports_after_move(moved);
     }
     app.files.reload_dir(&app.jobs, ctx, &target);
     if !app.files.is_expanded(&target) {
@@ -1767,13 +1765,10 @@ fn dialogs(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 keep = false;
             }
             if keep && (confirm || enter) {
-                let target = path.with_file_name(name.trim());
-                if !name.trim().is_empty() && !name.contains('/') && !target.exists() {
-                    app.update_imports_before_move(&path, &target);
-                }
                 match file_ops::rename(&path, &name) {
                     Ok(new_path) => {
                         app.on_path_moved(&path, &new_path);
+                        app.update_imports_after_move(vec![(path.clone(), new_path.clone())]);
                         if let Some(parent) = new_path.parent() {
                             app.files.reload_dir(&app.jobs, ctx, parent);
                         }
@@ -1937,9 +1932,19 @@ impl PhpIdeApp {
         self.tree.followed = Some(path.to_path_buf());
     }
 
-    /// Open tabs follow a renamed or moved file or folder.
+    /// A file or folder the IDE renamed or moved: the servers are told and
+    /// the open tabs follow (the imports are updated by the caller,
+    /// [`Self::update_imports_after_move`]).
     pub(crate) fn on_path_moved(&mut self, from: &Path, to: &Path) {
+        self.moves
+            .detector
+            .ide_moved(from, to, std::time::Instant::now());
         self.frontend_files_moved(from, to);
+        self.follow_moved_tabs(from, to);
+    }
+
+    /// Open tabs follow a renamed or moved file or folder.
+    pub(crate) fn follow_moved_tabs(&mut self, from: &Path, to: &Path) {
         for buffer in &mut self.ws.buffers {
             if let Some(path) = &buffer.path {
                 if let Ok(rest) = path.strip_prefix(from) {

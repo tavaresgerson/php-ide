@@ -216,7 +216,10 @@ impl PhpIdeApp {
 
     /// Ctrl+Shift+F10 / Ctrl+Shift+F9: the test at the caret, or the file.
     pub(crate) fn run_context(&mut self, debug: bool) {
-        self.save_active();
+        self.save_active_then(move |app| app.run_context_saved(debug));
+    }
+
+    fn run_context_saved(&mut self, debug: bool) {
         let Some(buf) = self.ws.active_buffer() else {
             self.ws.message = "open a PHP file to run it".to_string();
             return;
@@ -305,8 +308,12 @@ impl PhpIdeApp {
     }
 
     /// Runs (or debugs) a configuration in the Run (Debug) tool window.
-    pub(crate) fn run_config(&mut self, mut config: RunConfig, debug: bool) {
-        self.save_all_quietly();
+    /// The modified files are saved first (after their actions on save).
+    pub(crate) fn run_config(&mut self, config: RunConfig, debug: bool) {
+        self.save_all_then(move |app| app.run_config_saved(config, debug));
+    }
+
+    fn run_config_saved(&mut self, mut config: RunConfig, debug: bool) {
         // HTTP collections run in the IDE (no PHP), and have nothing to debug.
         if matches!(config.kind, RunKind::HttpCollection { .. }) {
             self.run_http_collection(config);
@@ -376,14 +383,6 @@ impl PhpIdeApp {
             *coverage = true;
         }
         self.run_config(config, false);
-    }
-
-    pub(crate) fn save_all_quietly(&mut self) {
-        for buffer in &mut self.ws.buffers {
-            if buffer.dirty && buffer.path.is_some() {
-                let _ = buffer.save();
-            }
-        }
     }
 
     pub(crate) fn open_edit_configurations(&mut self) {

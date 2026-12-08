@@ -131,6 +131,9 @@ pub struct EditorView {
     pub(crate) sticky_rows: Vec<(egui::Rect, usize)>,
     pub(crate) last_press: Option<(Instant, egui::Pos2, u8)>,
     pub(crate) minimap: minimap::MinimapState,
+    /// Ranges edited together (a tag's name and its closing tag's), as
+    /// the language server reported them for the caret.
+    pub linked: Option<crate::linked::LinkedEditing>,
 }
 
 impl Default for EditorView {
@@ -173,6 +176,7 @@ impl EditorView {
             sticky_rows: Vec::new(),
             last_press: None,
             minimap: Default::default(),
+            linked: None,
         }
     }
 
@@ -187,10 +191,18 @@ impl EditorView {
                     for change in changes {
                         self.selection = self.selection.map(&change.changes);
                         self.folds.map(&change.changes);
+                        if self
+                            .linked
+                            .as_mut()
+                            .is_some_and(|l| !l.follow(&change.changes))
+                        {
+                            self.linked = None;
+                        }
                     }
                 }
                 None => {
                     self.folds.clear();
+                    self.linked = None;
                 }
             },
             None => {}
@@ -247,17 +259,53 @@ impl EditorView {
         }
         self.sync(&buffer.document);
         let before = self.selection.to_carets();
+        let mut selection = edit.selection;
         if !edit.changes.is_empty() {
             self.folds.map(&edit.changes);
-            buffer.edit(edit.changes, edit.kind, before, edit.selection.to_carets());
+            buffer.edit(
+                edit.changes.clone(),
+                edit.kind,
+                before,
+                selection.to_carets(),
+            );
             self.seen_revision = Some(buffer.document.revision());
+            selection = self.mirror_linked(buffer, &edit.changes, selection);
         }
-        self.selection = edit.selection.clamp(buffer.document.len_chars());
+        self.selection = selection.clamp(buffer.document.len_chars());
         let caret = self.selection.primary().head;
         self.folds.reveal(buffer.document.rope(), caret);
         self.reveal = Some(Reveal::Caret);
         self.blink = Instant::now();
         true
+    }
+
+    /// Linked editing: an edit inside the linked ranges is copied to the
+    /// others, in the same undo step. Returns the selection once copied.
+    fn mirror_linked(
+        &mut self,
+        buffer: &mut Buffer,
+        changes: &phpide_core::ChangeSet,
+        selection: Selection,
+    ) -> Selection {
+        let Some(linked) = self.linked.as_mut() else {
+            return selection;
+        };
+        let caret = selection.primary().head;
+        let Some(mirror) = linked.mirror(changes, buffer.document.rope(), caret) else {
+            self.linked = None;
+            return selection;
+        };
+        if !mirror.keep {
+            self.linked = None;
+        }
+        if mirror.changes.is_empty() {
+            return selection;
+        }
+        let selection = selection.map(&mirror.changes);
+        self.folds.map(&mirror.changes);
+        buffer.amend(mirror.changes, selection.to_carets());
+        self.seen_revision = Some(buffer.document.revision());
+        selection
     }
 
     fn restore(&mut self, buffer: &mut Buffer, carets: Option<phpide_core::Carets>) -> bool {
@@ -561,6 +609,88 @@ mod tests {
         assert_eq!(view.primary_caret(), 5);
         buffer.readonly = true;
         assert!(!view.run(ViewCommand::Undo, &mut buffer, &mut syntax));
+    }
+
+    fn linked_view(text: &str, caret: usize, ranges: Vec<(usize, usize)>) -> (Buffer, EditorView) {
+        let mut buffer = buffer(text);
+        buffer.break_undo_group();
+        let mut view = EditorView::new();
+        view.set_caret(&buffer.document, caret, false);
+        view.linked = crate::linked::LinkedEditing::new(
+            ranges,
+            Some(crate::linked::JSX_TAG_PATTERN),
+            crate::linked::JSX_TAG_PATTERN,
+        );
+        (buffer, view)
+    }
+
+    fn type_in(view: &mut EditorView, buffer: &mut Buffer, text: &str) {
+        let rope = buffer.document.rope().clone();
+        let e = edit::insert_text(&rope, &view.selection, text, &view.config);
+        view.apply(buffer, e);
+    }
+
+    #[test]
+    fn linked_names_are_renamed_in_the_same_undo_step_as_the_typing() {
+        let (mut buffer, mut view) = linked_view("<div>hi</div>", 2, vec![(1, 4), (9, 12)]);
+        let mut syntax = Syntax::for_path(None);
+        type_in(&mut view, &mut buffer, "x");
+        type_in(&mut view, &mut buffer, "y");
+        assert_eq!(buffer.document.text(), "<dxyiv>hi</dxyiv>");
+        assert_eq!(view.primary_caret(), 4);
+        assert_eq!(view.linked.as_ref().unwrap().ranges(), &[(1, 6), (11, 16)]);
+        // One Ctrl+Z: both names, and the caret where it was.
+        assert!(view.run(ViewCommand::Undo, &mut buffer, &mut syntax));
+        assert_eq!(buffer.document.text(), "<div>hi</div>");
+        assert_eq!(view.primary_caret(), 2);
+        assert!(view.linked.is_none(), "undo touched the ranges");
+        assert!(view.run(ViewCommand::Redo, &mut buffer, &mut syntax));
+        assert_eq!(buffer.document.text(), "<dxyiv>hi</dxyiv>");
+
+        // Editing the closing tag renames the opening one; the caret, after
+        // it, moves with the text.
+        let (mut buffer, mut view) = linked_view("<a>x</a>", 7, vec![(1, 2), (6, 7)]);
+        type_in(&mut view, &mut buffer, "bbr");
+        assert_eq!(buffer.document.text(), "<abbr>x</abbr>");
+        assert_eq!(view.primary_caret(), 13);
+        let rope = buffer.document.rope().clone();
+        let e = edit::delete_backward(&rope, &view.selection, &view.config);
+        view.apply(&mut buffer, e);
+        assert_eq!(buffer.document.text(), "<abb>x</abb>");
+    }
+
+    #[test]
+    fn linked_names_take_several_carets_and_pastes() {
+        // Two carets inside the name.
+        let (mut buffer, mut view) = linked_view("<div>hi</div>", 2, vec![(1, 4), (9, 12)]);
+        view.selection = Selection::new(vec![Range::new(2, 2), Range::new(3, 3)], 1);
+        type_in(&mut view, &mut buffer, "x");
+        assert_eq!(buffer.document.text(), "<dxixv>hi</dxixv>");
+        // A paste over the whole name.
+        let (mut buffer, mut view) = linked_view("<div>hi</div>", 4, vec![(1, 4), (9, 12)]);
+        view.selection = Selection::single(1, 4);
+        let rope = buffer.document.rope().clone();
+        let e = edit::paste(&rope, &view.selection, "section", false);
+        view.apply(&mut buffer, e);
+        assert_eq!(buffer.document.text(), "<section>hi</section>");
+        assert!(view.linked.is_some());
+        // A paste that goes past the name: the name is copied, then linked
+        // editing stops.
+        let rope = buffer.document.rope().clone();
+        view.selection = Selection::single(1, 8);
+        let e = edit::paste(&rope, &view.selection, "p class=\"x\"", false);
+        view.apply(&mut buffer, e);
+        assert_eq!(buffer.document.text(), "<p class=\"x\">hi</p>");
+        assert!(view.linked.is_none());
+        let mut syntax = Syntax::for_path(None);
+        assert!(view.run(ViewCommand::Undo, &mut buffer, &mut syntax));
+        assert_eq!(buffer.document.text(), "<section>hi</section>");
+        // A caret outside the names: no copy, linked editing ends.
+        let (mut buffer, mut view) = linked_view("<div>hi</div>", 2, vec![(1, 4), (9, 12)]);
+        view.selection = Selection::new(vec![Range::new(2, 2), Range::new(6, 6)], 0);
+        type_in(&mut view, &mut buffer, "x");
+        assert_eq!(buffer.document.text(), "<dxiv>hxi</div>");
+        assert!(view.linked.is_none());
     }
 
     #[test]

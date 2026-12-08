@@ -111,6 +111,30 @@ impl History {
         self.open = kind != EditKind::Other && !ends_word;
     }
 
+    /// Adds an edit to the last step, whatever its kind: an edit that
+    /// belongs with the one just made (the closing tag renamed with the
+    /// opening one), so one undo reverts both. The step stays open to more
+    /// typing as it was; `after` are the carets once both are applied.
+    pub fn amend(&mut self, forward: ChangeSet, inverse: ChangeSet, after: Carets) {
+        self.redo.clear();
+        match self.undo.last_mut() {
+            Some(last) => {
+                last.forward.push(forward);
+                last.inverse.push(inverse);
+                last.after = after;
+            }
+            None => self.record(
+                forward,
+                inverse,
+                EditKind::Other,
+                Vec::new(),
+                after,
+                Instant::now(),
+                false,
+            ),
+        }
+    }
+
     /// The next edit starts a new undo step.
     pub fn break_group(&mut self) {
         self.open = false;
@@ -215,6 +239,26 @@ mod tests {
             false,
         );
         assert_eq!(h.undo_len(), 3);
+    }
+
+    #[test]
+    fn an_amended_edit_is_undone_with_its_step_and_typing_still_merges() {
+        let mut h = History::new();
+        let t = Instant::now();
+        typed(&mut h, 0, t);
+        h.amend(
+            ChangeSet::single(5, 5, "x"),
+            ChangeSet::single(5, 6, ""),
+            vec![(1, 1)],
+        );
+        assert_eq!(h.undo_len(), 1);
+        // The next typed char joins the same step (the carets match).
+        typed(&mut h, 1, t + Duration::from_millis(100));
+        assert_eq!(h.undo_len(), 1);
+        let undo = h.undo().unwrap();
+        assert_eq!(undo.changes.len(), 3);
+        assert_eq!(undo.changes[1], ChangeSet::single(5, 6, ""));
+        assert_eq!(undo.carets, vec![(0, 0)]);
     }
 
     #[test]

@@ -32,6 +32,47 @@ All notable changes to PHP IDE. Dates are UTC.
   also lists the servers in use with their logs.
 - A status bar item for the frontend servers of the active file, with
   Restart, each server's log and the settings.
+- Prettier runs from the project's `node_modules` (Prettier 2 and 3, its
+  configuration, plugins, `.prettierignore`) through a Node helper: Reformat
+  Code (file or selection), reformat on save and format on type, for every
+  file type Prettier formats (L-41).
+- Installing what is missing, from the status bar, Settings and Services:
+  typescript-language-server and the vscode servers into the IDE's folder
+  (pinned versions, Update for the newest), the project's tools into its
+  `devDependencies` with its package manager after confirmation, and
+  Node.js (official LTS, SHA-256 checked) when the system has none; with
+  progress, Cancel and the servers restarted after (L-43).
+- Format on type with whoever formats the file (Biome's own on-type
+  formatting, else the statement, block or line as a range: TypeScript 6
+  servers, dprint, Oxfmt, Prettier); actions on save on every save (Save
+  All, before Run/Debug and Git commands, on close) in the background,
+  with progress, Cancel and a configurable timeout (L-46).
+- Imports updated when files move outside the IDE too (`git mv`, `mv`, a
+  file manager, a copy and delete): the watcher pairs the moves (folders
+  included), the TypeScript server is asked, and the update is offered in
+  a notification — or applied at once, or never, in Settings ›
+  JavaScript and TypeScript (L-44).
+- Moves made while the IDE was closed are found when the project opens
+  (the IDE keeps the signature of each file it follows between sessions;
+  in a Git repository, Git's staged renames and deleted/untracked pairs,
+  also when the window gets the focus back) and offered the same way, once
+  (L-44).
+- References no language server updates follow moves too, in the same
+  offer and undo step: `@import`, `@use`, `@forward` and `url()` in CSS,
+  SCSS, Sass and Less; `src`, `href` and `srcset` in HTML; imports, styles
+  and markup of Vue, Svelte and Astro components; imports of styles and
+  assets in JavaScript and TypeScript — in the files that point to what
+  moved and inside what moved (L-44).
+- Moving files no longer waits for the server (the window used to freeze
+  up to 2 s): the files move at once and their imports follow when the
+  answer comes, with progress and Cancel in the status bar and a
+  configurable timeout; edits computed for a text typed on meanwhile are
+  asked again (L-44).
+- Linked editing of tag names follows the server's ranges and word
+  pattern in JSX and HTML: several carets at once, pastes (the name is
+  copied up to the space or `>` that ends it), fragments (`<>`/`</>`);
+  the copy is in the same undo step as the typing (L-45).
+- Toasts can carry buttons (the offer to update imports).
 - Services tool window (Alt+8) out of the `experimental` feature: the
   language servers (restart, log), runs (show, stop, rerun), the Xdebug
   listener and debug session (stop), commands of the Run panel (stop),
