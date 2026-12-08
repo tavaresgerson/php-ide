@@ -43,8 +43,11 @@ use crate::fe_servers::FeKind;
 const MAX_SIGNED: u64 = 1024 * 1024;
 /// Files the project scan signs at most.
 const MAX_SCANNED: usize = 20_000;
-/// Quiet time after the last change before moves are paired.
-pub const SETTLE: Duration = Duration::from_millis(600);
+/// Quiet time after the last change before moves are paired: what goes
+/// and what comes within it may be one move.
+pub const SETTLE: Duration = Duration::from_secs(2);
+/// Changes that never settle are paired after this long anyway.
+const MAX_WAIT: Duration = Duration::from_secs(10);
 /// How long a move made by the IDE is remembered (its watcher events are
 /// not an outside move).
 const IDE_MOVE_MEMORY: Duration = Duration::from_secs(10);
@@ -72,20 +75,50 @@ pub struct Sig {
     hash: u64,
 }
 
+/// FNV-1a: the same in every version of the IDE (signatures are kept
+/// between sessions).
 pub fn signature_of(bytes: &[u8]) -> Sig {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     Sig {
         len: bytes.len() as u64,
-        hash: hasher.finish(),
+        hash,
     }
 }
 
-/// The signature of a code file on disk (`None` for other files, folders
-/// and big files).
+impl Sig {
+    pub fn parts(self) -> (u64, u64) {
+        (self.len, self.hash)
+    }
+
+    pub fn from_parts(len: u64, hash: u64) -> Self {
+        Sig { len, hash }
+    }
+}
+
+/// Files of the web project whose moves the IDE follows: code, styles,
+/// markup, components and the assets they point to.
+const ASSET_EXTS: &[&str] = &[
+    "json", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "woff", "woff2",
+    "ttf", "otf", "eot", "mp4", "webm", "ogg", "mp3", "wav", "pdf", "txt", "xml", "map",
+];
+
+pub fn tracked(path: &Path) -> bool {
+    moves_code(path)
+        || !crate::fe_refs::syntaxes(path).is_empty()
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ASSET_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The signature of a file the IDE follows (`None` for other files,
+/// folders and big files).
 pub fn signature(path: &Path) -> Option<Sig> {
-    if !moves_code(path) || skipped(path) {
+    if !tracked(path) || skipped(path) {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
@@ -112,6 +145,12 @@ pub fn skipped(path: &Path) -> bool {
 /// The code files under `dir` (folders never looked at left out), up to
 /// `limit`.
 pub fn code_files_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    files_under(dir, limit, moves_code)
+}
+
+/// The files under `dir` that `keep` accepts (folders never looked at left
+/// out), up to `limit`.
+pub fn files_under(dir: &Path, limit: usize, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {
@@ -128,7 +167,7 @@ pub fn code_files_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
                 if !SKIPPED_DIRS.iter().any(|s| name == *s) {
                     stack.push(path);
                 }
-            } else if kind.is_file() && moves_code(&path) {
+            } else if kind.is_file() && keep(&path) {
                 out.push(path);
                 if out.len() >= limit {
                     return out;
@@ -142,7 +181,7 @@ pub fn code_files_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
 /// Signs the project's code files (the watcher starts this in the
 /// background), so a file deleted later is recognised where it reappears.
 pub fn scan(root: &Path) -> Vec<(PathBuf, Sig)> {
-    code_files_under(root, MAX_SCANNED)
+    files_under(root, MAX_SCANNED, tracked)
         .into_iter()
         .filter_map(|path| signature(&path).map(|sig| (path, sig)))
         .collect()
@@ -166,7 +205,7 @@ pub enum Seen {
 /// over the old one (how the IDE and many editors save: a change, not a
 /// move).
 pub fn rename_seen(from: &Path, to: &Path, to_is_dir: bool) -> Option<Seen> {
-    (to_is_dir || (moves_code(from) && moves_code(to)))
+    (to_is_dir || (tracked(from) && tracked(to)))
         .then(|| Seen::Renamed(from.to_path_buf(), to.to_path_buf()))
 }
 
@@ -196,6 +235,8 @@ pub struct MoveDetector {
     created_dirs: Vec<PathBuf>,
     renamed: Vec<(PathBuf, PathBuf)>,
     last_event: Option<Instant>,
+    /// When the changes waiting began.
+    first_event: Option<Instant>,
     /// Moves the IDE made itself, and when.
     ide: Vec<(PathBuf, PathBuf, Instant)>,
 }
@@ -250,7 +291,7 @@ impl MoveDetector {
                     if let Some(sig) = sig {
                         self.known.insert(path.clone(), sig);
                     }
-                    if moves_code(&path) {
+                    if tracked(&path) {
                         self.created.push((path, sig));
                     }
                 }
@@ -269,7 +310,7 @@ impl MoveDetector {
                         self.known.remove(&file);
                         self.deleted.push((file, Some(sig)));
                     }
-                    if moves_code(&path) {
+                    if tracked(&path) {
                         self.deleted.push((path, sig));
                     }
                 }
@@ -286,6 +327,7 @@ impl MoveDetector {
             self.deleted.len() + self.created.len() + self.created_dirs.len() + self.renamed.len();
         if after != before {
             self.last_event = Some(now);
+            self.first_event.get_or_insert(now);
         }
     }
 
@@ -293,6 +335,11 @@ impl MoveDetector {
     #[cfg(test)]
     pub fn known_len(&self) -> usize {
         self.known.len()
+    }
+
+    /// Every file's content, as known now (kept for the next session).
+    pub fn known(&self) -> Vec<(PathBuf, Sig)> {
+        self.known.iter().map(|(p, s)| (p.clone(), *s)).collect()
     }
 
     /// Something waits to be paired.
@@ -303,11 +350,17 @@ impl MoveDetector {
     /// What was seen, once changes have settled ([`SETTLE`]); nothing
     /// before that.
     pub fn take(&mut self, now: Instant, root: &Path) -> Option<PairingInput> {
-        match self.last_event {
-            Some(last) if now.duration_since(last) >= SETTLE => {}
-            _ => return None,
+        let settled = self
+            .last_event
+            .is_some_and(|last| now.duration_since(last) >= SETTLE)
+            || self
+                .first_event
+                .is_some_and(|first| now.duration_since(first) >= MAX_WAIT);
+        if !settled {
+            return None;
         }
         self.last_event = None;
+        self.first_event = None;
         // Nothing went: nothing moved (files created or saved).
         if self.deleted.is_empty() && self.renamed.is_empty() {
             self.created.clear();
@@ -486,6 +539,8 @@ pub struct ImportJob {
     /// One request per server: its kind, the request id and the answer.
     answers: Vec<(FeKind, i64, mpsc::Receiver<Value>)>,
     got: Vec<Value>,
+    /// The references the IDE updates itself (styles, markup, components).
+    refs: Value,
     /// Files opened in memory at their old paths, by server.
     ghosts: Vec<(FeKind, PathBuf)>,
     /// Revision of each open buffer when asked.
@@ -502,12 +557,12 @@ pub struct PendingImports {
 }
 
 impl PendingImports {
-    /// "2 items moved outside the IDE — update 3 imports in 2 files?"
+    /// "2 items moved outside the IDE — update 3 references in 2 files?"
     pub fn question(&self) -> String {
         format!(
             "{} moved outside the IDE — update {} in {}?",
             count(self.renames.len(), "item"),
-            count(self.edit.edit_count(), "import"),
+            count(self.edit.edit_count(), "reference"),
             count(self.edit.documents.len(), "file")
         )
     }
@@ -516,12 +571,28 @@ impl PendingImports {
 /// The key of the notification that offers the update.
 pub const TOAST_KEY: &str = "imports-moved-outside";
 
+/// How long moves found at the start wait for the servers to start.
+const SERVERS_WAIT: Duration = Duration::from_secs(60);
+/// Git is asked again for moves when the window gets the focus back, at
+/// most this often.
+const GIT_CHECK_EVERY: Duration = Duration::from_secs(30);
+
 /// Moves, the import updates in flight and the one offered.
 #[derive(Default)]
 pub struct Moves {
     pub detector: MoveDetector,
     /// The pairing of what the watcher saw, running.
     pairing: Option<mpsc::Receiver<crate::services::moves::Paired>>,
+    /// Moves made while the IDE was closed (or not watching), being found.
+    closed: Option<mpsc::Receiver<crate::services::moves::ClosedMoves>>,
+    /// Such moves, waiting for the servers to start, and since when.
+    waiting: Option<(Vec<(PathBuf, PathBuf)>, Instant)>,
+    /// Moves dealt with (offered, applied, ignored), kept between sessions
+    /// so none is offered twice.
+    pub handled: Vec<(PathBuf, PathBuf)>,
+    /// The last session's signatures were read (this session saves its own).
+    pub state_loaded: bool,
+    last_git_check: Option<Instant>,
     pub preparing: Vec<Preparing>,
     pub jobs: Vec<ImportJob>,
     pub pending: Option<PendingImports>,
@@ -534,7 +605,28 @@ impl Moves {
     }
 
     pub fn busy(&self) -> bool {
-        self.updating() || self.pairing.is_some() || self.detector.busy()
+        self.updating()
+            || self.pairing.is_some()
+            || self.closed.is_some()
+            || self.waiting.is_some()
+            || self.detector.busy()
+    }
+
+    /// The move was dealt with already (`from` → `to`, or inside a moved
+    /// folder).
+    fn handled(&self, from: &Path, to: &Path) -> bool {
+        self.handled
+            .iter()
+            .any(|pair| moved_to(from, std::slice::from_ref(pair)).as_deref() == Some(to))
+    }
+
+    /// Remembers moves as dealt with (a move back forgets the first).
+    fn remember(&mut self, renames: &[(PathBuf, PathBuf)]) {
+        for (from, to) in renames {
+            self.handled
+                .retain(|(a, b)| !((a == to && b == from) || (a == from && b == to)));
+            self.handled.push((from.clone(), to.clone()));
+        }
     }
 
     /// For the status bar: the moves being updated and since when.
@@ -562,20 +654,24 @@ impl crate::PhpIdeApp {
         apply: bool,
         attempt: u8,
     ) -> bool {
-        let able = self
-            .fe
-            .iter()
-            .any(|s| s.running() && s.client.capabilities().will_rename_files);
-        if renames.is_empty() || !able {
+        if renames.is_empty() {
             return false;
+        }
+        if attempt == 0 {
+            self.moves.remember(&renames);
+            let root = self.ws.root.clone();
+            if let Err(e) = crate::services::moves::save_handled(&root, &self.moves.handled) {
+                eprintln!("[moves] could not keep the moves dealt with: {e}");
+            }
         }
         let open = self
             .ws
             .buffers
             .iter()
-            .filter_map(|b| b.path.clone())
+            .filter_map(|b| Some((b.path.clone()?, b.document.text())))
             .collect();
-        let rx = crate::services::moves::read_moved(renames, open);
+        let root = self.ws.root.clone();
+        let rx = crate::services::moves::read_moved(root, renames, open);
         self.moves.preparing.push(Preparing {
             outside,
             apply,
@@ -588,19 +684,24 @@ impl crate::PhpIdeApp {
     /// The moved files are read: the servers get them at their old paths
     /// and are asked for the imports to update.
     fn ask_servers(&mut self, preparing: Preparing, moved: crate::services::moves::MovedFiles) {
-        let crate::services::moves::MovedFiles { renames, files } = moved;
-        if renames.is_empty() {
+        let crate::services::moves::MovedFiles {
+            all,
+            renames,
+            files,
+            refs,
+        } = moved;
+        if all.is_empty() {
             return;
         }
-        let servers: Vec<FeKind> = self
-            .fe
-            .iter()
-            .filter(|s| s.running() && s.client.capabilities().will_rename_files)
-            .map(|s| s.kind)
-            .collect();
-        if servers.is_empty() {
-            return;
-        }
+        let servers: Vec<FeKind> = if renames.is_empty() {
+            Vec::new()
+        } else {
+            self.fe
+                .iter()
+                .filter(|s| s.running() && s.client.capabilities().will_rename_files)
+                .map(|s| s.kind)
+                .collect()
+        };
         self.sync_documents();
         let ghosts_text: Vec<(PathBuf, String)> = files
             .into_iter()
@@ -644,13 +745,14 @@ impl crate::PhpIdeApp {
             .filter_map(|b| Some((b.path.clone()?, b.document.revision())))
             .collect();
         self.moves.jobs.push(ImportJob {
-            renames,
+            renames: all,
             outside: preparing.outside,
             apply: preparing.apply,
             started: Instant::now(),
             timeout: Duration::from_secs(self.settings.js_imports_timeout_secs.max(1)),
             answers,
             got: Vec::new(),
+            refs,
             ghosts,
             revisions,
             attempt: preparing.attempt,
@@ -661,6 +763,7 @@ impl crate::PhpIdeApp {
     /// out.
     pub(crate) fn poll_moves(&mut self) {
         let now = Instant::now();
+        self.poll_closed_moves(now);
         if self.moves.pairing.is_none() {
             let root = self.ws.root.clone();
             if let Some(input) = self.moves.detector.take(now, &root) {
@@ -717,6 +820,116 @@ impl crate::PhpIdeApp {
         }
     }
 
+    /// The project's files were scanned: what moved since the last
+    /// session (its signatures, Git) is looked for in the background.
+    pub(crate) fn project_scanned(
+        &mut self,
+        previous: Option<crate::services::moves::MoveState>,
+        current: Vec<(PathBuf, Sig)>,
+    ) {
+        self.moves.state_loaded = true;
+        let known = previous.map(|state| {
+            for pair in state.handled {
+                if !self.moves.handled.contains(&pair) {
+                    self.moves.handled.push(pair);
+                }
+            }
+            state.known
+        });
+        self.moves.last_git_check = Some(Instant::now());
+        self.moves.closed = Some(crate::services::moves::closed_moves_in_background(
+            self.ws.root.clone(),
+            known,
+            current,
+        ));
+    }
+
+    /// The window got the focus back: Git is asked for moves the watcher
+    /// may have missed (at most every 30 s; Git repositories only).
+    pub(crate) fn check_moves_with_git(&mut self) {
+        let due = self
+            .moves
+            .last_git_check
+            .is_none_or(|at| at.elapsed() >= GIT_CHECK_EVERY);
+        if !due || self.moves.closed.is_some() || !self.project_open {
+            return;
+        }
+        self.moves.last_git_check = Some(Instant::now());
+        if self.ws.root.join(".git").exists() {
+            self.moves.closed = Some(crate::services::moves::closed_moves_in_background(
+                self.ws.root.clone(),
+                None,
+                Vec::new(),
+            ));
+        }
+    }
+
+    /// Tests: the next focus asks Git at once.
+    #[cfg(test)]
+    pub(crate) fn git_check_now(&mut self) {
+        self.moves.last_git_check = None;
+        self.check_moves_with_git();
+    }
+
+    /// Moves found at the start or by Git: offered like the watcher's once
+    /// the servers run (the ones dealt with before are not offered again).
+    fn poll_closed_moves(&mut self, now: Instant) {
+        if let Some(rx) = &self.moves.closed {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.moves.closed = None;
+                    let moves: Vec<(PathBuf, PathBuf)> = self
+                        .moves
+                        .detector
+                        .paired(found.moves, found.learned, now)
+                        .into_iter()
+                        .filter(|(from, to)| !self.moves.handled(from, to))
+                        .collect();
+                    if !moves.is_empty() {
+                        let (mut waiting, since) =
+                            self.moves.waiting.take().unwrap_or((Vec::new(), now));
+                        for pair in moves {
+                            if !waiting.contains(&pair) {
+                                waiting.push(pair);
+                            }
+                        }
+                        self.moves.waiting = Some((waiting, since));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.moves.closed = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let starting = self.fe.iter().any(|s| {
+            !s.running() && !matches!(s.client.status(), phpide_lsp::LspStatus::Failed(_))
+        });
+        let ready = self
+            .moves
+            .waiting
+            .as_ref()
+            .is_some_and(|(_, since)| !starting || now.duration_since(*since) >= SERVERS_WAIT);
+        if ready {
+            if let Some((moves, _)) = self.moves.waiting.take() {
+                self.moved_outside(moves);
+            }
+        }
+    }
+
+    /// Keeps what the next session needs to find moves made while the
+    /// IDE is closed (when the project closes or the IDE exits).
+    pub(crate) fn save_move_state(&self) {
+        if !self.moves.state_loaded {
+            return;
+        }
+        let state = crate::services::moves::MoveState {
+            known: self.moves.detector.known(),
+            handled: self.moves.handled.clone(),
+        };
+        if let Err(e) = crate::services::moves::save_state(&self.ws.root, &state) {
+            eprintln!("[moves] could not keep the project's files: {e}");
+        }
+    }
+
     /// Cancels the import updates in flight (status bar).
     pub(crate) fn cancel_import_updates(&mut self) {
         self.moves.preparing.clear();
@@ -754,7 +967,10 @@ impl crate::PhpIdeApp {
                 server.client.cancel(*id);
             }
         }
-        let edit = merge_answers(&job.got, &job.renames);
+        // The servers' edits first: the IDE's own give way where they meet.
+        let mut answers = job.got.clone();
+        answers.push(job.refs.clone());
+        let edit = merge_answers(&answers, &job.renames);
         if edit.is_empty() {
             if timed_out {
                 self.ws.message = format!(
@@ -838,7 +1054,7 @@ impl crate::PhpIdeApp {
             Ok((files, edits, _)) => {
                 self.ws.message = format!(
                     "Updated {} in {} (Edit › Undo Last Refactoring reverts them)",
-                    count(edits, "import"),
+                    count(edits, "reference"),
                     count(files, "file")
                 );
             }
@@ -983,12 +1199,23 @@ mod tests {
         let dir = tree(&[
             "src/a.ts",
             "src/b.css",
+            "src/logo.svg",
+            "src/notes.md",
+            "src/App.php",
             "node_modules/x/i.js",
             "dist/out.js",
         ]);
-        let known = scan(dir.path());
-        assert_eq!(known.len(), 1);
-        assert!(known[0].0.ends_with("src/a.ts"));
+        let mut known: Vec<PathBuf> = scan(dir.path()).into_iter().map(|(p, _)| p).collect();
+        known.sort();
+        let root = dir.path();
+        assert_eq!(
+            known,
+            vec![
+                root.join("src/a.ts"),
+                root.join("src/b.css"),
+                root.join("src/logo.svg")
+            ]
+        );
         assert_eq!(
             moved_to(
                 Path::new("/p/a/b.ts"),

@@ -32,6 +32,7 @@ mod fe_fake;
 mod fe_format;
 mod fe_install;
 mod fe_moves;
+mod fe_refs;
 mod fe_servers;
 mod file_templates;
 mod header;
@@ -369,6 +370,8 @@ struct PhpIdeApp {
     save_actions: save_actions::SaveActions,
     /// Files moved (in the IDE or outside it) and their imports updated.
     moves: fe_moves::Moves,
+    /// The window had the focus last frame.
+    window_focused: bool,
 
     /// Descoberta do projeto Composer (T-PHP-030-01/02).
     composer: Option<phpide_php::composer::ComposerInfo>,
@@ -481,6 +484,8 @@ impl eframe::App for PhpIdeApp {
     fn on_exit(&mut self) {
         // A clean exit: unsaved buffers were saved or discarded.
         self.recovery.clear();
+        // What finds the moves made while the IDE is closed.
+        self.save_move_state();
         self.windows.unregister();
         let report = self.jobs.shutdown(Duration::from_secs(2));
         self.search.cancel();
@@ -577,6 +582,12 @@ impl PhpIdeApp {
             }
         }
         self.poll_watcher(ctx);
+        // The focus back: Git may know of moves the watcher missed.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.window_focused {
+            self.check_moves_with_git();
+        }
+        self.window_focused = focused;
         self.poll_moves();
         if !self.welcome_open {
             self.poll_project_services(ctx);

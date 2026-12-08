@@ -149,6 +149,7 @@ impl PhpIdeApp {
             fe,
             refactor_undo: workspace_edit::UndoStack::default(),
             moves: Default::default(),
+            window_focused: true,
             lens_hover: None,
             terminal: Default::default(),
             recovery: Default::default(),
@@ -307,6 +308,7 @@ impl PhpIdeApp {
         } else {
             fe_servers::FeServers::empty()
         };
+        self.save_move_state();
         self.watcher = start_watcher(&root);
         self.moves = Default::default();
         self.lsp_init = None;
@@ -457,6 +459,7 @@ impl PhpIdeApp {
         self.lsp_mirrors.clear();
         self.lsp_raw_diagnostics.clear();
         self.watcher = None;
+        self.save_move_state();
         self.moves = Default::default();
         let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
         self.ws = Workspace::unscanned(home.clone());
@@ -630,8 +633,12 @@ impl PhpIdeApp {
             let mut any = false;
             let mut files = Vec::new();
             let mut seen = Vec::new();
+            let mut scanned = None;
             while let Ok(batch) = watcher.changes.try_recv() {
                 any |= batch.relevant;
+                if let Some(previous) = batch.scanned {
+                    scanned = Some((previous, batch.known.clone()));
+                }
                 self.moves.detector.learn(batch.known);
                 seen.extend(batch.renames);
                 for (path, change) in &batch.files {
@@ -655,6 +662,10 @@ impl PhpIdeApp {
             }
             // Moves made outside the IDE (paired once changes settle).
             self.moves.detector.observe(seen, Instant::now());
+            // Moves made while it was closed.
+            if let Some((previous, current)) = scanned {
+                self.project_scanned(previous, current);
+            }
             if !files.is_empty() {
                 // The frontend servers watch their own files (tsconfig,
                 // node_modules, the linters' configuration).
@@ -981,6 +992,8 @@ pub(crate) struct WatchBatch {
     pub(crate) known: Vec<(PathBuf, crate::fe_moves::Sig)>,
     /// The created paths that are folders.
     pub(crate) dirs: Vec<PathBuf>,
+    /// The scan at the start is done: what the last session kept.
+    pub(crate) scanned: Option<Option<crate::services::moves::MoveState>>,
 }
 
 /// Watches the project for changes made outside the IDE.
@@ -1010,9 +1023,11 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
         let tx = tx.clone();
         let root = root.to_path_buf();
         std::thread::spawn(move || {
+            let previous = crate::services::moves::load_state(&root);
             let known = crate::fe_moves::scan(&root);
             let _ = tx.send(WatchBatch {
                 known,
+                scanned: Some(previous),
                 ..Default::default()
             });
         });
@@ -1109,6 +1124,7 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
                         sigs,
                         known: Vec::new(),
                         dirs,
+                        scanned: None,
                     });
                 }
             }

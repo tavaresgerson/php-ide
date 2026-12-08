@@ -1,18 +1,34 @@
 //! The background half of the move detection and import updates
 //! ([`crate::fe_moves`]): pairing what the watcher saw into moves (folder
-//! scans, content signatures, Git's index) and reading the moved files the
-//! language servers are given at their old paths. Off the UI thread: a
-//! moved folder can hold thousands of files.
+//! scans, content signatures, Git's index), finding what moved while the
+//! IDE was closed (the signatures kept from the last session, Git's
+//! status), reading the moved files the language servers are given at
+//! their old paths and the references the IDE updates itself
+//! ([`crate::fe_refs`]), and keeping the signatures between sessions. Off
+//! the UI thread: a moved folder can hold thousands of files.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use crate::fe_moves::{code_files_under, moves_code, signature, PairingInput, Sig};
+use serde_json::{json, Value};
+
+use crate::fe_moves::{
+    code_files_under, files_under, moves_code, signature, skipped, tracked, PairingInput, Sig,
+};
 
 /// Files of a moved folder read at most.
 const MAX_FILES: usize = 2_000;
 /// Files left unpaired that are compared with Git's copy at most.
 const MAX_GIT_PAIRED: usize = 20;
+/// Created files each of them is compared with at most.
+const MAX_GIT_CANDIDATES: usize = 200;
+/// Files read for the references the IDE updates, at most.
+const MAX_REF_FILES: usize = 20_000;
+/// Bigger files are not read for references.
+const MAX_REF_BYTES: u64 = 1024 * 1024;
+/// Moves remembered as dealt with (between sessions).
+const MAX_HANDLED: usize = 1_000;
 /// How alike two files must be to be one file moved and edited (Git's
 /// rename detection: 50 %).
 const SIMILARITY: f32 = 0.5;
@@ -41,15 +57,25 @@ pub fn pair_in_background(input: PairingInput) -> mpsc::Receiver<Paired> {
 pub fn pair(input: PairingInput) -> Paired {
     let PairingInput {
         root,
-        mut deleted,
-        mut created,
+        deleted,
+        created,
         created_dirs,
         renamed,
     } = input;
+    pair_entries(&root, deleted, created, created_dirs, renamed)
+}
+
+fn pair_entries(
+    root: &Path,
+    mut deleted: Vec<(PathBuf, Option<Sig>)>,
+    mut created: Vec<(PathBuf, Option<Sig>)>,
+    created_dirs: Vec<PathBuf>,
+    renamed: Vec<(PathBuf, PathBuf)>,
+) -> Paired {
     // What is moved into a folder just made can arrive before the system
     // watches the folder (`mkdir lib && mv a.ts lib/`): looked for there.
     for dir in created_dirs {
-        for file in code_files_under(&dir, MAX_FILES) {
+        for file in files_under(&dir, MAX_FILES, tracked) {
             if !created.iter().any(|(p, _)| *p == file) {
                 created.push((file, None));
             }
@@ -59,7 +85,7 @@ pub fn pair(input: PairingInput) -> Paired {
     for (from, to) in renamed {
         deleted.retain(|(p, _)| !p.starts_with(&from));
         created.retain(|(p, _)| !p.starts_with(&to));
-        if moves_code(&to) || to.is_dir() {
+        if (tracked(&to) || to.is_dir()) && !moves.contains(&(from.clone(), to.clone())) {
             moves.push((from, to));
         }
     }
@@ -129,13 +155,17 @@ pub fn pair(input: PairingInput) -> Paired {
             .take(MAX_GIT_PAIRED)
             .collect();
         for old in left {
-            if let Some(i) = similar_in_git(&root, old, &created, &used) {
+            if let Some(i) = similar_in_git(root, old, &created, &used) {
                 used[i] = true;
                 pairs.push((old.clone(), created[i].0.clone()));
             }
         }
     }
-    moves.extend(collapse(pairs));
+    for pair in collapse(pairs) {
+        if !moves.contains(&pair) {
+            moves.push(pair);
+        }
+    }
     Paired { moves, learned }
 }
 
@@ -153,7 +183,7 @@ fn similar_in_git(
         .flatten()?;
     let before = String::from_utf8_lossy(&bytes);
     let mut best: Option<(usize, f32)> = None;
-    for (i, (path, _)) in created.iter().enumerate() {
+    for (i, (path, _)) in created.iter().enumerate().take(MAX_GIT_CANDIDATES) {
         if used[i] {
             continue;
         }
@@ -210,55 +240,284 @@ pub struct MovedFile {
     pub text: Option<String>,
 }
 
-/// The moves that can change imports (code files and folders), and the
-/// files they moved.
+/// What a set of moves needs before the servers are asked.
 #[derive(Debug, Default)]
 pub struct MovedFiles {
+    /// Every move (dependencies and the like left out).
+    pub all: Vec<(PathBuf, PathBuf)>,
+    /// The moves TypeScript updates imports for (code files, folders).
     pub renames: Vec<(PathBuf, PathBuf)>,
+    /// The code files they moved, for the servers.
     pub files: Vec<MovedFile>,
+    /// The references the IDE updates itself (styles, markup,
+    /// components, assets), as a `WorkspaceEdit`.
+    pub refs: Value,
 }
 
-/// Reads the moved files in a thread (the old paths that exist again are
-/// left out: the server has those). `open` are the files whose text the
-/// IDE's buffers have.
+/// Reads the moved files and the project's references in a thread (the
+/// old paths that exist again are left out: the server has those). `open`
+/// are the open buffers, whose text is the one that counts.
 pub fn read_moved(
+    root: PathBuf,
     renames: Vec<(PathBuf, PathBuf)>,
-    open: Vec<PathBuf>,
+    open: Vec<(PathBuf, String)>,
 ) -> mpsc::Receiver<MovedFiles> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let renames: Vec<(PathBuf, PathBuf)> = renames
-            .into_iter()
-            .filter(|(_, to)| to.is_dir() || moves_code(to))
-            .collect();
-        let mut files = Vec::new();
-        for (from, to) in &renames {
-            let pairs: Vec<(PathBuf, PathBuf)> = if to.is_dir() {
-                code_files_under(to, MAX_FILES)
-                    .into_iter()
-                    .filter_map(|file| Some((from.join(file.strip_prefix(to).ok()?), file)))
-                    .collect()
-            } else {
-                vec![(from.clone(), to.clone())]
-            };
-            for (old, new) in pairs {
-                if old.exists() {
-                    continue;
-                }
-                let text = if open.contains(&new) {
-                    None
-                } else {
-                    match std::fs::read_to_string(&new) {
-                        Ok(text) => Some(text),
-                        Err(_) => continue,
-                    }
-                };
-                files.push(MovedFile { old, new, text });
-            }
-        }
-        let _ = tx.send(MovedFiles { renames, files });
+        let _ = tx.send(moved_files(&root, renames, &open));
     });
     rx
+}
+
+fn moved_files(
+    root: &Path,
+    renames: Vec<(PathBuf, PathBuf)>,
+    open: &[(PathBuf, String)],
+) -> MovedFiles {
+    let all: Vec<(PathBuf, PathBuf)> = renames
+        .into_iter()
+        .filter(|(from, to)| !skipped(from) && !skipped(to))
+        .collect();
+    let renames: Vec<(PathBuf, PathBuf)> = all
+        .iter()
+        .filter(|(_, to)| to.is_dir() || moves_code(to))
+        .cloned()
+        .collect();
+    let open_text = |path: &Path| open.iter().find(|(p, _)| p == path).map(|(_, t)| t.clone());
+    let mut files = Vec::new();
+    for (from, to) in &renames {
+        let pairs: Vec<(PathBuf, PathBuf)> = if to.is_dir() {
+            code_files_under(to, MAX_FILES)
+                .into_iter()
+                .filter_map(|file| Some((from.join(file.strip_prefix(to).ok()?), file)))
+                .collect()
+        } else {
+            vec![(from.clone(), to.clone())]
+        };
+        for (old, new) in pairs {
+            if old.exists() {
+                continue;
+            }
+            let text = if open_text(&new).is_some() {
+                None
+            } else {
+                match std::fs::read_to_string(&new) {
+                    Ok(text) => Some(text),
+                    Err(_) => continue,
+                }
+            };
+            files.push(MovedFile { old, new, text });
+        }
+    }
+    let readable = |path: &Path| !crate::fe_refs::syntaxes(path).is_empty();
+    let texts: Vec<(PathBuf, String)> = files_under(root, MAX_REF_FILES, |p| {
+        !crate::fe_refs::syntaxes(p).is_empty()
+    })
+    .into_iter()
+    .filter_map(|path| {
+        if let Some(text) = open_text(&path) {
+            return Some((path, text));
+        }
+        let size = std::fs::metadata(&path).ok()?.len();
+        (size <= MAX_REF_BYTES)
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .map(|text| (path, text))
+    })
+    // Open buffers outside the project (attached folders) count too.
+    .chain(
+        open.iter()
+            .filter(|(p, _)| readable(p) && !p.starts_with(root))
+            .cloned(),
+    )
+    .collect();
+    let old = |p: &Path| crate::fe_refs::old_world_on_disk(p, &all);
+    let refs = crate::fe_refs::edits(root, &all, &texts, &old);
+    MovedFiles {
+        all,
+        renames,
+        files,
+        refs,
+    }
+}
+
+/// Moves made while the IDE was closed.
+#[derive(Debug, Default)]
+pub struct ClosedMoves {
+    pub moves: Vec<(PathBuf, PathBuf)>,
+    pub learned: Vec<(PathBuf, Sig)>,
+}
+
+/// What moved while the IDE was closed (or while it did not watch): the
+/// files of the last session's signatures (`previous`) gone, and new ones
+/// (`current`, this session's scan), paired; in a Git repository, Git's
+/// status too — renames it has staged, and files deleted beside new
+/// untracked ones, paired the same way (similar content against Git's
+/// index included). `previous` is `None` when nothing was kept (first
+/// session) and `current` empty when only Git is asked.
+pub fn closed_moves(
+    root: &Path,
+    previous: Option<&[(PathBuf, Sig)]>,
+    current: &[(PathBuf, Sig)],
+) -> ClosedMoves {
+    let mut deleted: Vec<(PathBuf, Option<Sig>)> = Vec::new();
+    let mut created: Vec<(PathBuf, Option<Sig>)> = Vec::new();
+    let mut renamed = Vec::new();
+    let before: HashMap<&PathBuf, Sig> = previous
+        .unwrap_or_default()
+        .iter()
+        .map(|(p, s)| (p, *s))
+        .collect();
+    if let Some(previous) = previous {
+        let now: HashSet<&PathBuf> = current.iter().map(|(p, _)| p).collect();
+        for (path, sig) in previous {
+            if !now.contains(path) && !path.exists() {
+                deleted.push((path.clone(), Some(*sig)));
+            }
+        }
+        for (path, sig) in current {
+            if !before.contains_key(path) {
+                created.push((path.clone(), Some(*sig)));
+            }
+        }
+    }
+    if root.join(".git").exists() {
+        if let Ok(status) = phpide_vcs::status::status(root) {
+            use phpide_vcs::status::ChangeKind;
+            for file in status {
+                let path = root.join(&file.path);
+                if file.staged == Some(ChangeKind::Renamed) {
+                    if let Some(orig) = &file.orig_path {
+                        let from = root.join(orig);
+                        if tracked(&path) && !skipped(&path) {
+                            renamed.push((from, path));
+                        }
+                    }
+                } else if file.untracked {
+                    if tracked(&path) && !skipped(&path) && !created.iter().any(|(p, _)| *p == path)
+                    {
+                        created.push((path, None));
+                    }
+                } else if (file.unstaged == Some(ChangeKind::Deleted)
+                    || file.staged == Some(ChangeKind::Deleted))
+                    && tracked(&path)
+                    && !skipped(&path)
+                    && !deleted.iter().any(|(p, _)| *p == path)
+                {
+                    let sig = before.get(&path).copied();
+                    deleted.push((path, sig));
+                }
+            }
+        }
+    }
+    let paired = pair_entries(root, deleted, created, Vec::new(), renamed);
+    ClosedMoves {
+        moves: paired.moves,
+        learned: paired.learned,
+    }
+}
+
+/// [`closed_moves`] in a thread.
+pub fn closed_moves_in_background(
+    root: PathBuf,
+    previous: Option<Vec<(PathBuf, Sig)>>,
+    current: Vec<(PathBuf, Sig)>,
+) -> mpsc::Receiver<ClosedMoves> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(closed_moves(&root, previous.as_deref(), &current));
+    });
+    rx
+}
+
+/// What the IDE keeps of a project between sessions: the signature of
+/// each file it follows, and the moves already dealt with (offered,
+/// applied or ignored), so none is offered twice.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MoveState {
+    pub known: Vec<(PathBuf, Sig)>,
+    pub handled: Vec<(PathBuf, PathBuf)>,
+}
+
+fn state_file(root: &Path, what: &str) -> PathBuf {
+    crate::app_recovery::state_dir().join("moves").join(format!(
+        "{}.{what}.json",
+        phpide_core::recovery::project_key(root)
+    ))
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn read_json(file: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
+fn write_json(file: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    phpide_core::fsutil::write_atomic(file, value.to_string().as_bytes())
+}
+
+/// The state kept for the project at `root` (`None` the first time). The
+/// moves dealt with whose destination is gone are forgotten.
+pub fn load_state(root: &Path) -> Option<MoveState> {
+    let value = read_json(&state_file(root, "files"))?;
+    let known = value["known"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let path = root.join(entry[0].as_str()?);
+            let len = entry[1].as_u64()?;
+            let hash = entry[2].as_str()?.parse().ok()?;
+            Some((path, Sig::from_parts(len, hash)))
+        })
+        .collect();
+    let handled = read_json(&state_file(root, "handled"))
+        .and_then(|v| v["handled"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|pair| Some((root.join(pair[0].as_str()?), root.join(pair[1].as_str()?))))
+        .filter(|(_, to): &(PathBuf, PathBuf)| to.exists())
+        .collect();
+    Some(MoveState { known, handled })
+}
+
+/// Keeps the state of the project at `root`: the signatures (written when
+/// the project closes) and the moves dealt with.
+pub fn save_state(root: &Path, state: &MoveState) -> std::io::Result<()> {
+    let known: Vec<Value> = state
+        .known
+        .iter()
+        .filter(|(p, _)| p.starts_with(root))
+        .map(|(p, sig)| {
+            let (len, hash) = sig.parts();
+            json!([relative(root, p), len, hash.to_string()])
+        })
+        .collect();
+    write_json(
+        &state_file(root, "files"),
+        &json!({ "version": 1, "known": known }),
+    )?;
+    save_handled(root, &state.handled)
+}
+
+/// Keeps the moves dealt with (written at once: small).
+pub fn save_handled(root: &Path, handled: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    let first = handled.len().saturating_sub(MAX_HANDLED);
+    let handled: Vec<Value> = handled[first..]
+        .iter()
+        .map(|(from, to)| json!([relative(root, from), relative(root, to)]))
+        .collect();
+    write_json(
+        &state_file(root, "handled"),
+        &json!({ "version": 1, "handled": handled }),
+    )
 }
 
 #[cfg(test)]
@@ -535,18 +794,19 @@ mod tests {
             "src/x.md",
         ]);
         let root = dir.path();
-        let open = vec![root.join("src/lib/m.ts")];
-        let read = read_moved(
+        let open = vec![(root.join("src/lib/m.ts"), "// open\n".to_string())];
+        let read = moved_files(
+            root,
             vec![
                 (root.join("src/dir"), root.join("src/moved")),
                 (root.join("src/m.ts"), root.join("src/lib/m.ts")),
                 (root.join("x.md"), root.join("src/x.md")),
+                (root.join("node_modules/a"), root.join("node_modules/b")),
             ],
-            open,
-        )
-        .recv()
-        .unwrap();
-        assert_eq!(read.renames.len(), 2, "not code: left out");
+            &open,
+        );
+        assert_eq!(read.all.len(), 3, "dependencies: left out");
+        assert_eq!(read.renames.len(), 2, "TypeScript: code and folders");
         assert_eq!(
             read.files,
             vec![
@@ -562,5 +822,95 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn moves_made_while_the_ide_was_closed_come_from_the_kept_signatures() {
+        let dir = tree(&["src/lib/a.ts", "src/b.ts", "src/new.ts"]);
+        let root = dir.path();
+        let sig = |p: &str| signature(&root.join(p)).unwrap();
+        // Last session: a.ts in src/, b.ts where it is.
+        let previous = vec![
+            (root.join("src/a.ts"), sig("src/lib/a.ts")),
+            (root.join("src/b.ts"), sig("src/b.ts")),
+        ];
+        let current = crate::fe_moves::scan(root);
+        let found = closed_moves(root, Some(&previous), &current);
+        assert_eq!(
+            found.moves,
+            vec![(root.join("src/a.ts"), root.join("src/lib/a.ts"))]
+        );
+        // First session: nothing to compare with.
+        assert!(closed_moves(root, None, &current).moves.is_empty());
+    }
+
+    #[test]
+    fn moves_made_while_the_ide_was_closed_come_from_git() {
+        let dir = tree(&[]);
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let body = "export function f(a: number) {\n  return a * 2;\n}\nexport const k = 1;\n";
+        std::fs::write(root.join("src/staged.ts"), "export const s = 1;\n").unwrap();
+        std::fs::write(root.join("src/plain.css"), "body { color: red; }\n").unwrap();
+        std::fs::write(root.join("src/edited.ts"), body).unwrap();
+        if !(git(&["init", "-q"])
+            && git(&["add", "-A"])
+            && git(&[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "x",
+            ]))
+        {
+            eprintln!("GATE SKIP: git missing");
+            return;
+        }
+        std::fs::create_dir_all(root.join("src/lib")).unwrap();
+        assert!(git(&["mv", "src/staged.ts", "src/lib/staged.ts"]));
+        std::fs::rename(root.join("src/plain.css"), root.join("src/lib/plain.css")).unwrap();
+        std::fs::remove_file(root.join("src/edited.ts")).unwrap();
+        std::fs::write(
+            root.join("src/lib/renamed.ts"),
+            format!("{body}// edited\n"),
+        )
+        .unwrap();
+        let mut found = closed_moves(root, None, &[]).moves;
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                (root.join("src/edited.ts"), root.join("src/lib/renamed.ts")),
+                (root.join("src/plain.css"), root.join("src/lib/plain.css")),
+                (root.join("src/staged.ts"), root.join("src/lib/staged.ts")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_state_is_kept_between_sessions() {
+        let dir = tree(&["src/a.ts"]);
+        let root = dir.path();
+        let state = MoveState {
+            known: vec![(
+                root.join("src/a.ts"),
+                signature(&root.join("src/a.ts")).unwrap(),
+            )],
+            handled: vec![(root.join("src/x.ts"), root.join("src/a.ts"))],
+        };
+        save_state(root, &state).unwrap();
+        assert_eq!(load_state(root), Some(state.clone()));
+        // A move dealt with whose destination is gone is forgotten.
+        std::fs::remove_file(root.join("src/a.ts")).unwrap();
+        assert!(load_state(root).unwrap().handled.is_empty());
     }
 }

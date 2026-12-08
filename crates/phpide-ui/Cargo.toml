@@ -9,6 +9,8 @@ description = "Interface gráfica (egui/eframe) do phpide"
 eframe = "0.36"
 notify = "7"
 serde_json = "1"
+# Paths written in styles, markup and components (fe_refs).
+regex = "1"
 libc = "0.2"
 phpide-core = { path = "../phpide-core" }
 phpide-db = { path = "../phpide-db" }

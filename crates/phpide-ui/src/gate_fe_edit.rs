@@ -242,7 +242,7 @@ fn gate_moves_in_the_project_view_update_imports_without_waiting() {
         .state()
         .ws
         .message
-        .contains("Updated 2 imports in 2 files"));
+        .contains("Updated 2 references in 2 files"));
     // The old file was open for the server at its old path, then closed.
     wait_log(&log, "textDocument/didOpen", "/src/math.ts", 1);
     wait_log(&log, "textDocument/didClose", "/src/math.ts", 1);
@@ -413,7 +413,7 @@ fn gate_moves_outside_the_ide_are_offered() {
     let question = app.moves.pending.as_ref().unwrap().question();
     assert_eq!(
         question,
-        "1 item moved outside the IDE — update 2 imports in 2 files?"
+        "1 item moved outside the IDE — update 2 references in 2 files?"
     );
     let toast = app.toasts.get(TOAST_KEY).expect("the notification");
     assert_eq!(toast.actions, ["Update Imports", "Ignore"]);
@@ -578,6 +578,263 @@ fn gate_moves_outside_the_ide_follow_the_setting() {
 }
 
 // ---------------------------------------------------------------------------
+// L-44: moves made while the IDE was closed, references no server updates
+// ---------------------------------------------------------------------------
+
+/// Ends a session as closing the IDE does (what it keeps is written).
+fn close(mut app: crate::PhpIdeApp) {
+    app.save_move_state();
+    app.fe.stop_all();
+    drop(app);
+}
+
+/// Opens a session and waits until what moved since the last one is known.
+fn reopen(root: &Path, files: Vec<PathBuf>, log: &Log) -> crate::PhpIdeApp {
+    let mut app = open_fake(
+        root,
+        files,
+        vec![(FeKind::TypeScript, ts_fake(log, Duration::from_millis(100)))],
+    );
+    wait("the scan", Duration::from_secs(15), &mut app, |app| {
+        app.moves.state_loaded && !app.moves.busy()
+    });
+    app
+}
+
+fn web_project() -> (tempfile::TempDir, PathBuf) {
+    project(&[
+        ("package.json", r#"{"name":"p"}"#),
+        ("src/math.ts", "export const soma = 1;\n"),
+        ("src/main.ts", "import { soma } from './math';\nimport './style.css';\n"),
+        ("src/style.css", "body { background: url(img/bg.png); }\n"),
+        ("src/img/bg.png", "png"),
+        ("src/_colors.scss", "$c: red;\n"),
+        ("src/app.scss", "@use 'colors';\n@import 'style.css';\n"),
+        (
+            "index.html",
+            "<link rel=\"stylesheet\" href=\"src/style.css\">\n<img src=\"/src/img/bg.png\" srcset=\"src/img/bg.png 2x\">\n<script type=\"module\" src=\"./src/main.ts\"></script>\n",
+        ),
+        (
+            "src/App.vue",
+            "<script setup lang=\"ts\">\nimport { soma } from './math';\n</script>\n<template><img src=\"./img/bg.png\"></template>\n<style>@import './style.css';</style>\n",
+        ),
+    ])
+}
+
+/// Moves made with the IDE closed are found when the project opens — from
+/// the files' signatures kept by the last session — and offered once,
+/// with the references no server updates (styles, markup, a Vue
+/// component) in the same offer and the same undo step.
+#[test]
+fn gate_moves_made_while_the_ide_was_closed_are_offered_once() {
+    let (_dir, root) = web_project();
+    let main = root.join("src/main.ts");
+    let log: Log = Default::default();
+    let app = reopen(&root, vec![main.clone()], &log);
+    assert!(
+        app.moves.pending.is_none(),
+        "first session: nothing to compare"
+    );
+    close(app);
+
+    // With the IDE closed: two moves.
+    move_outside(&root.join("src/math.ts"), &root.join("src/lib/math.ts"));
+    move_outside(&root.join("src/style.css"), &root.join("src/css/style.css"));
+
+    let mut app = reopen(&root, vec![main.clone()], &log);
+    wait("the offer", Duration::from_secs(15), &mut app, |app| {
+        app.moves.pending.is_some()
+    });
+    assert_eq!(
+        app.moves.pending.as_ref().unwrap().question(),
+        "2 items moved outside the IDE — update 7 references in 5 files?"
+    );
+    assert!(
+        current(&app, &main).contains("'./math'"),
+        "nothing edited before the answer"
+    );
+    app.answer_moved_outside(true);
+    assert_eq!(
+        current(&app, &main),
+        "import { soma } from './lib/math';\nimport './css/style.css';\n"
+    );
+    assert_eq!(
+        disk(&root.join("src/css/style.css")),
+        "body { background: url(../img/bg.png); }\n",
+        "inside the moved file"
+    );
+    assert_eq!(
+        disk(&root.join("src/app.scss")),
+        "@use 'colors';\n@import 'css/style.css';\n"
+    );
+    assert_eq!(
+        disk(&root.join("index.html")),
+        "<link rel=\"stylesheet\" href=\"src/css/style.css\">\n<img src=\"/src/img/bg.png\" srcset=\"src/img/bg.png 2x\">\n<script type=\"module\" src=\"./src/main.ts\"></script>\n"
+    );
+    assert_eq!(
+        disk(&root.join("src/App.vue")),
+        "<script setup lang=\"ts\">\nimport { soma } from './lib/math';\n</script>\n<template><img src=\"./img/bg.png\"></template>\n<style>@import './css/style.css';</style>\n"
+    );
+    // One undo: the server's edit and the IDE's together.
+    let ctx = egui::Context::default();
+    app.dispatch_command(Command::UndoRefactor, &ctx);
+    assert!(current(&app, &main).contains("'./math'"));
+    assert!(disk(&root.join("src/App.vue")).contains("'./math'"));
+    assert!(disk(&root.join("index.html")).contains("href=\"src/style.css\""));
+    close(app);
+
+    // Next session: dealt with, not offered again.
+    let mut app = reopen(&root, vec![main.clone()], &log);
+    idle(&mut app, Duration::from_millis(1500));
+    assert!(app.moves.pending.is_none() && !app.moves.updating());
+    close(app);
+}
+
+/// In a Git repository, the moves Git sees (a `git mv`, a plain move
+/// beside a deleted file, a move with edits) are found at the start even
+/// without the last session's signatures, and when the window gets the
+/// focus back; one ignored is not offered again.
+#[test]
+fn gate_git_finds_moves_the_ide_did_not_see() {
+    let (_dir, root) = web_project();
+    let main = root.join("src/main.ts");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !(git(&["init", "-q"])
+        && git(&["add", "-A"])
+        && git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "x",
+        ]))
+    {
+        eprintln!("GATE SKIP: git missing");
+        return;
+    }
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    assert!(git(&["mv", "src/math.ts", "src/lib/math.ts"]));
+    let log: Log = Default::default();
+    // No signatures kept (first session): Git alone.
+    let mut app = reopen(&root, vec![main.clone()], &log);
+    wait(
+        "the offer from Git",
+        Duration::from_secs(15),
+        &mut app,
+        |app| app.moves.pending.is_some(),
+    );
+    assert!(app
+        .moves
+        .pending
+        .as_ref()
+        .unwrap()
+        .question()
+        .starts_with("1 item moved"));
+    app.answer_moved_outside(false);
+    close(app);
+    let mut app = reopen(&root, vec![main.clone()], &log);
+    idle(&mut app, Duration::from_millis(1500));
+    assert!(
+        app.moves.pending.is_none(),
+        "ignored once: not offered again"
+    );
+
+    // The focus back, with nothing watching: Git finds a plain move.
+    app.watcher = None;
+    move_outside(&root.join("src/style.css"), &root.join("src/css/style.css"));
+    app.git_check_now();
+    wait(
+        "the offer on focus",
+        Duration::from_secs(15),
+        &mut app,
+        |app| app.moves.pending.is_some(),
+    );
+    app.answer_moved_outside(true);
+    assert!(current(&app, &main).contains("'./css/style.css'"));
+    assert!(disk(&root.join("index.html")).contains("href=\"src/css/style.css\""));
+    close(app);
+}
+
+/// Moves in the IDE update the references no server updates — with no
+/// language server at all, and with TypeScript in the same undo step.
+#[test]
+fn gate_references_no_server_updates_follow_moves_in_the_ide() {
+    let (_dir, root) = web_project();
+    let main = root.join("src/main.ts");
+    let mut app = open_fake(&root, vec![main.clone()], Vec::new());
+    // A stylesheet and a partial, renamed and moved.
+    move_in_ide(
+        &mut app,
+        &root.join("src/style.css"),
+        &root.join("src/css/site.css"),
+    );
+    wait("the references", Duration::from_secs(10), &mut app, |app| {
+        current(app, &main).contains("'./css/site.css'")
+    });
+    assert_eq!(
+        disk(&root.join("src/css/site.css")),
+        "body { background: url(../img/bg.png); }\n"
+    );
+    assert!(disk(&root.join("src/app.scss")).contains("@import 'css/site.css';"));
+    assert!(disk(&root.join("src/App.vue")).contains("@import './css/site.css';"));
+    move_in_ide(
+        &mut app,
+        &root.join("src/_colors.scss"),
+        &root.join("src/theme/_colors.scss"),
+    );
+    wait("the partial", Duration::from_secs(10), &mut app, |app| {
+        disk(&app.ws.root.join("src/app.scss")).contains("@use 'theme/colors';")
+    });
+    // An image folder: markup, styles, components.
+    move_in_ide(&mut app, &root.join("src/img"), &root.join("assets/images"));
+    wait("the images", Duration::from_secs(10), &mut app, |app| {
+        disk(&app.ws.root.join("index.html")).contains("srcset=\"assets/images/bg.png 2x\"")
+    });
+    assert!(disk(&root.join("index.html")).contains("src=\"/assets/images/bg.png\""));
+    assert!(disk(&root.join("src/css/site.css")).contains("url(../../assets/images/bg.png)"));
+    assert!(disk(&root.join("src/App.vue")).contains("<img src=\"../assets/images/bg.png\">"));
+
+    // With TypeScript: a folder holding code and styles, one undo step.
+    let log: Log = Default::default();
+    replace_servers(
+        &mut app,
+        &root,
+        vec![(
+            FeKind::TypeScript,
+            ts_fake(&log, Duration::from_millis(100)),
+        )],
+    );
+    let before_main = current(&app, &main);
+    let before_vue = disk(&root.join("src/App.vue"));
+    move_in_ide(
+        &mut app,
+        &root.join("src/math.ts"),
+        &root.join("src/lib/math.ts"),
+    );
+    wait(
+        "code and component",
+        Duration::from_secs(10),
+        &mut app,
+        |app| {
+            current(app, &main).contains("'./lib/math'")
+                && disk(&app.ws.root.join("src/App.vue")).contains("'./lib/math'")
+        },
+    );
+    let ctx = egui::Context::default();
+    app.dispatch_command(Command::UndoRefactor, &ctx);
+    assert_eq!(current(&app, &main), before_main);
+    assert_eq!(disk(&root.join("src/App.vue")), before_vue);
+}
+
+// ---------------------------------------------------------------------------
 // L-45: linked editing (fake server ranges)
 // ---------------------------------------------------------------------------
 
@@ -727,7 +984,11 @@ fn real_files() -> Vec<(&'static str, &'static str)> {
             r#"{"compilerOptions":{"strict":true,"target":"es2022","module":"esnext","moduleResolution":"bundler","jsx":"react-jsx","noEmit":true}}"#,
         ),
         ("src/math.ts", "export function soma(a: number, b: number) { return a + b; }\n"),
-        ("src/main.ts", "import { soma } from './math';\nconsole.log(soma(1, 2));\n"),
+        (
+            "src/main.ts",
+            "import { soma } from './math';\nimport './style.css';\nconsole.log(soma(1, 2));\n",
+        ),
+        ("src/style.css", "body { margin: 0; }\n"),
         ("src/util/other.ts", "import { soma } from '../math';\nexport const x = soma(1, 1);\n"),
         ("src/dir/a.ts", "import { soma } from '../math';\nexport const a = soma(1, 1);\n"),
         ("src/dir/b.ts", "import { a } from './a';\nimport { soma } from '../math';\nexport const b = soma(a, 1);\n"),
@@ -736,7 +997,7 @@ fn real_files() -> Vec<(&'static str, &'static str)> {
             "src/view.tsx",
             "export const V = () => <div className=\"x\">hi</div>;\nexport const F = () => <><span/></>;\n",
         ),
-        ("index.html", "<html><body><div id=\"a\"><span>x</span></div></body></html>\n"),
+        ("index.html", "<link href=\"src/style.css\" rel=\"stylesheet\">\n<html><body><div id=\"a\"><span>x</span></div></body></html>\n"),
     ]
 }
 
@@ -798,6 +1059,16 @@ fn real_moves(label: &str, root: &Path, mut app: crate::PhpIdeApp) {
         disk(&root.join("src/useA.ts")).contains("'./dir/a'"),
         "{label}"
     );
+    // A stylesheet: no server follows it, the IDE does.
+    move_in_ide(
+        &mut app,
+        &root.join("src/style.css"),
+        &root.join("src/css/style.css"),
+    );
+    wait(&format!("{label}: stylesheet"), timeout, &mut app, |app| {
+        current(app, &main).contains("import './css/style.css';")
+            && disk(&app.ws.root.join("index.html")).contains("href=\"src/css/style.css\"")
+    });
 }
 
 fn ts_project(typescript: &str) -> (tempfile::TempDir, PathBuf) {
@@ -959,5 +1230,51 @@ fn gate_real_linked_editing_jsx_and_html() {
             "{}",
             current(&app, &html)
         );
+    }
+}
+
+/// Moves made with the IDE closed, with the real servers (they start
+/// while the moves are found; the offer waits for them).
+#[test]
+fn gate_real_moves_made_while_the_ide_was_closed() {
+    if !have("typescript-language-server")
+        || !third_party().join("typescript7/package.json").is_file()
+    {
+        skip("typescript-language-server or TypeScript 7 missing (npm ci --prefix third_party)");
+        return;
+    }
+    for typescript in ["typescript", "typescript7"] {
+        let (_dir, root) = ts_project(typescript);
+        let main = root.join("src/main.ts");
+        let mut app = crate::gate_fe::open(&root, vec![main.clone()]);
+        wait("the scan", Duration::from_secs(30), &mut app, |app| {
+            app.moves.state_loaded && !app.moves.busy()
+        });
+        close(app);
+        move_outside(&root.join("src/math.ts"), &root.join("src/lib/math.ts"));
+        move_outside(&root.join("src/style.css"), &root.join("src/css/style.css"));
+        let mut app = crate::PhpIdeApp::new(root.clone(), false, vec![main.clone()]);
+        if let Some(lsp) = app.lsp.take() {
+            lsp.stop();
+        }
+        app.lsp_init = None;
+        wait(
+            &format!("{typescript}: the offer"),
+            Duration::from_secs(60),
+            &mut app,
+            |app| app.moves.pending.is_some(),
+        );
+        app.answer_moved_outside(true);
+        let text = current(&app, &main);
+        assert!(
+            text.contains("from './lib/math'") && text.contains("import './css/style.css';"),
+            "{typescript}: {text}"
+        );
+        assert!(
+            disk(&root.join("src/util/other.ts")).contains("'../lib/math'"),
+            "{typescript}"
+        );
+        assert!(disk(&root.join("index.html")).contains("href=\"src/css/style.css\""));
+        close(app);
     }
 }
