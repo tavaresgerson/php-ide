@@ -3318,23 +3318,11 @@ impl<'a> Validator<'a> {
             let p2 = t2.as_ref().map(|t| t.name().to_string());
             let inner = self.sub_selections(exclusive, p1, s1, p2, s2);
             if !inner.is_empty() {
-                let mut message = String::new();
-                for c in &inner {
-                    if !message.is_empty() {
-                        message.push_str(" and ");
-                    }
-                    message.push_str(&format!(
-                        "subfields \"{}\" conflict because {}",
-                        c.response, c.reason
-                    ));
-                    if message.len() > 1000 {
-                        break;
-                    }
-                }
-                if message.len() > 1000 {
-                    message.truncate(1000);
-                    message.push_str("...");
-                }
+                let message = inner
+                    .iter()
+                    .map(|c| format!("subfields \"{}\" conflict because {}", c.response, c.reason))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
                 let mut fields1 = vec![n1];
                 let mut fields2 = vec![n2];
                 for c in &inner {
