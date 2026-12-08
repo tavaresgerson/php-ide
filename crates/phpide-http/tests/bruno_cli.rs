@@ -7,6 +7,12 @@
 //! gate): the same collection run by the IDE's runner and by the Bruno CLI
 //! gives the same statuses, assertion results and test results.
 //!
+//! And in the same order, iterations and reports (L-30): nested folders
+//! with and without `seq` run in Bruno's order, a CSV and a JSON data file
+//! give the same iterations, and the JSON, JUnit and HTML reports are
+//! Bruno's (the same results, summaries and keys; the same XML but for
+//! times and host; the same page).
+//!
 //! Bruno runs when `PHPIDE_BRUNO_CLI` names the `bru` command (CI installs
 //! `@usebruno/cli`); without it the tests print BLOCKED for Bruno's part.
 
@@ -404,6 +410,386 @@ fn the_ide_runs_scripts_assertions_and_tests_as_bruno_does() {
         if let Some(bru) = &bru {
             let bruno = bruno_run(bru, &root, &dir.join("results.json"));
             assert_eq!(bruno, ide, "Bruno and the IDE on the {format:?} collection");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A collection with nested folders in an order only Bruno's rules give
+/// (folders with and without `seq`, names that sort by ICU's rules,
+/// requests with the same `seq`), whose requests use the data file's
+/// `{{user}}` (L-30).
+fn write_nested_collection(root: &Path, format: Format, base: &str) -> Collection {
+    use phpide_http::collection::File;
+    use phpide_http::model::Folder;
+    let c = create_collection(root, "Nested API", format).unwrap();
+    let env = ops::create_environment(&c, "Local").unwrap();
+    let c = Collection::load(root).unwrap();
+    let mut environment = Environment::default();
+    environment.vars.push(EnvVar::new("baseUrl", base));
+    ops::save_environment(&c, &env, &environment).unwrap();
+    for (dir, name, seq) in [
+        ("b-folder", "Zeta", Some(1)),
+        ("A-folder", "Alpha", Some(3)),
+        ("_under", "", None),
+        ("10x", "", None),
+        ("b-folder/inner", "Inner", Some(1)),
+    ] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        if seq.is_some() {
+            File::new(
+                format,
+                Folder {
+                    name: name.into(),
+                    seq,
+                    ..Folder::default()
+                },
+            )
+            .save(&root.join(dir).join(format.folder_file()))
+            .unwrap();
+        }
+    }
+    for (file, name, seq) in [
+        ("root1", "R1", 2),
+        ("root2", "R2", 1),
+        ("A-folder/a2", "A2", 2),
+        ("A-folder/a1", "A1", 2),
+        ("b-folder/b1", "B1", 1),
+        ("b-folder/inner/i1", "I1", 1),
+        ("_under/u1", "U1", 1),
+        ("10x/t1", "T1", 1),
+    ] {
+        let mut r = Request::new(
+            name,
+            "get",
+            format!("{{{{baseUrl}}}}/echo?user={{{{user}}}}&r={name}"),
+        );
+        r.seq = Some(seq);
+        r.query = vec![KeyValue::new("user", "{{user}}"), KeyValue::new("r", name)];
+        assert_that(&mut r, "res.status", "eq 200");
+        assert_that(&mut r, "res.body.query.user", "eq {{user}}");
+        assert_that(&mut r, "res.body.query.r", "isString");
+        if name == "A2" {
+            // Fails, in both.
+            assert_that(&mut r, "res.status", "eq 201");
+        }
+        if name == "R2" {
+            r.script_req =
+                "test('pre R2', () => expect(bru.runner.iterationIndex).to.be.a('number'));".into();
+        }
+        r.script_res = format!("test('post {name}', () => expect(res.status).to.equal(200));");
+        r.tests = format!(
+            "test('{name} user', () => expect(res.body.query.user).to.equal(bru.runner.iterationData.get('user')));"
+        );
+        File::new(format, r)
+            .save(&root.join(format!("{file}.{}", format.ext())))
+            .unwrap();
+    }
+    Collection::load(root).unwrap()
+}
+
+/// What two runs must agree on, result by result: the iteration, the
+/// file, the status, the assertions and the three kinds of tests.
+fn outcomes(iterations: &serde_json::Value) -> Vec<serde_json::Value> {
+    let pick = |list: &serde_json::Value, keys: &[&str]| -> serde_json::Value {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| serde_json::Value::Array(keys.iter().map(|k| item[*k].clone()).collect()))
+            .collect()
+    };
+    iterations
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|it| it["results"].as_array().cloned().unwrap_or_default())
+        .map(|r| {
+            serde_json::json!([
+                r["iterationIndex"],
+                r["test"]["filename"],
+                r["path"],
+                r["name"],
+                r["status"],
+                r["response"]["status"],
+                pick(
+                    &r["assertionResults"],
+                    &["lhsExpr", "rhsExpr", "rhsOperand", "operator", "status"]
+                ),
+                pick(&r["preRequestTestResults"], &["description", "status"]),
+                pick(&r["postResponseTestResults"], &["description", "status"]),
+                pick(&r["testResults"], &["description", "status"]),
+            ])
+        })
+        .collect()
+}
+
+/// The keys of every object, by where it is (`results.response`…).
+fn shape(value: &serde_json::Value, at: &str, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                // Headers and bodies are the servers' and the clients'.
+                if matches!(k.as_str(), "headers" | "data" | "query" | "json") {
+                    out.insert(format!("{at}.{k}"));
+                    continue;
+                }
+                let at = format!("{at}.{k}");
+                out.insert(at.clone());
+                shape(v, &at, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                shape(item, &format!("{at}[]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// JUnit XML without what differs run to run: times, the timestamp, the
+/// host.
+fn junit_stable(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    loop {
+        let next = [" time=\"", " timestamp=\"", " hostname=\""]
+            .iter()
+            .filter_map(|a| rest.find(a).map(|i| (i, a.len())))
+            .min();
+        let Some((i, len)) = next else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        let after = &rest[i + len..];
+        let end = after.find('"').map_or(after.len(), |e| e + 1);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn ide_report(root: &Path, data_file: &Path, bail: bool) -> runner::Report {
+    let jar = Mutex::default();
+    let session = Mutex::default();
+    let cancel = CancelToken::new();
+    let secrets = Secrets::default();
+    let open = |_: &str| Err::<(), String>("no browser".into());
+    let shared = Shared {
+        options: Options::default(),
+        jar: &jar,
+        session: &session,
+        secrets: &secrets,
+        cancel: &cancel,
+        open_url: &open,
+    };
+    let plan = Plan {
+        collection: root.to_path_buf(),
+        environment: Some("Local".into()),
+        data_file: Some(data_file.to_path_buf()),
+        bail,
+        ..Plan::default()
+    };
+    runner::run(&plan, &shared, &mut |_| {}).unwrap()
+}
+
+#[test]
+fn nested_folders_data_files_and_reports_as_bruno_does() {
+    use phpide_http::report::Kind;
+    let server = TestServer::api();
+    let base = server.url("");
+    let bru = std::env::var("PHPIDE_BRUNO_CLI").ok();
+    if bru.is_none() {
+        eprintln!("BLOCKED: set PHPIDE_BRUNO_CLI=bru to compare with Bruno (the IDE's part runs)");
+    }
+    let order = [
+        "b-folder/inner/i1",
+        "b-folder/b1",
+        "_under/u1",
+        "A-folder/a1",
+        "A-folder/a2",
+        "10x/t1",
+        "root2",
+        "root1",
+    ];
+    for format in [Format::Yaml, Format::Bru] {
+        let dir = std::env::temp_dir().join(format!(
+            "phpide-bruno-nested-{format:?}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("api");
+        write_nested_collection(&root, format, &base);
+        let csv = dir.join("users.csv");
+        std::fs::write(&csv, "user,other\nana, x\nbob,y\n").unwrap();
+        let json = dir.join("users.json");
+        std::fs::write(&json, "[{\"user\": \"cy\"}, {\"user\": \"di\", \"n\": 2}]").unwrap();
+        for (data, users) in [(&csv, ["ana", "bob"]), (&json, ["cy", "di"])] {
+            let report = ide_report(&root, data, false);
+            // The IDE's run: two iterations in Bruno's order, the data's
+            // user in each.
+            assert_eq!(report.iterations, 2);
+            let ran: Vec<(usize, String)> = report
+                .requests
+                .iter()
+                .map(|r| {
+                    let rel = r.path.strip_prefix(&root).unwrap().with_extension("");
+                    (r.iteration, rel.to_string_lossy().into_owned())
+                })
+                .collect();
+            let expected: Vec<(usize, String)> = (0..2)
+                .flat_map(|i| order.iter().map(move |p| (i, p.to_string())))
+                .collect();
+            assert_eq!(ran, expected, "{format:?}");
+            for r in &report.requests {
+                let user = users[r.iteration];
+                let tests: Vec<(&str, bool)> = r
+                    .tests
+                    .iter()
+                    .map(|c| (c.name.as_str(), c.passed))
+                    .collect();
+                assert!(
+                    tests.contains(&(&format!("{} user", r.name)[..], true)),
+                    "{user}: {tests:?}"
+                );
+                assert!(r.asserts[1].passed, "{:?}", r.asserts);
+                assert!(r.asserts.iter().all(|c| c.duration.is_some()));
+                assert!(r.tests.iter().all(|c| c.duration.is_some()));
+            }
+            let ide_json: serde_json::Value =
+                serde_json::from_str(&Kind::Json.render(&report)).unwrap();
+            let ide_junit = Kind::Junit.render(&report);
+            let ide_html = Kind::Html.render(&report);
+            assert!(ide_junit.contains("<testcase name=\"res.status eq 201\" status=\"fail\""));
+            let Some(bru) = &bru else {
+                continue;
+            };
+            let reports = dir.join(format!(
+                "bruno-{}",
+                data.extension().unwrap().to_string_lossy()
+            ));
+            std::fs::create_dir_all(&reports).unwrap();
+            let flag = if data == &csv {
+                "--csv-file-path"
+            } else {
+                "--json-file-path"
+            };
+            let output = Command::new(bru)
+                .arg("run")
+                .args(["--env", "Local"])
+                .args([flag, &data.to_string_lossy()])
+                .arg("--reporter-json")
+                .arg(reports.join("r.json"))
+                .arg("--reporter-junit")
+                .arg(reports.join("r.xml"))
+                .arg("--reporter-html")
+                .arg(reports.join("r.html"))
+                .current_dir(&root)
+                .output()
+                .unwrap_or_else(|e| panic!("could not run {bru}: {e}"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let read = |name: &str| {
+                std::fs::read_to_string(reports.join(name)).unwrap_or_else(|e| {
+                    panic!(
+                        "no {name} ({e}):\n{stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                })
+            };
+            let bruno_json: serde_json::Value = serde_json::from_str(&read("r.json")).unwrap();
+            // The same requests in the same order, with the same results.
+            assert_eq!(
+                outcomes(&ide_json),
+                outcomes(&bruno_json),
+                "{format:?} {}:\n{stdout}",
+                data.display()
+            );
+            // The same summaries, iteration by iteration.
+            let summaries = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| serde_json::json!([i["iterationIndex"], i["summary"]]))
+                    .collect()
+            };
+            assert_eq!(summaries(&ide_json), summaries(&bruno_json));
+            // The same keys everywhere.
+            let (mut ours, mut theirs) = (Default::default(), Default::default());
+            shape(&ide_json, "", &mut ours);
+            shape(&bruno_json, "", &mut theirs);
+            assert_eq!(ours, theirs, "{format:?}: the JSON reports' keys");
+            // JUnit: the same XML but for times, timestamp and host.
+            assert_eq!(junit_stable(&ide_junit), junit_stable(&read("r.xml")));
+            // HTML: Bruno's page, the results in it.
+            let bruno_html = read("r.html");
+            let split = |html: &str| -> (String, String, serde_json::Value) {
+                use base64::Engine;
+                let start = html.find("decodeBase64('").unwrap() + "decodeBase64('".len();
+                let end = start + html[start..].find('\'').unwrap();
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(&html[start..end])
+                    .unwrap();
+                (
+                    html[..start].to_string(),
+                    html[end..].to_string(),
+                    serde_json::from_slice(&data).unwrap(),
+                )
+            };
+            let (a_head, a_tail, a_data) = split(&ide_html);
+            let (b_head, b_tail, b_data) = split(&bruno_html);
+            assert_eq!(a_head, b_head);
+            assert_eq!(a_tail, b_tail);
+            assert_eq!(a_data["environment"], b_data["environment"]);
+            assert_eq!(
+                outcomes(&a_data["results"]),
+                outcomes(&b_data["results"]),
+                "the HTML reports' results"
+            );
+            let (mut ours, mut theirs) = (Default::default(), Default::default());
+            shape(&a_data, "", &mut ours);
+            shape(&b_data, "", &mut theirs);
+            ours.remove(".version");
+            theirs.remove(".version");
+            assert_eq!(ours, theirs, "{format:?}: the HTML reports' keys");
+        }
+        // Bail: the first failure (A2's assertion) ends the run; Bruno
+        // lists the requests and the iteration it did not get to.
+        let report = ide_report(&root, &csv, true);
+        let skipped = report.requests.iter().filter(|r| r.skipped).count();
+        assert_eq!((report.requests.len(), skipped), (16, 11), "{format:?}");
+        if let Some(bru) = &bru {
+            let out = dir.join("bail.json");
+            let output = Command::new(bru)
+                .arg("run")
+                .args(["--env", "Local", "--bail"])
+                .args(["--csv-file-path", &csv.to_string_lossy()])
+                .arg("--reporter-json")
+                .arg(&out)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            let text = std::fs::read_to_string(&out).unwrap_or_else(|e| {
+                panic!(
+                    "no report ({e}): {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+            let bruno: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let ours: serde_json::Value =
+                serde_json::from_str(&Kind::Json.render(&report)).unwrap();
+            assert_eq!(outcomes(&ours), outcomes(&bruno), "{format:?}: bail");
+            let summaries = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["summary"].clone())
+                    .collect()
+            };
+            assert_eq!(summaries(&ours), summaries(&bruno), "{format:?}: bail");
+            let (mut a, mut b) = (Default::default(), Default::default());
+            shape(&ours, "", &mut a);
+            shape(&bruno, "", &mut b);
+            assert_eq!(a, b, "{format:?}: the bail report's keys");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -642,6 +642,9 @@ fn new_kind(which: &str) -> RunKind {
             delay_ms: 0,
             bail: false,
             requests: Vec::new(),
+            data_file: None,
+            iterations: 0,
+            reports: Default::default(),
         },
         _ => RunKind::PhpScript {
             file: PathBuf::new(),
@@ -846,6 +849,9 @@ fn config_form(
             delay_ms,
             bail,
             requests,
+            data_file,
+            iterations,
+            reports,
         } => {
             if collections.is_empty() {
                 let mut text = collection.display().to_string();
@@ -914,6 +920,46 @@ fn config_form(
                 *delay_ms = delay.trim().parse().unwrap_or(0);
             }
             Checkbox::new(bail, "Stop at the first failed request").show(ui);
+            // Iterations (L-30): a CSV or JSON file's rows, or a number.
+            path_field(
+                ui,
+                "Data file",
+                data_file,
+                "users.csv or users.json: an iteration per row",
+                "rc-http-data",
+            );
+            if data_file.is_none() {
+                let mut count = if *iterations > 1 {
+                    iterations.to_string()
+                } else {
+                    String::new()
+                };
+                if field(ui, "Iterations", &mut count, "1", "rc-http-iterations") {
+                    *iterations = count.trim().parse().unwrap_or(0);
+                }
+            }
+            // The reports written when the run ends, as Bruno writes them.
+            path_field(
+                ui,
+                "JUnit XML report",
+                &mut reports.junit,
+                "not written",
+                "rc-http-junit",
+            );
+            path_field(
+                ui,
+                "HTML report",
+                &mut reports.html,
+                "not written",
+                "rc-http-html",
+            );
+            path_field(
+                ui,
+                "JSON report",
+                &mut reports.json,
+                "not written",
+                "rc-http-json",
+            );
             if !requests.is_empty() {
                 ui.horizontal(|ui| {
                     ui.weak(format!("Only {} request(s) that failed", requests.len()));

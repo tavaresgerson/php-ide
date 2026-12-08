@@ -95,6 +95,8 @@ pub(crate) enum Action {
     CurlRequest(PathBuf),
     /// Runs a collection or a folder (Run tool window).
     Run(PathBuf),
+    /// The Runner: a run with a data file, iterations and reports.
+    Runner(PathBuf),
     /// The settings of a collection or a folder.
     Settings(PathBuf),
     /// Export Documentation of a collection or a folder.
@@ -107,6 +109,17 @@ pub(crate) enum Action {
         into: PathBuf,
         before: Option<PathBuf>,
     },
+    /// A drop into a collection of the other format, confirmed: the
+    /// files are converted (L-28).
+    DropConverted {
+        from: PathBuf,
+        into: PathBuf,
+        before: Option<PathBuf>,
+    },
+    /// Open Collection…: a collection from any folder (L-28).
+    OpenCollection,
+    /// Takes an opened collection out of the tree (its files stay).
+    CloseCollection(PathBuf),
 }
 
 /// What is dragged in the tree.
@@ -126,9 +139,8 @@ fn drop_place(
     if from == &target.path || target.path.starts_with(from) {
         return None;
     }
-    let same = app.http.collection_of(from).map(|c| &c.root)
-        == app.http.collection_of(&target.path).map(|c| &c.root);
-    if !same {
+    // Into this collection or another one (L-28).
+    if app.http.collection_of(from).is_none() || app.http.collection_of(&target.path).is_none() {
         return None;
     }
     let parent = |p: &Path| p.parent().map(Path::to_path_buf);
@@ -226,6 +238,10 @@ fn toolbar(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             {
                 push(ui, actions, Action::ImportPostman);
             }
+            menu_separator(ui);
+            if menu_item(ui, Some(IconId::FolderOpen), "Open Collection…", "", true).clicked() {
+                push(ui, actions, Action::OpenCollection);
+            }
         });
         if IconButton::new(IconId::Refresh, "Refresh")
             .shortcut("F5")
@@ -315,6 +331,9 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
             if menu_item(ui, Some(IconId::Run), run, "", true).clicked() {
                 push(ui, actions, Action::Run(path.clone()));
             }
+            if menu_item(ui, Some(IconId::Settings), &format!("{run}…"), "", true).clicked() {
+                push(ui, actions, Action::Runner(path.clone()));
+            }
             menu_separator(ui);
             if menu_item(ui, Some(IconId::HttpRequest), "New Request…", "", true).clicked() {
                 push(
@@ -357,6 +376,12 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
         && menu_item(ui, Some(IconId::Variable), "Environments…", "", true).clicked()
     {
         push(ui, actions, Action::Environments(path.clone()));
+    }
+    if row.kind == Kind::Collection
+        && app.http.is_opened(path)
+        && menu_item(ui, Some(IconId::Close), "Close Collection", "", true).clicked()
+    {
+        push(ui, actions, Action::CloseCollection(path.clone()));
     }
     if matches!(row.kind, Kind::Collection | Kind::Folder)
         && menu_item(ui, Some(IconId::Book), "Export Documentation…", "", true).clicked()
@@ -420,6 +445,8 @@ fn keyboard(app: &PhpIdeApp, ctx: &egui::Context, rows: &[Row], actions: &mut Ve
         || app.http.save_dialog.is_some()
         || app.http.export_dialog.is_some()
         || app.http.settings_dialog.is_some()
+        || app.http.runner_dialog.is_some()
+        || app.http.confirm_move.is_some()
     {
         return;
     }
@@ -663,6 +690,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     keyboard(app, &ctx, &rows, &mut actions);
     edit_dialog(app, &ctx);
     confirm_delete(app, &ctx, &mut actions);
+    confirm_convert(app, &ctx, &mut actions);
+    poll_open_collection(app, &ctx);
     for action in actions {
         apply(app, &ctx, action);
     }
@@ -1059,25 +1088,50 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             ));
         }
         Action::Run(path) => super::run::run_path(app, &path),
+        Action::Runner(path) => super::runner_dialog::open(app, &path),
         Action::Drop { from, into, before } => {
-            let Some(c) = app.http.collection_of(&from).cloned() else {
+            let (Some(src), Some(dst)) = (
+                app.http.collection_of(&from).map(|c| c.format),
+                app.http.collection_of(&into).map(|c| c.format),
+            ) else {
                 return;
             };
-            match ops::move_into(&c, &from, &into, before.as_deref()) {
-                Ok(moved) => {
-                    if moved != from {
-                        app.on_path_moved(&from, &moved);
-                        for dir in [from.parent(), Some(into.as_path())].into_iter().flatten() {
-                            app.files.reload_dir(&app.jobs, ctx, dir);
-                        }
-                    }
-                    app.http.reload(&c.root);
-                    app.http.select_revealed(&moved);
-                    app.http.tree.active = true;
-                    app.http.status.clear();
-                }
-                Err(e) => app.http.status = e,
+            if src != dst {
+                // The other format: ask before converting.
+                app.http.confirm_move = Some((from, into, before));
+                return;
             }
+            drop_into(app, ctx, &from, &into, before.as_deref());
+        }
+        Action::DropConverted { from, into, before } => {
+            drop_into(app, ctx, &from, &into, before.as_deref());
+        }
+        Action::OpenCollection => {
+            let start = app.http.root().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("open-collection".into())
+                .spawn(move || {
+                    let _ = tx.send(crate::services::desktop::pick_folder(
+                        "Open Collection",
+                        &start,
+                    ));
+                });
+            if spawned.is_ok() {
+                app.http.open_pick = Some(rx);
+            }
+        }
+        Action::CloseCollection(root) => {
+            let main = app.ws.root.display().to_string();
+            let dir = root.display().to_string();
+            app.settings
+                .http_collections
+                .retain(|(m, d)| !(*m == main && *d == dir));
+            app.persist_settings();
+            let opened = app.settings.http_collections_of(&app.ws.root);
+            app.http.set_opened(&opened);
+            app.http.start_scan();
+            app.http.status = format!("Closed {} (its files stay)", root.display());
         }
         Action::Settings(path) => super::settings::open(app, &path),
         Action::Preferences => super::transport::open(app),
@@ -1088,4 +1142,171 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             ));
         }
     }
+}
+
+/// Moves `from` into the folder `into` (of its collection or another
+/// one), before `before` — drag and drop.
+fn drop_into(
+    app: &mut PhpIdeApp,
+    ctx: &egui::Context,
+    from: &Path,
+    into: &Path,
+    before: Option<&Path>,
+) {
+    let (Some(src), Some(dst)) = (
+        app.http.collection_of(from).cloned(),
+        app.http.collection_of(into).cloned(),
+    ) else {
+        return;
+    };
+    // The open requests' edits go first: the files move.
+    if let Some(error) = app.http.tabs.save_all().into_iter().next() {
+        app.http.status = error;
+        return;
+    }
+    match ops::move_to_collection(&src, from, &dst, into, before) {
+        Ok(moved) => {
+            if moved.path != from {
+                if moved.converted > 0 {
+                    // Another format: the old tabs close, the new file opens.
+                    let open: Vec<usize> = app
+                        .http
+                        .tabs
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.path.starts_with(from))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for i in open.into_iter().rev() {
+                        let _ = app.http.tabs.close(i);
+                    }
+                    app.on_path_deleted(from);
+                } else {
+                    app.on_path_moved(from, &moved.path);
+                }
+                for dir in [from.parent(), Some(into)].into_iter().flatten() {
+                    app.files.reload_dir(&app.jobs, ctx, dir);
+                }
+            }
+            app.http.reload(&src.root);
+            if dst.root != src.root {
+                app.http.reload(&dst.root);
+            }
+            app.http.select_revealed(&moved.path);
+            app.http.tree.active = true;
+            app.http.status = if dst.root == src.root {
+                String::new()
+            } else {
+                let mut text = format!("Moved to \"{}\"", dst.name);
+                if moved.converted > 0 {
+                    text.push_str(&format!(
+                        ", {} file{} converted to {}",
+                        moved.converted,
+                        if moved.converted == 1 { "" } else { "s" },
+                        format_name(dst.format)
+                    ));
+                }
+                for warning in &moved.warnings {
+                    text.push_str(&format!(". {warning}"));
+                }
+                text
+            };
+        }
+        Err(e) => app.http.status = e,
+    }
+}
+
+fn format_name(format: Format) -> &'static str {
+    match format {
+        Format::Yaml => "YAML",
+        Format::Bru => ".bru",
+    }
+}
+
+/// Asks before a drop converts files to the other collection's format.
+fn confirm_convert(app: &mut PhpIdeApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some((from, into, before)) = app.http.confirm_move.clone() else {
+        return;
+    };
+    let (Some(src), Some(dst)) = (app.http.collection_of(&from), app.http.collection_of(&into))
+    else {
+        app.http.confirm_move = None;
+        return;
+    };
+    let what = app.http.label_of(&from).unwrap_or_default();
+    let shown = Confirm::new("http-confirm-convert", "Move to Another Format")
+        .kind(ConfirmKind::Warning)
+        .icon(IconId::Warning)
+        .message(format!(
+            "Move \"{what}\" to \"{}\" and convert it to {}?",
+            dst.name,
+            format_name(dst.format)
+        ))
+        .detail(format!(
+            "\"{}\" is a {} collection and \"{}\" a {} one: its request and folder files \
+             are written again in {}, then the old ones are deleted.",
+            src.name,
+            format_name(src.format),
+            dst.name,
+            format_name(dst.format),
+            format_name(dst.format)
+        ))
+        .button("Move and Convert", ButtonKind::Primary)
+        .button("Cancel", ButtonKind::Secondary)
+        .show(ctx);
+    if shown.chosen == Some(0) {
+        actions.push(Action::DropConverted { from, into, before });
+    }
+    if shown.chosen.is_some() || shown.dismissed {
+        app.http.confirm_move = None;
+    }
+}
+
+/// Open Collection…: the chosen folder joins the project's collections
+/// (remembered for this project).
+fn poll_open_collection(app: &mut PhpIdeApp, ctx: &egui::Context) {
+    use crate::services::desktop::Picked;
+    let Some(rx) = &app.http.open_pick else {
+        return;
+    };
+    let picked = match rx.try_recv() {
+        Ok(picked) => picked,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            return;
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Picked::Cancelled,
+    };
+    app.http.open_pick = None;
+    match picked {
+        Picked::Folder(dir) => open_collection(app, &dir),
+        Picked::Cancelled => {}
+        Picked::Unavailable => {
+            app.http.status = "No folder chooser (zenity or kdialog) on this desktop".into();
+        }
+    }
+}
+
+/// Adds the collection at `dir` to the project's (Open Collection…).
+pub(crate) fn open_collection(app: &mut PhpIdeApp, dir: &Path) {
+    if Format::detect(dir).is_none() {
+        app.http.status = format!(
+            "{} is not a collection (no opencollection.yml or bruno.json)",
+            dir.display()
+        );
+        return;
+    }
+    let main = app.ws.root.display().to_string();
+    let entry = (main, dir.display().to_string());
+    if !app.settings.http_collections.contains(&entry) {
+        app.settings.http_collections.push(entry);
+        app.persist_settings();
+    }
+    let opened = app.settings.http_collections_of(&app.ws.root);
+    app.http.set_opened(&opened);
+    app.http.start_scan();
+    app.http.tree.expanded.insert(dir.to_path_buf());
+    app.http.tree.selected = Some(dir.to_path_buf());
+    app.http.status = format!("Opened the collection in {}", dir.display());
 }

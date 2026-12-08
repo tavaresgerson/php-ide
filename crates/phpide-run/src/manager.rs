@@ -354,6 +354,9 @@ mod tests {
                 delay_ms: 0,
                 bail: false,
                 requests: vec![],
+                data_file: None,
+                iterations: 0,
+                reports: Default::default(),
             },
         );
         let mut m = RunManager::new();

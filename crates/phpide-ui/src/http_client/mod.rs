@@ -14,10 +14,13 @@ mod panel;
 pub(crate) mod request_view;
 mod response_view;
 pub(crate) mod run;
+pub(crate) mod runner_dialog;
 pub(crate) mod settings;
 pub(crate) mod tabs;
 pub(crate) mod transport;
 
+#[cfg(test)]
+pub(crate) use panel::open_collection;
 pub(crate) use panel::show;
 pub(crate) use panel::METHODS;
 #[cfg(test)]
@@ -83,6 +86,10 @@ pub(crate) struct HttpState {
     root: PathBuf,
     /// Projects attached to it, searched too.
     attached: Vec<PathBuf>,
+    /// Collections opened from anywhere (Open Collection…, L-28).
+    opened: Vec<PathBuf>,
+    /// Open Collection…'s folder chooser.
+    pub open_pick: Option<mpsc::Receiver<crate::services::desktop::Picked>>,
     /// Sorted by name.
     pub collections: Vec<Collection>,
     scan: Option<mpsc::Receiver<Vec<Collection>>>,
@@ -96,6 +103,9 @@ pub(crate) struct HttpState {
     pub tree: Tree,
     pub dialog: Option<panel::EditDialog>,
     pub confirm_delete: Option<PathBuf>,
+    /// A drop into a collection of the other format, waiting for "Move
+    /// and Convert": from, into, before.
+    pub confirm_move: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
     /// The last message, under the tree.
     pub status: String,
     /// Request files of every collection and their method (Project tree).
@@ -127,6 +137,12 @@ pub(crate) struct HttpState {
     /// Export Documentation of a collection or folder.
     pub export_dialog: Option<dialogs::ExportDocsDialog>,
     pub settings_dialog: Option<settings::SettingsDialog>,
+    /// The Runner: a run with a data file, iterations and reports (L-30).
+    pub runner_dialog: Option<runner_dialog::RunnerDialog>,
+    /// Export Report of the Run tool window, choosing its file.
+    pub report_export: Option<runner_dialog::ExportReport>,
+    /// The last run of each HTTP Collection configuration.
+    pub last_runs: run::LastRuns,
 }
 
 impl HttpState {
@@ -136,6 +152,8 @@ impl HttpState {
         let mut state = HttpState {
             root: root.to_path_buf(),
             attached: Vec::new(),
+            opened: Vec::new(),
+            open_pick: None,
             collections: Vec::new(),
             scan: None,
             rescan: false,
@@ -144,6 +162,7 @@ impl HttpState {
             tree: Tree::default(),
             dialog: None,
             confirm_delete: None,
+            confirm_move: None,
             status: String::new(),
             requests: HashMap::new(),
             tabs: tabs::RequestTabs::default(),
@@ -161,6 +180,9 @@ impl HttpState {
             save_dialog: None,
             export_dialog: None,
             settings_dialog: None,
+            runner_dialog: None,
+            report_export: None,
+            last_runs: Default::default(),
         };
         state.spill_after = state.prefs.spill_after();
         if scan {
@@ -183,12 +205,15 @@ impl HttpState {
         let (tx, rx) = mpsc::channel();
         let mut roots = vec![self.root.clone()];
         roots.extend(self.attached.iter().cloned());
+        // Opened collections, and the ones inside their folders.
+        roots.extend(self.opened.iter().cloned());
+        let discovery = self.prefs.collections.clone();
         let spawned = std::thread::Builder::new()
             .name("http-collections".into())
             .spawn(move || {
                 let mut dirs: Vec<PathBuf> = Vec::new();
                 for root in &roots {
-                    for dir in phpide_http::ops::find_collections(root) {
+                    for dir in phpide_http::ops::find_collections_with(root, &discovery) {
                         if !dirs.contains(&dir) {
                             dirs.push(dir);
                         }
@@ -214,6 +239,22 @@ impl HttpState {
                 self.start_scan();
             }
         }
+    }
+
+    /// The collections opened from outside the project (Open
+    /// Collection…): scanned again when the list changes.
+    pub(crate) fn set_opened(&mut self, dirs: &[PathBuf]) {
+        if dirs != self.opened.as_slice() {
+            self.opened = dirs.to_vec();
+            if self.scanned || self.scanning() {
+                self.start_scan();
+            }
+        }
+    }
+
+    /// Whether the collection at `root` was opened with Open Collection….
+    pub(crate) fn is_opened(&self, root: &Path) -> bool {
+        self.opened.iter().any(|d| d == root)
     }
 
     pub(crate) fn scanning(&self) -> bool {
@@ -418,7 +459,10 @@ impl HttpState {
                         _ => format!("{project}{rel}"),
                     }
                 }
-                None => c.root.display().to_string(),
+                None => match self.opened.iter().find(|o| c.root.starts_with(o)) {
+                    Some(_) => format!("{} · opened", c.root.display()),
+                    None => c.root.display().to_string(),
+                },
             };
             let format = match c.format {
                 Format::Yaml => "YAML",

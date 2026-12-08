@@ -166,6 +166,9 @@ pub struct Settings {
     pub last_project: String,
     /// Projects attached to another one: `(main root, attached root)`.
     pub attached_projects: Vec<(String, String)>,
+    /// HTTP collections opened from outside a project's folders (Open
+    /// Collection…, L-28): `(project root, collection folder)`.
+    pub http_collections: Vec<(String, String)>,
     /// Code font family (empty: bundled JetBrains Mono) (RF-UI-05).
     pub editor_font_family: String,
     /// Editor row height, 1.0–2.0 times the font height.
@@ -315,6 +318,7 @@ impl Default for Settings {
             reopen_last_project: true,
             last_project: String::new(),
             attached_projects: Vec::new(),
+            http_collections: Vec::new(),
             lsp_engine: "auto".to_string(),
             lsp_command: String::new(),
             code_lens: true,
@@ -633,6 +637,14 @@ impl Settings {
                 })
                 .collect();
         }
+        if let Some(arr) = v["http_collections"].as_array() {
+            s.http_collections = arr
+                .iter()
+                .filter_map(|pair| {
+                    Some((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()))
+                })
+                .collect();
+        }
         if let Some(value) = v["tab_limit"].as_u64() {
             // Limites seguros: pelo menos 1 aba, no máximo 99.
             s.tab_limit = value.clamp(1, 99) as u32;
@@ -726,6 +738,11 @@ impl Settings {
             .iter()
             .map(|(a, b)| json!([a, b]))
             .collect::<Vec<_>>());
+        v["http_collections"] = json!(self
+            .http_collections
+            .iter()
+            .map(|(a, b)| json!([a, b]))
+            .collect::<Vec<_>>());
         v["lsp_engine"] = json!(self.lsp_engine);
         v["lsp_command"] = json!(self.lsp_command);
         v["code_lens"] = json!(self.code_lens);
@@ -786,6 +803,16 @@ impl Settings {
             .iter()
             .filter(|(main, _)| *main == key)
             .map(|(_, attached)| PathBuf::from(attached))
+            .collect()
+    }
+
+    /// The HTTP collections opened in the project at `root`.
+    pub fn http_collections_of(&self, root: &Path) -> Vec<PathBuf> {
+        let key = root.display().to_string();
+        self.http_collections
+            .iter()
+            .filter(|(main, _)| *main == key)
+            .map(|(_, dir)| PathBuf::from(dir))
             .collect()
     }
 

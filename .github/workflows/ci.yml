@@ -66,8 +66,10 @@ jobs:
             || { bash scripts/ci-test-failures.sh test-experimental.log; exit 1; }
       # Bruno runs the collections the IDE writes (Phase 19 gate), and a
       # collection with scripts, assertions and tests gives the same results
-      # in Bruno and in the IDE's runner (Phase 20 gate). The CLI is pinned:
-      # a new Bruno is a deliberate update.
+      # in Bruno and in the IDE's runner (Phase 20 gate); nested folders run
+      # in the same order, CSV and JSON data files give the same iterations,
+      # and the JSON, JUnit and HTML reports match Bruno's (L-30). The CLI
+      # is pinned: a new Bruno is a deliberate update.
       - name: Bruno CLI against the IDE's collections and runner
         shell: bash
         run: |

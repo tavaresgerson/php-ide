@@ -424,6 +424,7 @@ enum Section {
     Http,
     Proxy,
     Certificates,
+    Collections,
 }
 
 /// HTTP Client Preferences.
@@ -433,6 +434,8 @@ pub(crate) struct PreferencesDialog {
     section: Section,
     files: Files,
     error: Option<String>,
+    /// The skipped folders as typed (comma-separated).
+    excluded: String,
 }
 
 pub(crate) fn open(app: &mut PhpIdeApp) {
@@ -442,6 +445,7 @@ pub(crate) fn open(app: &mut PhpIdeApp) {
         section: Section::Http,
         files: Files::default(),
         error: None,
+        excluded: app.http.prefs.collections.excluded.join(", "),
     });
 }
 
@@ -462,6 +466,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                         (Section::Http, "HTTP"),
                         (Section::Proxy, "Proxy"),
                         (Section::Certificates, "Certificates"),
+                        (Section::Collections, "Collections"),
                     ] {
                         if ui
                             .selectable_label(dialog.section == section, text)
@@ -667,6 +672,42 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                 label(ui, "Client certificates for every collection");
                                 certs_editor(ui, id, &mut p.client_certs, &mut dialog.files, None);
                             }
+                            Section::Collections => {
+                                // Where collections are looked for (L-28).
+                                field(ui, "Skip folders", |ui| {
+                                    let changed = TextInput::new(&mut dialog.excluded)
+                                        .label("Folders not searched for collections")
+                                        .hint("vendor, node_modules, target")
+                                        .id_salt("http-preferences-excluded")
+                                        .width(360.0)
+                                        .show(ui)
+                                        .changed();
+                                    if changed {
+                                        p.collections.excluded = dialog
+                                            .excluded
+                                            .split(',')
+                                            .map(|n| n.trim().trim_matches('/').to_string())
+                                            .filter(|n| !n.is_empty())
+                                            .collect();
+                                    }
+                                });
+                                field(ui, ".gitignore", |ui| {
+                                    tick(
+                                        ui,
+                                        &mut p.collections.gitignore,
+                                        "Skip what .gitignore leaves out",
+                                    );
+                                    ui.label("Skip what .gitignore leaves out (Git projects)");
+                                });
+                                note(
+                                    ui,
+                                    "Collections are looked for at any depth of the project \
+                                     and of the projects attached to it, hidden folders and \
+                                     these aside. A collection inside another's folder is a \
+                                     collection of its own. New Collection → Open \
+                                     Collection… adds one from anywhere.",
+                                );
+                            }
                         }
                     });
                 if let Some(error) = &dialog.error {
@@ -708,8 +749,12 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 return;
             }
             app.http.spill_after = dialog.prefs.spill_after();
+            let rescan = dialog.prefs.collections != app.http.prefs.collections;
             app.http.prefs = dialog.prefs;
             app.http.status = "HTTP Client preferences saved".into();
+            if rescan {
+                app.http.start_scan();
+            }
         }
         return;
     }

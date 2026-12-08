@@ -414,6 +414,11 @@ fn scan(dir: &Path, format: Format, ignored: &[String], top: bool) -> Vec<Entry>
             if (top && SKIPPED.contains(&file_name.as_str())) || ignored.contains(&file_name) {
                 continue;
             }
+            // A collection inside this one is a collection of its own
+            // (L-28), not a folder of this one.
+            if Format::detect(&path).is_some() {
+                continue;
+            }
             let folder_file = path.join(format.folder_file());
             let folder = File::<Folder>::open(format, &folder_file)
                 .ok()
@@ -461,19 +466,82 @@ fn scan(dir: &Path, format: Format, ignored: &[String], top: bool) -> Vec<Entry>
             }
         }
     }
-    // As Bruno shows them: folders, then requests, each by `seq` and then
-    // by name (each kind numbers its own `seq`).
-    entries.sort_by(|a, b| {
-        let key = |e: &Entry| {
-            (
-                !e.is_folder(),
-                e.seq().unwrap_or(i64::MAX),
-                e.name().to_lowercase(),
-            )
-        };
-        key(a).cmp(&key(b))
+    order(entries, format)
+}
+
+/// The Bruno CLI's order (`createCollectionJsonFromPathname`, L-30):
+/// folders first, by `sortByNameThenSequence` on their folder names; then
+/// the requests, by `seq` and, for the same `seq`, by file name; files
+/// that do not read last (Bruno skips them and reports them at the end).
+pub fn order(entries: Vec<Entry>, format: Format) -> Vec<Entry> {
+    let file_name = |e: &Entry| e.path().file_name().unwrap_or_default().to_os_string();
+    let mut entries = entries;
+    // `readdirSync` lists a folder in byte order.
+    entries.sort_by_key(|e| file_name(e).into_encoded_bytes());
+    let mut folders = Vec::new();
+    let mut requests = Vec::new();
+    let mut broken = Vec::new();
+    for entry in entries {
+        match entry {
+            Entry::Folder { .. } => folders.push(entry),
+            Entry::Request { .. } => requests.push(entry),
+            Entry::Broken { .. } => broken.push(entry),
+        }
+    }
+    // `requests.sort((a, b) => a.seq - b.seq)`, stable. A YAML request
+    // without `seq` reads as 1; in `.bru` it is NaN, which Bruno's sort
+    // cannot place: such requests go last here.
+    requests.sort_by_key(|e| {
+        e.seq().unwrap_or(match format {
+            Format::Yaml => 1,
+            Format::Bru => i64::MAX,
+        })
     });
-    entries
+    let mut out =
+        sort_by_name_then_sequence(folders, |e| file_name(e).to_string_lossy().into_owned());
+    out.extend(requests);
+    out.extend(broken);
+    out
+}
+
+/// `localeCompare` as Node runs it (ICU's root collation, which is also
+/// English's).
+pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    use icu_collator::options::CollatorOptions;
+    use icu_collator::{Collator, CollatorBorrowed};
+    static COLLATOR: std::sync::OnceLock<Option<CollatorBorrowed<'static>>> =
+        std::sync::OnceLock::new();
+    match COLLATOR
+        .get_or_init(|| Collator::try_new(Default::default(), CollatorOptions::default()).ok())
+    {
+        Some(collator) => collator.compare(a, b),
+        None => a.to_lowercase().cmp(&b.to_lowercase()).then(b.cmp(a)),
+    }
+}
+
+/// `sortByNameThenSequence` of `@usebruno/common`: the items without a
+/// valid `seq` (an integer above 0) by name, and each item with one put
+/// at position `seq - 1` of that list in `seq` order — next to an item
+/// already there with the same `seq`.
+pub fn sort_by_name_then_sequence(
+    mut items: Vec<Entry>,
+    name: impl Fn(&Entry) -> String,
+) -> Vec<Entry> {
+    items.sort_by(|a, b| locale_compare(&name(a), &name(b)));
+    let valid = |e: &Entry| e.seq().filter(|s| *s > 0);
+    let (mut with_seq, without): (Vec<Entry>, Vec<Entry>) =
+        items.into_iter().partition(|e| valid(e).is_some());
+    with_seq.sort_by_key(|e| valid(e).unwrap_or_default());
+    let mut slots: Vec<Vec<Entry>> = without.into_iter().map(|e| vec![e]).collect();
+    for item in with_seq {
+        let seq = valid(&item).unwrap_or_default();
+        let position = usize::try_from(seq - 1).unwrap_or(usize::MAX);
+        match slots.get_mut(position) {
+            Some(slot) if slot[0].seq() == Some(seq) => slot.push(item),
+            _ => slots.insert(position.min(slots.len()), vec![item]),
+        }
+    }
+    slots.into_iter().flatten().collect()
 }
 
 /// The `name` of `bruno.json`.
@@ -597,6 +665,109 @@ mod tests {
         assert!(
             text.contains("  url: \"{{base}}/users?page=1\"\n"),
             "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_compare_as_node_s_locale_compare() {
+        // Node 26, en-US: ["b","a","B","A","_x","-y","1z","10","9","é",…]
+        // sorted with localeCompare.
+        let mut names = [
+            "b", "a", "B", "A", "_x", "-y", "1z", "10", "9", "é", "e", "z", "ä", "Ä", "a b", "ab",
+            "a-b", "a_b",
+        ];
+        names.sort_by(|a, b| locale_compare(a, b));
+        assert_eq!(
+            names,
+            [
+                "_x", "-y", "10", "1z", "9", "a", "A", "ä", "Ä", "a b", "a_b", "a-b", "ab", "b",
+                "B", "e", "é", "z"
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_and_requests_in_the_bruno_cli_s_order() {
+        let dir = std::env::temp_dir().join(format!("phpide-http-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_collection(&dir, "Order", Format::Bru).unwrap();
+        let folder = |path: &str, seq: Option<i64>| {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+            if seq.is_some() {
+                File::new(
+                    Format::Bru,
+                    Folder {
+                        name: format!("Folder {path}"),
+                        seq,
+                        ..Folder::default()
+                    },
+                )
+                .save(&dir.join(path).join("folder.bru"))
+                .unwrap();
+            }
+        };
+        let request = |path: &str, name: &str, seq: i64| {
+            let mut r = Request::new(name, "get", "/");
+            r.seq = Some(seq);
+            File::new(Format::Bru, r).save(&dir.join(path)).unwrap();
+        };
+        // As Bruno CLI 4.4 ran it: b-folder, _under, A-folder, 10x, then
+        // root2, root1 (checked by hand with `bru run`).
+        folder("b-folder", Some(1));
+        folder("A-folder", Some(3));
+        folder("_under", None);
+        folder("10x", None);
+        folder("b-folder/inner", Some(1));
+        request("root1.bru", "R1", 2);
+        request("root2.bru", "R2", 1);
+        request("A-folder/a2.bru", "A2", 2);
+        request("A-folder/a1.bru", "A1", 2);
+        request("b-folder/b1.bru", "B1", 1);
+        request("b-folder/inner/i1.bru", "I1", 1);
+        std::fs::write(dir.join("broken.bru"), "meta {").unwrap();
+        let c = Collection::load(&dir).unwrap();
+        let tops: Vec<String> = c
+            .entries
+            .iter()
+            .map(|e| e.path().file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            tops,
+            [
+                "b-folder",
+                "_under",
+                "A-folder",
+                "10x",
+                "root2.bru",
+                "root1.bru",
+                "broken.bru"
+            ]
+        );
+        let names = |p: &str| -> Vec<String> {
+            c.children_of(&dir.join(p))
+                .unwrap()
+                .iter()
+                .map(Entry::name)
+                .collect()
+        };
+        assert_eq!(names("A-folder"), ["A1", "A2"]);
+        assert_eq!(names("b-folder"), ["Folder b-folder/inner", "B1"]);
+        // The same `seq` twice: next to each other, by name.
+        let mut items: Vec<Entry> = ["c", "b", "a", "d"]
+            .iter()
+            .zip([Some(2), Some(2), None, Some(9)])
+            .map(|(n, seq)| Entry::Folder {
+                path: dir.join(n),
+                name: n.to_string(),
+                seq,
+                children: Vec::new(),
+            })
+            .collect();
+        items = sort_by_name_then_sequence(items, Entry::name);
+        assert_eq!(
+            items.iter().map(Entry::name).collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

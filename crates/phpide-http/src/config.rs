@@ -204,6 +204,8 @@ pub struct Preferences {
     pub keep_system_roots: bool,
     /// For every collection, after the collection's own.
     pub client_certs: Vec<CertEntry>,
+    /// Where collections are looked for in a project (L-28).
+    pub collections: crate::ops::Discovery,
 }
 
 impl Default for Preferences {
@@ -218,6 +220,7 @@ impl Default for Preferences {
             ca_file: String::new(),
             keep_system_roots: true,
             client_certs: Vec::new(),
+            collections: crate::ops::Discovery::default(),
         }
     }
 }
@@ -651,6 +654,22 @@ impl Preferences {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().map(cert_json).collect())
                 .unwrap_or_default(),
+            collections: crate::ops::Discovery {
+                excluded: v
+                    .pointer("/collections/excludedFolders")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or(d.collections.excluded),
+                gitignore: v
+                    .pointer("/collections/gitignore")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            },
         }
     }
 
@@ -686,6 +705,10 @@ impl Preferences {
                 "keepDefaultCaCertificates": self.keep_system_roots,
             },
             "clientCertificates": self.client_certs.iter().map(cert_to_json).collect::<Vec<_>>(),
+            "collections": {
+                "excludedFolders": self.collections.excluded,
+                "gitignore": self.collections.gitignore,
+            },
         })
     }
 
@@ -1181,8 +1204,17 @@ mod tests {
                 pfx_file: "/me.p12".into(),
                 ..CertEntry::default()
             }],
+            collections: crate::ops::Discovery {
+                excluded: vec!["vendor".into(), "build".into()],
+                gitignore: false,
+            },
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
+        // Without the key, the defaults.
+        assert_eq!(
+            Preferences::from_json(&serde_json::json!({})).collections,
+            crate::ops::Discovery::default()
+        );
         let options = prefs.options(false);
         assert!(!options.verify_tls);
         assert_eq!(options.http_version, HttpVersion::Http1);

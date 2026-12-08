@@ -21,6 +21,14 @@ const __vars = Object.assign(
   __in.vars || {},
 );
 const __has = (o, k) => o !== null && o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
+// A collection run's iteration (L-30): its row of the data file, which
+// `{{name}}` sees before every other variable, as in Bruno.
+const __iteration = Object.assign({ index: undefined, total: undefined, data: {} }, __in.iteration || {});
+if (__iteration.data === null || typeof __iteration.data !== "object") __iteration.data = {};
+// Milliseconds, finer than Date.now() (tests' and assertions' durations).
+const __clock = typeof __now === "function" ? __now : () => Date.now();
+// Which scripts run now: "script" (pre-request or post-response) or "tests".
+let __stage = "script";
 
 // ---------------------------------------------------------------------------
 // Values and messages
@@ -78,7 +86,7 @@ function __line(e) {
 
 function __lookup(name) {
   if (name.startsWith("process.env.")) return __vars.process[name.slice(12)];
-  for (const layer of [__vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection]) {
+  for (const layer of [__iteration.data, __vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection]) {
     if (__has(layer, name)) return layer[name];
   }
   return undefined;
@@ -603,6 +611,16 @@ const bru = {
     setNextRequest: (name) => { __out.next = { name: name === null || name === undefined ? null : String(name) }; },
     skipRequest: () => { __out.skip = true; },
     stopExecution: () => { __out.stop = true; },
+    // The data file's row of this iteration; changes last for it only.
+    iterationData: {
+      get: (key) => (key ? __iteration.data[key] : __iteration.data),
+      set: (key, value) => { __iteration.data[key] = value; __out.iterationDataSet = true; },
+      has: (key) => key in __iteration.data,
+      unset: (key) => { if (__iteration.data[key]) { delete __iteration.data[key]; __out.iterationDataSet = true; } },
+      stringify: () => JSON.stringify(__iteration.data),
+    },
+    iterationIndex: __iteration.index,
+    totalIterations: __iteration.total,
   },
   getTestResults: () => __out.tests.slice(),
   getAssertionResults: () => __out.asserts.slice(),
@@ -624,25 +642,29 @@ const console = {
 // test(): recorded in order; async bodies are awaited before the phase ends.
 const __pending = [];
 function test(description, fn) {
-  const result = { description: String(description), status: "pass" };
+  const result = { description: String(description), status: "pass", stage: __stage };
   __out.tests.push(result);
+  const started = __clock();
   try {
     const p = fn();
     if (p && typeof p.then === "function") {
       __pending.push(
         p.then(
-          () => {},
+          () => { result.ms = __clock() - started; },
           (e) => {
             result.status = "fail";
             result.error = __message(e);
+            result.ms = __clock() - started;
           },
         ),
       );
+      return;
     }
   } catch (e) {
     result.status = "fail";
     result.error = __message(e);
   }
+  result.ms = __clock() - started;
 }
 
 // ---------------------------------------------------------------------------
@@ -828,18 +850,22 @@ async function __run() {
   await __scripts(__in.scripts);
   for (const a of __in.asserts || []) {
     const result = { lhs: a.lhs, op: a.op, rhs: a.rhs, status: "pass" };
+    const started = __clock();
     try {
       __check(__evaluate(a.lhs), a.op, __rhs(a.op, a.rhs));
     } catch (e) {
       result.status = "fail";
       result.error = __message(e);
     }
+    result.ms = __clock() - started;
     __out.asserts.push(result);
   }
+  __stage = "tests";
   await __scripts(__in.tests);
 }
 
 function __output() {
+  if (__out.iterationDataSet) __out.iterationData = __iteration.data;
   __out.req = __reqIn;
   __out.vars = { runtime: __vars.runtime, env: __vars.env };
   return JSON.stringify(__out, (k, v) => (typeof v === "bigint" ? Number(v) : v === undefined ? null : v));

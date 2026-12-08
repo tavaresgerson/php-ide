@@ -747,6 +747,7 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
                 cancel: &job_cancel,
                 open_url: &open,
                 runner: false,
+                iteration: None,
             };
             let e = exec::execute(&request, &path, &ctx, &run);
             let outcome = match (e.response, e.sent) {

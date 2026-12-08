@@ -9,44 +9,67 @@ use crate::collection::{file_name_for, Collection, Entry, File, Format};
 use crate::model::{CollectionRoot, Folder, Request};
 use crate::{yaml, yaml_map};
 
-/// Folders never searched for collections (dependencies, build output).
-const SKIPPED: [&str; 3] = ["vendor", "node_modules", "target"];
-/// How deep under the project root collections are looked for.
-const MAX_DEPTH: usize = 6;
-/// Folders looked at, at most: a huge tree stops early.
-const MAX_FOLDERS: usize = 20_000;
+/// Folders not searched for collections by default (dependencies, build
+/// output); the HTTP Client's preferences change the list.
+pub const DEFAULT_EXCLUDED: [&str; 3] = ["vendor", "node_modules", "target"];
 
-/// The collections under `root` (itself included), sorted by path.
-/// Hidden folders, dependencies and links are skipped, and a collection's
-/// own folders are not searched (collections do not nest).
+/// How collections are looked for in a project (L-28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    /// Folder names never searched, at any depth.
+    pub excluded: Vec<String>,
+    /// Skip what the project's `.gitignore` files (and `.git/info/exclude`)
+    /// leave out, in Git projects.
+    pub gitignore: bool,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Discovery {
+            excluded: DEFAULT_EXCLUDED.iter().map(|s| s.to_string()).collect(),
+            gitignore: true,
+        }
+    }
+}
+
+/// The collections under `root` (itself included), sorted by path, with
+/// the default [`Discovery`].
 pub fn find_collections(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0)];
-    let mut visited = 0;
-    while let Some((dir, depth)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_FOLDERS {
-            break;
-        }
-        if Format::detect(&dir).is_some() {
-            found.push(dir);
+    find_collections_with(root, &Discovery::default())
+}
+
+/// The collections under `root` (itself included), at any depth, sorted
+/// by path. Hidden folders, the excluded ones, what `.gitignore` leaves
+/// out and links are skipped. A collection inside another's folder is
+/// found too: it is a collection of its own.
+pub fn find_collections_with(root: &Path, discovery: &Discovery) -> Vec<PathBuf> {
+    let excluded = discovery.excluded.clone();
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .parents(discovery.gitignore)
+        .git_ignore(discovery.gitignore)
+        .git_exclude(discovery.gitignore)
+        .git_global(false)
+        .ignore(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            !(is_dir
+                && entry.depth() > 0
+                && excluded
+                    .iter()
+                    .any(|name| entry.file_name().to_string_lossy() == name.as_str()))
+        })
+        .build();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in walker.flatten() {
+        let name = entry.file_name();
+        if name != "opencollection.yml" && name != "bruno.json" {
             continue;
         }
-        if depth >= MAX_DEPTH {
-            continue;
-        }
-        let Ok(read) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in read.flatten() {
-            let name = item.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || SKIPPED.contains(&name.as_ref()) {
-                continue;
-            }
-            // `file_type` does not follow links: no cycles.
-            if item.file_type().is_ok_and(|t| t.is_dir()) {
-                stack.push((item.path(), depth + 1));
+        if let Some(dir) = entry.path().parent() {
+            if Format::detect(dir).is_some() && !found.iter().any(|d| d == dir) {
+                found.push(dir.to_path_buf());
             }
         }
     }
@@ -429,6 +452,273 @@ pub fn move_into(
     Ok(target)
 }
 
+/// What moving to another collection did besides the move.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Moved {
+    /// Where the folder or request is now.
+    pub path: PathBuf,
+    /// Files converted to the other collection's format.
+    pub converted: usize,
+    /// What may not work the same there (variables the other collection
+    /// does not have, auth inherited from the old one).
+    pub warnings: Vec<String>,
+}
+
+/// Moves the folder or request at `path` of `from` into `parent` (the
+/// root or a folder) of another collection `to`, before its sibling
+/// `before` or after the last one — drag and drop between collections
+/// (L-28). Files go along (copied and deleted when the two are on
+/// different disks); when the formats differ every request and folder
+/// file is converted to `to`'s (`.bru` ⇄ YAML, through the same model the
+/// editors use) and the other files are copied as they are. `seq` is
+/// numbered again in `parent`. The requests keep their variables, auth
+/// and scripts as written: what `to` lacks for them is in the warnings.
+pub fn move_to_collection(
+    from: &Collection,
+    path: &Path,
+    to: &Collection,
+    parent: &Path,
+    before: Option<&Path>,
+) -> Result<Moved, String> {
+    if from.root == to.root {
+        let moved = move_into(from, path, parent, before)?;
+        return Ok(Moved {
+            path: moved,
+            ..Moved::default()
+        });
+    }
+    let entry = from
+        .entry(path)
+        .ok_or_else(|| format!("{} is not in the collection", path.display()))?;
+    let folder = entry.is_folder();
+    let is_folder = parent == to.root || matches!(to.entry(parent), Some(Entry::Folder { .. }));
+    if !is_folder {
+        return Err("Drop it on a folder or on the collection".into());
+    }
+    if folder && (parent.starts_with(path) || to.root.starts_with(path)) {
+        return Err("A folder cannot go into itself".into());
+    }
+    let warnings = missing_for(from, path, to);
+    let name = path.file_name().ok_or("No file name")?;
+    let target = if from.format == to.format || folder {
+        parent.join(name)
+    } else {
+        let stem = path.file_stem().unwrap_or(name);
+        parent.join(format!("{}.{}", stem.to_string_lossy(), to.format.ext()))
+    };
+    if target.exists() {
+        return Err(format!(
+            "\"{}\" already exists there",
+            target.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    let converted = if from.format == to.format {
+        if fs::rename(path, &target).is_err() {
+            // Another disk: copy, then delete.
+            copy_tree(path, &target, None)?;
+            remove(path)?;
+        }
+        0
+    } else {
+        let n = copy_tree(path, &target, Some((from.format, to.format)))?;
+        remove(path)?;
+        n
+    };
+    // Its place among the siblings of the same kind.
+    let c = Collection::load(&to.root).ok_or("The collection is gone")?;
+    let mut order: Vec<PathBuf> = c
+        .children_of(parent)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| same_kind(e, folder) && e.path() != target)
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    let at = before
+        .and_then(|b| order.iter().position(|p| p == b))
+        .unwrap_or(order.len());
+    order.insert(at, target.clone());
+    for (i, p) in order.iter().enumerate() {
+        let seq = i as i64 + 1;
+        if let Some(sibling) = c.entry(p) {
+            if sibling.seq() != Some(seq) {
+                set_seq(c.format, sibling, seq)?;
+            }
+        }
+    }
+    Ok(Moved {
+        path: target,
+        converted,
+        warnings,
+    })
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        fs::remove_dir_all(path).map_err(msg)
+    } else {
+        fs::remove_file(path).map_err(msg)
+    }
+}
+
+/// Copies `from` (a file or a folder) to `to`; with `convert`, the
+/// request and folder files of the first format become files of the
+/// second. Returns how many files were converted.
+fn copy_tree(from: &Path, to: &Path, convert: Option<(Format, Format)>) -> Result<usize, String> {
+    if from.is_dir() {
+        fs::create_dir_all(to).map_err(msg)?;
+        let mut converted = 0;
+        let mut items: Vec<PathBuf> = fs::read_dir(from)
+            .map_err(msg)?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        items.sort();
+        for item in items {
+            let name = item.file_name().unwrap_or_default().to_os_string();
+            let target = match convert {
+                Some((old, new))
+                    if item.is_file() && item.extension().is_some_and(|e| e == old.ext()) =>
+                {
+                    let stem = item.file_stem().unwrap_or_default().to_string_lossy();
+                    to.join(format!("{stem}.{}", new.ext()))
+                }
+                _ => to.join(&name),
+            };
+            converted += copy_tree(&item, &target, convert)?;
+        }
+        return Ok(converted);
+    }
+    match convert {
+        Some((old, new)) if from.extension().is_some_and(|e| e == old.ext()) => {
+            let file_name = from.file_name().unwrap_or_default();
+            if file_name == old.folder_file() {
+                let value = File::<Folder>::open(old, from)
+                    .map_err(|e| format!("Could not read {}: {e}", from.display()))?;
+                let target = to.with_file_name(new.folder_file());
+                File::new(new, value.value).save(&target).map_err(msg)?;
+            } else {
+                let value = File::<Request>::open(old, from)
+                    .map_err(|e| format!("Could not read {}: {e}", from.display()))?;
+                File::new(new, value.value).save(to).map_err(msg)?;
+            }
+            Ok(1)
+        }
+        _ => {
+            fs::copy(from, to).map_err(msg)?;
+            Ok(0)
+        }
+    }
+}
+
+/// The request files under `path` (itself when it is one).
+fn request_files(c: &Collection, path: &Path) -> Vec<PathBuf> {
+    fn walk(entries: &[Entry], out: &mut Vec<PathBuf>) {
+        for e in entries {
+            match e {
+                Entry::Folder { children, .. } => walk(children, out),
+                Entry::Request { path, .. } => out.push(path.clone()),
+                Entry::Broken { .. } => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match c.entry(path) {
+        Some(Entry::Folder { children, .. }) => walk(children, &mut out),
+        Some(Entry::Request { path, .. }) => out.push(path.clone()),
+        _ => {}
+    }
+    out
+}
+
+/// What the requests under `path` of `from` use from `from` and `to`
+/// does not have: variables of its collection, folders or environments,
+/// and auth inherited from them.
+fn missing_for(from: &Collection, path: &Path, to: &Collection) -> Vec<String> {
+    use crate::model::{AuthMode, Environment};
+    let defined = |c: &Collection| -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let root = crate::prepare::read_collection_root(&c.root, c.format);
+        names.extend(root.defaults.vars_req.iter().map(|v| v.name.clone()));
+        for (_, file) in &c.environments {
+            if let Ok(env) = File::<Environment>::open(c.format, file) {
+                names.extend(env.value.vars.iter().map(|v| v.name.clone()));
+            }
+        }
+        names
+    };
+    let theirs = defined(from);
+    let ours = defined(to);
+    let mut missing = std::collections::BTreeSet::new();
+    let mut inherits = Vec::new();
+    for file in request_files(from, path) {
+        let Ok(request) = File::<Request>::open(from.format, &file) else {
+            continue;
+        };
+        let request = request.value;
+        // Folder variables of the folders that stay behind.
+        let mut folders_left = std::collections::BTreeSet::new();
+        let mut dir = file.parent();
+        while let Some(d) = dir.filter(|d| d.starts_with(&from.root) && *d != from.root) {
+            if !d.starts_with(path) {
+                if let Ok(f) = File::<Folder>::open(from.format, &d.join(from.format.folder_file()))
+                {
+                    folders_left.extend(f.value.defaults.vars_req.iter().map(|v| v.name.clone()));
+                }
+            }
+            dir = d.parent();
+        }
+        // Every place a variable can be in: the request as a file.
+        let text = File::new(Format::Yaml, request.clone()).render();
+        for (_, name) in crate::vars::references(&text) {
+            let own = request.vars_req.iter().any(|v| v.name == name);
+            if own || name.starts_with('$') || name.starts_with("process.env.") {
+                continue;
+            }
+            if (theirs.contains(&name) || folders_left.contains(&name)) && !ours.contains(&name) {
+                missing.insert(name);
+            }
+        }
+        if request.auth.mode == AuthMode::Inherit {
+            inherits.push(request.name.clone());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !missing.is_empty() {
+        let names: Vec<String> = missing
+            .into_iter()
+            .map(|n| format!("{{{{{n}}}}}"))
+            .collect();
+        warnings.push(format!(
+            "\"{}\" has no variable {} (it was in \"{}\")",
+            to.name,
+            names.join(", "),
+            from.name
+        ));
+    }
+    if !inherits.is_empty() {
+        let from_auth = crate::prepare::read_collection_root(&from.root, from.format)
+            .defaults
+            .auth;
+        let to_auth = crate::prepare::read_collection_root(&to.root, to.format)
+            .defaults
+            .auth;
+        if from_auth != to_auth {
+            warnings.push(format!(
+                "{} inherit{} the auth of \"{}\" now, not of \"{}\"",
+                if inherits.len() == 1 {
+                    format!("\"{}\"", inherits[0])
+                } else {
+                    format!("{} requests", inherits.len())
+                },
+                if inherits.len() == 1 { "s" } else { "" },
+                to.name,
+                from.name
+            ));
+        }
+    }
+    warnings
+}
+
 fn set_seq(format: Format, entry: &Entry, seq: i64) -> Result<(), String> {
     match entry {
         Entry::Request { path, .. } => {
@@ -536,14 +826,47 @@ mod tests {
         let root = temp("find");
         create_collection(&root.join("http/shop"), "Shop", Format::Yaml).unwrap();
         create_collection(&root.join("docs/api"), "Docs", Format::Bru).unwrap();
-        // Not searched: dependencies, hidden folders, inside a collection.
-        create_collection(&root.join("vendor/acme/api"), "Vendor", Format::Yaml).unwrap();
-        create_collection(&root.join(".cache/api"), "Hidden", Format::Yaml).unwrap();
+        // Any depth (there was a limit of 6 levels).
+        let deep = root.join("a/b/c/d/e/f/g/h/api");
+        create_collection(&deep, "Deep", Format::Yaml).unwrap();
+        // A collection inside another's folder is one of its own.
         create_collection(&root.join("http/shop/nested"), "Nested", Format::Yaml).unwrap();
+        // Not searched: dependencies at any depth, hidden folders, what
+        // .gitignore leaves out (in a Git project).
+        create_collection(&root.join("vendor/acme/api"), "Vendor", Format::Yaml).unwrap();
+        create_collection(&root.join("pkg/node_modules/x/api"), "Npm", Format::Yaml).unwrap();
+        create_collection(&root.join(".cache/api"), "Hidden", Format::Yaml).unwrap();
+        create_collection(&root.join("build/api"), "Built", Format::Yaml).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "/build/\n").unwrap();
         assert_eq!(
             find_collections(&root),
-            [root.join("docs/api"), root.join("http/shop")]
+            [
+                deep.clone(),
+                root.join("docs/api"),
+                root.join("http/shop"),
+                root.join("http/shop/nested")
+            ]
         );
+        // The excluded folders and .gitignore are settings.
+        let all = Discovery {
+            excluded: vec!["docs".into()],
+            gitignore: false,
+        };
+        assert_eq!(
+            find_collections_with(&root, &all),
+            [
+                deep,
+                root.join("build/api"),
+                root.join("http/shop"),
+                root.join("http/shop/nested"),
+                root.join("pkg/node_modules/x/api"),
+                root.join("vendor/acme/api"),
+            ]
+        );
+        // The nested collection is not a folder of the outer one.
+        let shop = Collection::load(&root.join("http/shop")).unwrap();
+        assert!(shop.entries.is_empty(), "{:?}", shop.entries);
         // The project itself can be the collection.
         let own = temp("find-own");
         create_collection(&own, "Own", Format::Bru).unwrap();
@@ -755,6 +1078,96 @@ mod tests {
                 .contains("already exists"));
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn requests_and_folders_move_to_another_collection() {
+        use crate::model::{Auth, AuthMode, Defaults, Variable};
+        let root = temp("between");
+        // The same format: the files move; the other format: converted.
+        for (from_format, to_format) in [
+            (Format::Yaml, Format::Yaml),
+            (Format::Bru, Format::Yaml),
+            (Format::Yaml, Format::Bru),
+        ] {
+            let _ = fs::remove_dir_all(&root);
+            let a = create_collection(&root.join("a"), "A", from_format).unwrap();
+            let mut defaults = Defaults::default();
+            defaults.vars_req.push(Variable::new("base", "http://a"));
+            defaults.auth = Auth {
+                mode: AuthMode::Bearer,
+                bearer: Some("t".into()),
+                ..Auth::default()
+            };
+            set_collection_defaults(&a, &defaults).unwrap();
+            let users = create_folder(&a, &a.root, "Users").unwrap();
+            let a = Collection::load(&a.root).unwrap();
+            let mut list = Request::new("List", "get", "{{base}}/users?k={{key}}");
+            list.auth.mode = AuthMode::Inherit;
+            list.docs = "Lists them".into();
+            let list = create_request(&a, &users, list).unwrap();
+            fs::write(users.join("payload.json"), "{}").unwrap();
+            let a = Collection::load(&a.root).unwrap();
+            let single = create_request(&a, &a.root, Request::new("One", "post", "/one")).unwrap();
+
+            let b = create_collection(&root.join("b"), "B", to_format).unwrap();
+            let b = Collection::load(&b.root).unwrap();
+            let first = create_request(&b, &b.root, Request::new("First", "get", "/")).unwrap();
+            let b = Collection::load(&b.root).unwrap();
+            let a = Collection::load(&a.root).unwrap();
+
+            // A request before B's first one.
+            let moved = move_to_collection(&a, &single, &b, &b.root, Some(&first)).unwrap();
+            assert!(!single.exists());
+            assert_eq!(moved.path, b.root.join(format!("One.{}", to_format.ext())));
+            assert_eq!(moved.converted, usize::from(from_format != to_format));
+            let b = Collection::load(&b.root).unwrap();
+            assert_eq!(names(&b.entries), ["One", "First"]);
+            let one = File::<Request>::open(to_format, &moved.path).unwrap().value;
+            assert_eq!(
+                (one.method.as_str(), one.url.as_str(), one.seq),
+                ("POST", "/one", Some(1))
+            );
+
+            // A folder, with what it holds.
+            let a = Collection::load(&a.root).unwrap();
+            let moved = move_to_collection(&a, &users, &b, &b.root, None).unwrap();
+            assert!(!users.exists());
+            assert_eq!(moved.path, b.root.join("Users"));
+            let b = Collection::load(&b.root).unwrap();
+            assert_eq!(names(&b.entries), ["Users", "One", "First"]);
+            let list_there = b
+                .root
+                .join("Users")
+                .join(format!("List.{}", to_format.ext()));
+            let request = File::<Request>::open(to_format, &list_there).unwrap().value;
+            assert_eq!(request.url, "{{base}}/users?k={{key}}");
+            assert_eq!(request.docs, "Lists them");
+            assert!(b.root.join("Users/payload.json").is_file());
+            assert!(b.root.join("Users").join(to_format.folder_file()).is_file());
+            assert!(!b
+                .root
+                .join("Users")
+                .join(format!(
+                    "folder.{}",
+                    if to_format == Format::Yaml {
+                        "bru"
+                    } else {
+                        "yml"
+                    }
+                ))
+                .exists());
+            // What B lacks for them.
+            assert_eq!(
+                moved.warnings,
+                [
+                    "\"B\" has no variable {{base}} (it was in \"A\")".to_string(),
+                    "\"List\" inherits the auth of \"B\" now, not of \"A\"".to_string()
+                ],
+                "{list:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

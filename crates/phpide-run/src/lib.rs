@@ -22,8 +22,8 @@ pub mod phpunit;
 pub mod session;
 
 pub use config::{
-    parse_run_config, IssueSeverity, RunConfig, RunConfigFile, RunKind, TestScope, ValidationIssue,
-    RUN_CONFIG_FORMAT_VERSION,
+    parse_run_config, HttpReports, IssueSeverity, RunConfig, RunConfigFile, RunKind, TestScope,
+    ValidationIssue, RUN_CONFIG_FORMAT_VERSION,
 };
 pub use coverage::{import_clover, import_clover_file, CoverageReport, FileCoverage};
 pub use manager::RunManager;

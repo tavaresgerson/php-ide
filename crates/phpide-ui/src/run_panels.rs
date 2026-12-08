@@ -116,6 +116,8 @@ fn session_toolbar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let paused = session.state == SessionState::PausedOutput;
     let pinned = session.pinned;
     let is_test = crate::run_debug::is_test_run(&session.config.kind);
+    let http_config = matches!(session.config.kind, RunKind::HttpCollection { .. })
+        .then(|| session.config.id.clone());
     let has_failures = app
         .rd
         .test_trees
@@ -140,6 +142,26 @@ fn session_toolbar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             .clicked()
     {
         rerun_failed(app, id);
+    }
+    // An HTTP run's reports, as Bruno writes them (L-30).
+    if let Some(config_id) = http_config {
+        let ready = !live && crate::http_client::runner_dialog::has_report(app, &config_id);
+        let button = IconButton::new(IconId::Export, "Export Report")
+            .enabled(ready)
+            .show(ui);
+        let mut chosen = None;
+        egui::Popup::menu(&button).show(|ui| {
+            ui.set_min_width(180.0);
+            for kind in phpide_http::report::Kind::ALL {
+                if menu_item(ui, None, &format!("{}…", kind.label()), "", true).clicked() {
+                    chosen = Some(kind);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(kind) = chosen {
+            crate::http_client::runner_dialog::export(app, &config_id, kind);
+        }
     }
     if IconButton::new(IconId::Stop, "Stop")
         .shortcut("Ctrl+F2")

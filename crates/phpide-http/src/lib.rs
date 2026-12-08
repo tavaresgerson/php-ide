@@ -23,7 +23,8 @@
 //!   [`json`] formats responses.
 //! - [`script`] and [`exec`]: Bruno's scripts, assertions and tests in
 //!   QuickJS, a request's whole run (scripts, auth, send, checks) and
-//!   [`runner`]'s collection and folder runs.
+//!   [`runner`]'s collection and folder runs, with [`run_data`]'s
+//!   iterations and [`report`]'s JUnit, HTML and JSON reports.
 //! - [`testing`]: an HTTP server for tests.
 
 pub mod body;
@@ -49,6 +50,8 @@ pub mod pac;
 pub mod postman;
 pub mod prepare;
 pub mod proxy;
+pub mod report;
+pub mod run_data;
 pub mod runner;
 pub mod script;
 pub mod secrets;

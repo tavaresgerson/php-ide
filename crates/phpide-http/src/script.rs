@@ -45,11 +45,26 @@ impl Source {
 }
 
 /// A test or an assertion and how it went.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Check {
     pub name: String,
     pub passed: bool,
     pub error: Option<String>,
+    /// How long it took (L-30): the assertion's evaluation, the `test()`
+    /// body (until its promise settled).
+    pub duration: Option<Duration>,
+    /// Where a `test()` was: in a pre-request or post-response script, or
+    /// in the tests (Bruno reports the three apart).
+    pub stage: Stage,
+}
+
+/// The scripts a `test()` ran in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stage {
+    PreRequest,
+    PostResponse,
+    #[default]
+    Tests,
 }
 
 /// A line written with `console`.
@@ -101,6 +116,8 @@ pub struct Output {
     pub runtime: Map<String, Value>,
     /// The environment's variables after the scripts.
     pub env: Map<String, Value>,
+    /// `bru.runner.iterationData` after the scripts, when they changed it.
+    pub iteration_data: Option<Map<String, Value>>,
     /// The scripts ran (the variables above are theirs): false when the
     /// engine could not start.
     pub ran: bool,
@@ -174,6 +191,13 @@ fn engine(input: &str, timeout: Duration) -> Result<(String, Option<String>), St
         })
         .map_err(fail)?;
         globals.set("__sleep", sleep).map_err(fail)?;
+        // A clock in milliseconds, finer than `Date.now()`.
+        let started = Instant::now();
+        let now = Function::new(ctx.clone(), move || {
+            started.elapsed().as_secs_f64() * 1000.0
+        })
+        .map_err(fail)?;
+        globals.set("__now", now).map_err(fail)?;
         ctx.eval::<(), _>(PRELUDE)
             .catch(&ctx)
             .map_err(|e| format!("The script runtime did not start: {e}"))?;
@@ -246,6 +270,16 @@ fn checks(value: &Value, name: impl Fn(&Value) -> String) -> Vec<Check> {
             name: name(c),
             passed: c.get("status").and_then(Value::as_str) == Some("pass"),
             error: c.get("error").and_then(Value::as_str).map(str::to_string),
+            duration: c
+                .get("ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+            // A pre-request phase says so itself (exec).
+            stage: match c.get("stage").and_then(Value::as_str) {
+                Some("script") => Stage::PostResponse,
+                _ => Stage::Tests,
+            },
         })
         .collect()
 }
@@ -305,6 +339,7 @@ fn parse_output(v: &Value) -> Output {
         request: v.get("req").cloned().unwrap_or(Value::Null),
         runtime: vars_map("runtime"),
         env: vars_map("env"),
+        iteration_data: v.get("iterationData").and_then(Value::as_object).cloned(),
         ran: true,
     }
 }
