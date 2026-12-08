@@ -832,6 +832,8 @@ mod gate_http_client;
 mod gate_http_collections;
 #[cfg(test)]
 mod gate_http_runner;
+#[cfg(test)]
+mod gate_http_transport;
 
 #[cfg(test)]
 mod gate_tests;

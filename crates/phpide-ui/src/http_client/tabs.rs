@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use phpide_http::client::{self, CancelToken, Options, Response, WireRequest};
 use phpide_http::collection::{Collection, File, Format};
+use phpide_http::config::Preferences;
 use phpide_http::cookies::CookieJar;
 use phpide_http::exec::{self, Session};
 use phpide_http::json::{self, Json};
@@ -19,6 +20,8 @@ use phpide_http::oauth2::{self, Token};
 use phpide_http::prepare::{self, Context};
 use phpide_http::script::{Check, LogLine, ScriptError};
 use phpide_http::vars::Vars;
+
+use super::body_view::{self, TextDoc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Section {
@@ -99,55 +102,120 @@ pub(crate) enum BodyKind {
     Binary,
 }
 
-/// The largest body shown as text (the rest is saved to a file).
+/// The largest body read into the JSON tree and pretty-printed from it at
+/// once; larger JSON is re-indented as text and read into the tree when
+/// the Tree opens (L-26).
 pub(crate) const MAX_SHOWN: usize = 2 << 20;
+/// Bodies larger than this go to a temporary file (L-26); the views read
+/// it a page at a time.
+pub(crate) const SPILL_AFTER: usize = 64 << 20;
 
-/// A finished exchange, ready to show.
+/// A finished exchange, ready to show; what takes time (formatting, the
+/// line index, decoding an image) is done here, in the request's thread.
 pub(crate) struct Exchange {
     pub response: Response,
     /// The request as sent (auth and token included).
     pub sent: WireRequest,
     pub kind: BodyKind,
-    pub raw: String,
-    pub pretty: String,
-    pub truncated: bool,
+    /// The body as text — all of it, or the page shown of a body kept in a
+    /// file — and pretty-printed for its type.
+    pub raw: TextDoc,
+    pub pretty: TextDoc,
     pub json: Option<Json>,
+    /// JSON too large to read into the tree with the response: read when
+    /// the Tree opens.
+    pub json_later: bool,
+    pub json_job: Option<mpsc::Receiver<Result<Json, String>>>,
+    pub json_error: Option<String>,
+    /// The tree's rows, for the open paths' signature.
+    pub tree_rows: Option<(u64, Arc<Vec<body_view::FlatRow>>)>,
+    /// Decoded for the preview (the texture is made on the UI thread).
+    pub decoded: Option<eframe::egui::ColorImage>,
     pub image: Option<eframe::egui::TextureHandle>,
-    pub image_failed: bool,
+    /// Why the image has no preview.
+    pub image_failed: Option<String>,
+    /// The search of a large text.
+    pub search: body_view::Search,
+    /// A body kept in a file: its pages.
+    pub pages: Option<body_view::Pages>,
 }
 
 impl Exchange {
     pub fn new(response: Response, sent: WireRequest) -> Exchange {
-        let body = &response.body;
-        let shown = &body[..body.len().min(MAX_SHOWN)];
-        let truncated = body.len() > MAX_SHOWN;
+        let complete = response.body_complete();
         let ct = response.content_type().to_ascii_lowercase();
-        let raw = String::from_utf8_lossy(shown).into_owned();
-        let json = (!truncated
-            && (ct.contains("json") || raw.trim_start().starts_with(['{', '['])))
-        .then(|| json::parse(raw.trim()).ok())
-        .flatten();
-        let kind = if body.is_empty() {
+        let pages = response.body_file.clone().map(body_view::Pages::new);
+        // The text: all of the body, or the first page of the file.
+        let bytes: std::borrow::Cow<[u8]> = match &pages {
+            Some(p) => body_view::read_page(&p.file, 0)
+                .map(|t| std::borrow::Cow::Owned(t.into_bytes()))
+                .unwrap_or(std::borrow::Cow::Borrowed(&response.body)),
+            None => std::borrow::Cow::Borrowed(&response.body),
+        };
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        let looks_json = ct.contains("json") || raw.trim_start().starts_with(['{', '[']);
+        let small = complete && response.body.len() <= MAX_SHOWN;
+        let json = (small && looks_json)
+            .then(|| json::parse(raw.trim()).ok())
+            .flatten();
+        let large_json = (complete && !small && looks_json)
+            .then(|| json::reindent(&raw))
+            .flatten();
+        let svg = body_view::is_svg(&ct, &response.body);
+        let image = ct.starts_with("image/") || svg || body_view::sniff_image(&response.body);
+        let utf8 = match std::str::from_utf8(&bytes) {
+            Ok(_) => true,
+            // A page may end inside a character.
+            Err(e) => e.error_len().is_none(),
+        };
+        let kind = if response.body_size() == 0 {
             BodyKind::Empty
-        } else if json.is_some() {
+        } else if json.is_some() || large_json.is_some() {
             BodyKind::Json
-        } else if ct.starts_with("image/") {
+        } else if image {
             BodyKind::Image
         } else if ct.contains("html") {
             BodyKind::Html
         } else if ct.contains("xml") {
             BodyKind::Xml
-        } else if std::str::from_utf8(shown).is_ok() || ct.starts_with("text/") {
+        } else if utf8 || ct.starts_with("text/") {
             BodyKind::Text
         } else {
             BodyKind::Binary
         };
-        let pretty = match (&json, kind) {
-            (Some(v), _) => json::pretty(v),
-            (None, BodyKind::Xml | BodyKind::Html) if !truncated => {
+        let pretty = match (&json, large_json, kind) {
+            (Some(v), _, _) => json::pretty(v),
+            (None, Some(text), _) => text,
+            (None, None, BodyKind::Xml | BodyKind::Html) if complete => {
+                json::pretty_xml(&raw).unwrap_or_else(|| raw.clone())
+            }
+            (None, None, BodyKind::Image) if svg && complete => {
                 json::pretty_xml(&raw).unwrap_or_else(|| raw.clone())
             }
             _ => raw.clone(),
+        };
+        let (decoded, image_failed) = if kind == BodyKind::Image {
+            if complete {
+                match body_view::decode_image(&ct, &response.body) {
+                    Ok(img) => (Some(img), None),
+                    Err(e) => (None, Some(e)),
+                }
+            } else {
+                (
+                    None,
+                    Some("the image is too large to preview here".to_string()),
+                )
+            }
+        } else {
+            (None, None)
+        };
+        let json_later = json.is_none() && kind == BodyKind::Json && complete;
+        let same = pretty == raw;
+        let raw = TextDoc::new(raw);
+        let pretty = if same {
+            raw.clone()
+        } else {
+            TextDoc::new(pretty)
         };
         Exchange {
             response,
@@ -155,11 +223,23 @@ impl Exchange {
             kind,
             raw,
             pretty,
-            truncated,
             json,
+            json_later,
+            json_job: None,
+            json_error: None,
+            tree_rows: None,
+            decoded,
             image: None,
-            image_failed: false,
+            image_failed,
+            search: body_view::Search::default(),
+            pages,
         }
+    }
+
+    /// A page of the body in a file was read: it is what the views show.
+    pub fn show_page(&mut self, text: String) {
+        self.raw = TextDoc::new(text);
+        self.pretty = self.raw.clone();
     }
 }
 
@@ -525,6 +605,10 @@ pub(crate) struct SendSetup {
     /// Runtime variables, environment values set by scripts, tokens.
     pub session: Arc<Mutex<Session>>,
     pub verify_tls: bool,
+    /// The IDE's transport preferences (proxy, CA, certificates, version).
+    pub prefs: Preferences,
+    /// Bodies larger than this go to a temporary file.
+    pub spill_after: usize,
 }
 
 /// The request of a tab prepared for sending (or why it cannot be).
@@ -578,7 +662,7 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
                 collection: &setup.collection,
                 environment: setup.environment.as_deref(),
                 flow: exec::script_flow(&setup.collection.root, setup.collection.format),
-                options: options(setup.verify_tls),
+                options: options(&setup.prefs, setup.verify_tls, setup.spill_after),
                 jar: &setup.cookies,
                 session: &setup.session,
                 cancel: &job_cancel,
@@ -621,8 +705,15 @@ pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
     if tab.schema_job.is_some() {
         return;
     }
-    let (prepared, _) = match prepare_tab(tab, &setup) {
+    let (prepared, vars) = match prepare_tab(tab, &setup) {
         Ok(p) => p,
+        Err(e) => {
+            tab.schema = Some(Err(e));
+            return;
+        }
+    };
+    let options = match transport(&setup, &vars, prepared.http_version) {
+        Ok(o) => o,
         Err(e) => {
             tab.schema = Some(Err(e));
             return;
@@ -647,7 +738,7 @@ pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
     }
     let options = Options {
         timeout: Some(Duration::from_secs(60)),
-        ..options(setup.verify_tls)
+        ..options
     };
     let (tx, rx) = mpsc::channel();
     let jar = setup.cookies;
@@ -667,27 +758,44 @@ pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
     tab.schema_job = Some(rx);
 }
 
-/// The transport's options for the IDE's requests: the system proxy,
-/// TLS as set, the IDE's User-Agent.
-pub(crate) fn options(verify_tls: bool) -> Options {
+/// The transport's options for the IDE's requests: the IDE's preferences
+/// (proxy, CA and client certificates, HTTP version), TLS as set, the
+/// IDE's User-Agent, and bodies of any size — beyond `spill_after`, in a
+/// temporary file (L-26).
+pub(crate) fn options(prefs: &Preferences, verify_tls: bool, spill_after: usize) -> Options {
     Options {
-        proxy: client::Proxy::from_env(),
-        verify_tls,
         user_agent: format!("PHP-IDE/{}", crate::VERSION),
-        ..Options::default()
+        max_body: None,
+        spill_after: Some(spill_after),
+        ..prefs.options(verify_tls)
     }
+}
+
+/// The options for a request of `setup`'s collection: the IDE's, then the
+/// collection's version, proxy and client certificates, then the request's
+/// version.
+pub(crate) fn transport(
+    setup: &SendSetup,
+    vars: &Vars,
+    version: Option<phpide_http::client::HttpVersion>,
+) -> Result<Options, String> {
+    let mut options = options(&setup.prefs, setup.verify_tls, setup.spill_after);
+    let root = &setup.collection.root;
+    let config = phpide_http::config::read(root, setup.collection.format);
+    phpide_http::config::apply(&mut options, &config, root, vars, version)?;
+    Ok(options)
 }
 
 /// Fetches an OAuth 2 token now ("Get Token"), in a thread.
 pub(crate) fn fetch_token(
     cfg: phpide_http::model::OAuth2,
-    verify_tls: bool,
+    options: Options,
 ) -> mpsc::Receiver<Result<Token, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let options = Options {
             timeout: Some(Duration::from_secs(60)),
-            ..options(verify_tls)
+            ..options
         };
         let cancel = CancelToken::new();
         let transport = |w: &WireRequest| client::send(w, &options, None, &cancel);

@@ -58,7 +58,7 @@ pub(crate) struct Picker {
 }
 
 impl Picker {
-    fn start(&mut self, title: &str, start: PathBuf, save: bool) {
+    pub(crate) fn start(&mut self, title: &str, start: PathBuf, save: bool) {
         let (tx, rx) = mpsc::channel();
         let title = title.to_string();
         if std::thread::Builder::new()
@@ -72,12 +72,12 @@ impl Picker {
         }
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.rx.is_some()
     }
 
     /// The chosen file; `Err` when the desktop has no chooser.
-    fn poll(&mut self, ctx: &egui::Context) -> Result<Option<PathBuf>, String> {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) -> Result<Option<PathBuf>, String> {
         let Some(rx) = &self.rx else {
             return Ok(None);
         };
@@ -978,6 +978,7 @@ fn save_response(app: &mut PhpIdeApp, ctx: &egui::Context) {
     match outcome {
         Some(true) => {
             let path = PathBuf::from(dialog.path.trim());
+            // All of the body, from memory or from its temporary file.
             let body = app
                 .http
                 .tabs
@@ -985,7 +986,7 @@ fn save_response(app: &mut PhpIdeApp, ctx: &egui::Context) {
                 .iter()
                 .find(|t| t.id == dialog.tab)
                 .and_then(|t| match &t.outcome {
-                    Some(Outcome::Done(exchange)) => Some(exchange.response.body.clone()),
+                    Some(Outcome::Done(exchange)) => Some(&exchange.response),
                     _ => None,
                 });
             let result = match body {
@@ -999,11 +1000,11 @@ fn save_response(app: &mut PhpIdeApp, ctx: &egui::Context) {
                         path.display()
                     ))
                 }
-                Some(body) => path
+                Some(response) => path
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|_| std::fs::write(&path, &body))
-                    .map(|_| body.len())
+                    .and_then(|_| response.save_body(&path))
+                    .map(|_| response.body_size() as usize)
                     .map_err(|e| format!("Could not write {}: {e}", path.display())),
             };
             match result {
@@ -1270,4 +1271,5 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     export_docs(app, ctx);
     super::confirm_delete_example(app, ctx);
     super::settings::show(app, ctx);
+    super::transport::show(app, ctx);
 }

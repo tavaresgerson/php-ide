@@ -39,6 +39,8 @@ pub(crate) enum ViewAction {
     ClearCookies,
     ClearRuntime,
     FetchSchema,
+    /// HTTP Client Preferences (proxy, CA, certificates, version).
+    Preferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +142,58 @@ pub(crate) fn label(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-fn field(ui: &mut egui::Ui, text: &str, body: impl FnOnce(&mut egui::Ui)) {
+/// A binary example body (base64 in the file, as Bruno keeps it): its
+/// size and type, and the image when it is one.
+fn binary_example(ui: &mut egui::Ui, id: (u64, usize), response: &ExampleResponse) {
+    use base64::Engine;
+    let p = crate::design::current(ui.ctx()).palette;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(response.body.trim().replace(['\n', '\r', ' '], ""))
+        .unwrap_or_default();
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    ui.label(
+        egui::RichText::new(format!(
+            "Binary body: {}{}",
+            super::response_view::human_size(bytes.len()),
+            if content_type.is_empty() {
+                String::new()
+            } else {
+                format!(" ({content_type})")
+            }
+        ))
+        .color(p.text_secondary),
+    );
+    let key = egui::Id::new(("http-example-image", id, bytes.len()));
+    let texture = ui.data(|d| d.get_temp::<Option<egui::TextureHandle>>(key));
+    let texture = match texture {
+        Some(t) => t,
+        None => {
+            let t = super::body_view::decode_image(&content_type.to_ascii_lowercase(), &bytes)
+                .ok()
+                .map(|img| {
+                    ui.ctx()
+                        .load_texture("http-example-image", img, egui::TextureOptions::LINEAR)
+                });
+            ui.data_mut(|d| d.insert_temp(key, t.clone()));
+            t
+        }
+    };
+    if let Some(texture) = texture {
+        let size = texture.size_vec2();
+        let scale = (ui.available_width() / size.x)
+            .clamp(0.01, 4.0)
+            .min(320.0 / size.y);
+        let shown = ui.add(egui::Image::new((texture.id(), size * scale)));
+        name(ui, &shown, "Example response image");
+    }
+}
+
+pub(crate) fn field(ui: &mut egui::Ui, text: &str, body: impl FnOnce(&mut egui::Ui)) {
     let theme = crate::design::current(ui.ctx());
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(
@@ -774,7 +827,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     Section::Script => scripts(ui, tab),
                     Section::Assert => assertions(ui, tab),
                     Section::Tests => tests(ui, tab),
-                    Section::Settings => settings(ui, tab, verify_tls),
+                    Section::Settings => settings(ui, tab, verify_tls, &mut actions),
                     Section::Examples => examples(ui, tab, &mut actions),
                     Section::Docs => {
                         label(ui, "Documentation (Markdown) kept in the request file");
@@ -1754,7 +1807,9 @@ fn examples(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewActio
             });
         ui.add_space(space::S3);
     }
-    if !e.response.body.is_empty() {
+    if e.response.body_type == "binary" {
+        binary_example(ui, (id, open), &e.response);
+    } else if !e.response.body.is_empty() {
         let language = match e.response.body_type.as_str() {
             "json" => Language::Json,
             "xml" => Language::Xml,
@@ -1771,7 +1826,12 @@ fn examples(ui: &mut egui::Ui, tab: &mut RequestTab, actions: &mut Vec<ViewActio
     }
 }
 
-fn settings(ui: &mut egui::Ui, tab: &mut RequestTab, verify_tls: &mut bool) {
+fn settings(
+    ui: &mut egui::Ui,
+    tab: &mut RequestTab,
+    verify_tls: &mut bool,
+    actions: &mut Vec<ViewAction>,
+) {
     let id = tab.id;
     let s = &mut tab.file.value.settings;
     let mut timeout = s
@@ -1800,17 +1860,44 @@ fn settings(ui: &mut egui::Ui, tab: &mut RequestTab, verify_tls: &mut bool) {
             s.max_redirects = Some(n.clamp(0, 50));
         }
     }
+    // The request's own HTTP version, over the collection's (L-22).
+    field(ui, "HTTP version", |ui| {
+        let mut version = s
+            .http_version
+            .as_deref()
+            .and_then(phpide_http::client::HttpVersion::parse);
+        if super::transport::version_select(
+            ui,
+            ("http-request-version", id),
+            &mut version,
+            Some("collection"),
+        ) {
+            s.http_version = version.map(|v| v.as_str().to_string());
+        }
+    });
     ui.add_space(space::S5);
     label(ui, "IDE settings (every request, this session)");
     field(ui, "Verify TLS certificates", |ui| {
         tick(ui, verify_tls, "Verify TLS certificates");
     });
     let p = crate::design::current(ui.ctx()).palette;
-    ui.label(
-        egui::RichText::new("The system proxy (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) is used.")
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(
+                "The proxy, CA certificates and client certificates are the collection's \
+                 (Collection Settings) or the HTTP Client's preferences.",
+            )
             .size(typography::SMALL)
             .color(p.text_muted),
-    );
+        );
+        if Button::new("Preferences…")
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            actions.push(ViewAction::Preferences);
+        }
+    });
 }
 
 fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAction) {
@@ -1909,6 +1996,7 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
             }
         }
         ViewAction::FetchSchema => super::fetch_schema(app, index),
+        ViewAction::Preferences => super::transport::open(app),
         ViewAction::ClearRuntime => {
             let root = app
                 .http

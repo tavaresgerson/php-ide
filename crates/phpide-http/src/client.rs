@@ -507,25 +507,7 @@ fn tls_failure(e: io::Error, cancel: &CancelToken, verify: bool) -> Error {
     if e.kind() != io::ErrorKind::InvalidData {
         return io_error(e, cancel, "TLS");
     }
-    let text = e.to_string();
-    let hint = if text.contains("UnknownIssuer") || text.contains("BadSignature") {
-        " — the certificate is not signed by a CA the IDE trusts: add the CA in the \
-         HTTP Client's preferences (or turn Verify TLS certificates off for a test server)"
-    } else if text.contains("NotValidForName") {
-        " — the certificate is for another name"
-    } else if text.contains("Expired") {
-        " — the certificate has expired"
-    } else if text.contains("CertificateRequired")
-        || (text.contains("HandshakeFailure") && verify)
-        || text.contains("BadCertificate")
-        || text.contains("UnknownCA")
-    {
-        " — the server may want a client certificate: add one for this domain in the \
-         collection settings (Client Certificates)"
-    } else {
-        ""
-    };
-    Error::Tls(format!("{text}{hint}"))
+    Error::Tls(crate::tls::explain(&e.to_string(), verify))
 }
 
 /// TLS on `io` to `host`: the stream, its version and the ALPN chosen.

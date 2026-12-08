@@ -90,6 +90,28 @@ fn glob_prefix(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
+/// A TLS error with what to do about it.
+pub(crate) fn explain(text: &str, verify: bool) -> String {
+    let hint = if text.contains("UnknownIssuer") || text.contains("BadSignature") {
+        " — the certificate is not signed by a CA the IDE trusts: add the CA in the \
+         HTTP Client's preferences (or turn Verify TLS certificates off for a test server)"
+    } else if text.contains("NotValidForName") {
+        " — the certificate is for another name"
+    } else if text.contains("Expired") {
+        " — the certificate has expired"
+    } else if text.contains("CertificateRequired")
+        || (text.contains("HandshakeFailure") && verify)
+        || text.contains("BadCertificate")
+        || text.contains("UnknownCA")
+    {
+        " — the server wants a client certificate it accepts: add one for this domain in \
+         the collection settings (Client Certificates)"
+    } else {
+        ""
+    };
+    format!("{text}{hint}")
+}
+
 /// The system's roots, read once.
 fn system_roots() -> Result<Arc<RootCertStore>, Error> {
     static ROOTS: OnceLock<Result<Arc<RootCertStore>, String>> = OnceLock::new();

@@ -237,6 +237,112 @@ pub fn pretty_text(text: &str) -> Option<String> {
     parse(text.trim()).ok().map(|v| pretty(&v))
 }
 
+/// JSON text indented as [`pretty`] does, without building the tree (for
+/// large bodies, L-26): strings and numbers stay as written. `None` when
+/// the text is not one JSON value.
+pub fn reindent(text: &str) -> Option<String> {
+    let s = text.trim().as_bytes();
+    if !matches!(s.first(), Some(b'{' | b'[')) {
+        return parse(text.trim()).ok().map(|v| pretty(&v));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(s.len() + s.len() / 4);
+    let mut depth: usize = 0;
+    // Brackets still open, to check they close in order.
+    let mut open: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let newline = |out: &mut Vec<u8>, depth: usize| {
+        out.push(b'\n');
+        out.extend(std::iter::repeat_n(b' ', depth * 2));
+    };
+    while i < s.len() {
+        let b = s[i];
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => {}
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < s.len() && s[i] != b'"' {
+                    if s[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= s.len() {
+                    return None;
+                }
+                out.extend_from_slice(&s[start..=i]);
+            }
+            b'{' | b'[' => {
+                let close = if b == b'{' { b'}' } else { b']' };
+                // An empty object or array stays on its line.
+                let mut j = i + 1;
+                while j < s.len() && matches!(s[j], b' ' | b'\t' | b'\n' | b'\r') {
+                    j += 1;
+                }
+                if s.get(j) == Some(&close) {
+                    out.push(b);
+                    out.push(close);
+                    i = j + 1;
+                    continue;
+                }
+                out.push(b);
+                open.push(close);
+                depth += 1;
+                newline(&mut out, depth);
+            }
+            b'}' | b']' => {
+                if open.pop() != Some(b) {
+                    return None;
+                }
+                depth -= 1;
+                newline(&mut out, depth);
+                out.push(b);
+            }
+            b',' => {
+                if open.is_empty() {
+                    return None;
+                }
+                out.push(b',');
+                newline(&mut out, depth);
+            }
+            b':' => out.extend_from_slice(b": "),
+            b'-' | b'0'..=b'9' | b'a'..=b'z' => {
+                // A number or true, false, null.
+                let start = i;
+                while i + 1 < s.len()
+                    && matches!(s[i + 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &s[start..=i];
+                let ok = matches!(token, b"true" | b"false" | b"null")
+                    || (!token[0].is_ascii_alphabetic()
+                        && std::str::from_utf8(token).is_ok_and(|t| t.parse::<f64>().is_ok()));
+                if !ok {
+                    return None;
+                }
+                out.extend_from_slice(token);
+            }
+            _ => return None,
+        }
+        i += 1;
+        if open.is_empty() && depth == 0 && !out.is_empty() {
+            // One value: only blanks may follow.
+            if s[i..]
+                .iter()
+                .all(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                break;
+            }
+            return None;
+        }
+    }
+    if !open.is_empty() {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// XML (or HTML) with one element per line, indented; `None` when it does
 /// not look like markup.
 pub fn pretty_xml(text: &str) -> Option<String> {
@@ -318,5 +424,26 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<users>\n  <user id=\"1\">Ana</user>\n  <empty/>\n</users>"
         );
         assert_eq!(pretty_xml("not xml"), None);
+    }
+
+    #[test]
+    fn reindent_matches_pretty_without_a_tree() {
+        for text in [
+            r#"{"a":1,"b":[true,false,null,{"c":"x,y:{z}"},[]],"d":{},"e":-1.5e3,"f":"q\"uote"}"#,
+            "[1, 2,\n 3]",
+            "{}",
+            r#"{"nested":{"deeper":{"list":[{"k":"v"}]}}}"#,
+        ] {
+            assert_eq!(reindent(text), pretty_text(text), "{text}");
+        }
+        assert_eq!(reindent("{\"a\":1"), None);
+        assert_eq!(reindent("[1,2]]"), None);
+        assert_eq!(reindent("{\"a\":1} x"), None);
+        assert_eq!(reindent("<xml/>"), None);
+        assert_eq!(reindent("[trash]"), None);
+        assert_eq!(reindent("[1.2.3]"), None);
+        let big = format!("[{}]", vec![r#"{"id":1,"name":"Ana"}"#; 50_000].join(","));
+        let pretty = reindent(&big).unwrap();
+        assert_eq!(pretty.lines().count(), 50_000 * 4 + 2);
     }
 }

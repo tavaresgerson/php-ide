@@ -99,6 +99,8 @@ pub(crate) enum Action {
     Settings(PathBuf),
     /// Export Documentation of a collection or a folder.
     ExportDocs(PathBuf),
+    /// HTTP Client Preferences (proxy, CA, certificates, HTTP version).
+    Preferences,
     /// Drag and drop: `from` into the folder `into`, before `before`.
     Drop {
         from: PathBuf,
@@ -271,6 +273,12 @@ fn toolbar(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             .clicked()
         {
             actions.push(Action::CollapseAll);
+        }
+        if IconButton::new(IconId::Settings, "HTTP Client Preferences")
+            .show(ui)
+            .clicked()
+        {
+            actions.push(Action::Preferences);
         }
         if app.http.scanning() {
             let _ = Spinner::show(ui, 14.0);
@@ -1072,6 +1080,7 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             }
         }
         Action::Settings(path) => super::settings::open(app, &path),
+        Action::Preferences => super::transport::open(app),
         Action::ExportDocs(path) => super::dialogs::open_export_docs(app, &path),
         Action::CurlRequest(parent) => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(

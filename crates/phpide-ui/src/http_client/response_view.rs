@@ -19,7 +19,7 @@ use crate::design::components::{
 };
 use crate::design::tokens::{space, typography};
 
-/// The most text put in the body view (the rest: Save to File).
+/// Larger texts are shown by lines, only the visible ones laid out (L-26).
 const MAX_TEXT: usize = 256 << 10;
 
 pub(crate) fn human_size(bytes: usize) -> String {
@@ -104,8 +104,13 @@ pub(crate) fn show(
                         .strong()
                         .color(status_color(&p, r.status)),
                 );
+                // The protocol the server answered in (L-22).
+                ui.label(egui::RichText::new(&r.version).color(p.text_secondary))
+                    .on_hover_text("The protocol the server answered in");
                 ui.label(egui::RichText::new(human_time(r.total)).color(p.text_secondary));
-                ui.label(egui::RichText::new(human_size(r.body.len())).color(p.text_secondary));
+                ui.label(
+                    egui::RichText::new(human_size(r.body_size() as usize)).color(p.text_secondary),
+                );
                 if !r.hops.is_empty() {
                     ui.label(
                         egui::RichText::new(format!("{} redirect(s)", r.hops.len()))
@@ -263,12 +268,34 @@ fn body(
     actions: &mut Vec<ViewAction>,
 ) {
     let p = crate::design::current(ui.ctx()).palette;
+    // A page of a body kept in a file, read in a thread.
+    if let Some(page) = exchange.pages.as_mut().and_then(|p| p.poll(ui.ctx())) {
+        exchange.show_page(page.1);
+    }
+    // The JSON tree, read in a thread.
+    if let Some(rx) = &exchange.json_job {
+        match rx.try_recv() {
+            Ok(Ok(json)) => {
+                exchange.json = Some(json);
+                exchange.json_job = None;
+            }
+            Ok(Err(e)) => {
+                exchange.json_error = Some(e);
+                exchange.json_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => exchange.json_job = None,
+        }
+    }
     if exchange.kind == BodyKind::Empty {
         ui.label(egui::RichText::new("The response has no body.").color(p.text_muted));
         return;
     }
     let mut views = vec![(BodyView::Pretty, "Pretty"), (BodyView::Raw, "Raw")];
-    if exchange.json.is_some() {
+    if exchange.json.is_some() || exchange.json_later {
         views.push((BodyView::Tree, "Tree"));
     }
     if exchange.kind == BodyKind::Image {
@@ -276,6 +303,17 @@ fn body(
     }
     if !views.iter().any(|(v, _)| v == view) {
         *view = BodyView::Pretty;
+    }
+    let raw = *view == BodyView::Raw;
+    let doc = if raw {
+        exchange.raw.clone()
+    } else {
+        exchange.pretty.clone()
+    };
+    let large = doc.text.len() > MAX_TEXT;
+    let text_view = matches!(view, BodyView::Pretty | BodyView::Raw);
+    if text_view && large {
+        exchange.search.update(search, raw, &doc, ui.ctx());
     }
     ui.horizontal(|ui| {
         for (v, label) in &views {
@@ -317,73 +355,118 @@ fn body(
                 .show(ui)
                 .clicked()
             {
-                let text = if *view == BodyView::Raw {
-                    &exchange.raw
-                } else {
-                    &exchange.pretty
-                };
-                ui.ctx().copy_text(text.clone());
+                ui.ctx().copy_text(doc.text.to_string());
             }
-            if matches!(view, BodyView::Pretty | BodyView::Raw) {
+            if text_view {
+                if large {
+                    let s = &mut exchange.search;
+                    let found = !s.matches.is_empty();
+                    if IconButton::new(IconId::ChevronDown, "Next match")
+                        .enabled(found)
+                        .show(ui)
+                        .clicked()
+                    {
+                        s.step(true, &doc);
+                    }
+                    if IconButton::new(IconId::ChevronUp, "Previous match")
+                        .enabled(found)
+                        .show(ui)
+                        .clicked()
+                    {
+                        s.step(false, &doc);
+                    }
+                }
                 ui.add_space(space::S3);
                 let width = (ui.available_width() - space::S4).clamp(60.0, 220.0);
-                TextInput::search(search)
+                let response = TextInput::search(search)
                     .label("Search in the response")
                     .hint("Search")
                     .id_salt(("http-response-search", id))
                     .width(width)
                     .show(ui);
+                if large && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    exchange.search.step(true, &doc);
+                }
             }
         });
     });
-    let text_len = if *view == BodyView::Raw {
-        exchange.raw.len()
-    } else {
-        exchange.pretty.len()
-    };
-    if matches!(view, BodyView::Pretty | BodyView::Raw)
-        && (exchange.truncated || text_len > MAX_TEXT)
-    {
-        ui.label(
-            egui::RichText::new(format!(
-                "Showing the first {}; Save to File keeps all {}.",
-                human_size(text_len.min(MAX_TEXT)),
-                human_size(exchange.response.body.len())
-            ))
-            .size(typography::SMALL)
-            .color(p.warning),
-        );
+    // A body kept in a file: its pages.
+    if let Some(pages) = &mut exchange.pages {
+        let mut open = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "The body ({}) is kept in a temporary file: page {} of {} ({} each). \
+                     Export Response to File… saves all of it.",
+                    human_size(exchange.response.body_size() as usize),
+                    pages.page + 1,
+                    pages.count,
+                    human_size(super::body_view::PAGE),
+                ))
+                .size(typography::SMALL)
+                .color(p.warning),
+            );
+            if Button::new("Previous Page")
+                .kind(ButtonKind::Ghost)
+                .enabled(pages.page > 0 && !pages.loading())
+                .show(ui)
+                .clicked()
+            {
+                open = Some(pages.page - 1);
+            }
+            if Button::new("Next Page")
+                .kind(ButtonKind::Ghost)
+                .enabled(pages.page + 1 < pages.count && !pages.loading())
+                .show(ui)
+                .clicked()
+            {
+                open = Some(pages.page + 1);
+            }
+            if pages.loading() {
+                let _ = Spinner::show(ui, 14.0);
+            }
+        });
+        if let Some(error) = &pages.error {
+            ui.colored_label(p.error, error);
+        }
+        if let Some(page) = open {
+            pages.open(page, ui.ctx());
+        }
     }
     ui.add_space(space::S2);
+    // The raw body as it came; Pretty in the colors of its type.
+    let language = match (*view, exchange.kind) {
+        (BodyView::Raw, _) => super::highlight::Language::Plain,
+        (_, BodyKind::Json) => super::highlight::Language::Json,
+        (_, BodyKind::Xml) => super::highlight::Language::Xml,
+        (_, BodyKind::Html) => super::highlight::Language::Html,
+        _ => super::highlight::Language::Plain,
+    };
     match view {
         BodyView::Preview => preview(ui, exchange),
-        BodyView::Tree => {
-            if let Some(json) = &exchange.json {
-                egui::ScrollArea::both()
-                    .id_salt(("http-json-tree", id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        let mut budget = 5000usize;
-                        tree(ui, "$", "(root)", json, 0, expanded, &mut budget);
-                    });
-            }
+        BodyView::Tree => tree_view(ui, id, exchange, expanded),
+        BodyView::Pretty | BodyView::Raw if large => {
+            let s = &exchange.search;
+            let count = if s.running {
+                "Searching…".to_string()
+            } else if s.matches.is_empty() {
+                String::new()
+            } else {
+                format!("match {} of {}", s.current + 1, s.matches.len())
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} lines{}{count}",
+                    doc.lines.len(),
+                    if count.is_empty() { "" } else { " · " }
+                ))
+                .size(typography::SMALL)
+                .color(p.text_muted),
+            );
+            super::body_view::text_rows(ui, (id, raw), &doc, language, &mut exchange.search);
         }
         BodyView::Pretty | BodyView::Raw => {
-            let text = if *view == BodyView::Raw {
-                &exchange.raw
-            } else {
-                &exchange.pretty
-            };
-            let shown = if text.len() > MAX_TEXT {
-                let mut end = MAX_TEXT;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                &text[..end]
-            } else {
-                text.as_str()
-            };
+            let shown = doc.text.as_str();
             let needle = search.trim().to_ascii_lowercase();
             let matches: Vec<usize> = if needle.is_empty() {
                 Vec::new()
@@ -409,21 +492,13 @@ fn body(
                 .map(|&start| (start, start + n))
                 .filter(|(_, end)| *end <= shown.len())
                 .collect();
-            // The raw body as it came; Pretty in the colors of its type.
-            let language = match (*view, exchange.kind) {
-                (BodyView::Raw, _) => super::highlight::Language::Plain,
-                (_, BodyKind::Json) => super::highlight::Language::Json,
-                (_, BodyKind::Xml) => super::highlight::Language::Xml,
-                (_, BodyKind::Html) => super::highlight::Language::Html,
-                _ => super::highlight::Language::Plain,
-            };
             let marks = super::highlight::Marks {
                 vars: None,
                 found: &found,
             };
             let mut layouter = super::highlight::layouter(language, marks, &colors, false);
             egui::ScrollArea::both()
-                .id_salt(("http-response-body", id, *view == BodyView::Raw))
+                .id_salt(("http-response-body", id, raw))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut read_only = shown;
@@ -442,20 +517,13 @@ fn body(
 
 fn preview(ui: &mut egui::Ui, exchange: &mut Exchange) {
     let p = crate::design::current(ui.ctx()).palette;
-    if exchange.image.is_none() && !exchange.image_failed {
-        match image::load_from_memory(&exchange.response.body) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                exchange.image = Some(ui.ctx().load_texture(
-                    "http-response-image",
-                    color,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            Err(_) => exchange.image_failed = true,
-        }
+    // Decoded in the request's thread; the texture is made here.
+    if let Some(color) = exchange.decoded.take() {
+        exchange.image = Some(ui.ctx().load_texture(
+            "http-response-image",
+            color,
+            egui::TextureOptions::LINEAR,
+        ));
     }
     match &exchange.image {
         Some(texture) => {
@@ -474,9 +542,13 @@ fn preview(ui: &mut egui::Ui, exchange: &mut Exchange) {
             super::request_view::name(ui, &response, "Response image");
         }
         None => {
+            let why = exchange
+                .image_failed
+                .clone()
+                .unwrap_or_else(|| "it could not be read".into());
             ui.label(
                 egui::RichText::new(format!(
-                    "No preview for {} (PNG images only).",
+                    "No preview for {}: {why}.",
                     exchange.response.content_type()
                 ))
                 .color(p.text_muted),
@@ -485,72 +557,85 @@ fn preview(ui: &mut egui::Ui, exchange: &mut Exchange) {
     }
 }
 
-fn tree(
+/// The JSON tree by rows (only the visible ones drawn); a large body is
+/// read into it in a thread when it first opens.
+fn tree_view(
     ui: &mut egui::Ui,
-    path: &str,
-    key: &str,
-    value: &Json,
-    depth: usize,
+    id: u64,
+    exchange: &mut Exchange,
     expanded: &mut std::collections::HashSet<String>,
-    budget: &mut usize,
 ) {
-    if *budget == 0 {
-        return;
-    }
-    *budget -= 1;
     let theme = crate::design::current(ui.ctx());
     let p = theme.palette;
-    let container = matches!(value, Json::Array(_) | Json::Object(_));
-    // The root starts open.
-    let open = container && (expanded.contains(path) != (depth == 0));
-    let (icon, color) = match value {
-        Json::Object(_) => (IconId::FileJson, theme.syntax.type_),
-        Json::Array(_) => (IconId::ListBullet, theme.syntax.type_),
-        Json::String(_) => (IconId::Quote, theme.syntax.string),
-        Json::Number(_) => (IconId::Hint, theme.syntax.number),
-        Json::Bool(_) | Json::Null => (IconId::Check, theme.syntax.keyword),
-    };
-    let shown = TreeRow::new(key)
-        .depth(depth)
-        .expanded(container.then_some(open))
-        .icon(icon, color)
-        .detail(value.summary())
-        .label_color(p.text_primary)
-        .show(ui);
-    if container && (shown.toggled || shown.response.clicked()) && !expanded.remove(path) {
-        expanded.insert(path.to_string());
-    }
-    if open {
-        match value {
-            Json::Object(fields) => {
-                for (k, v) in fields {
-                    tree(
-                        ui,
-                        &format!("{path}.{k}"),
-                        k,
-                        v,
-                        depth + 1,
-                        expanded,
-                        budget,
-                    );
-                }
-            }
-            Json::Array(items) => {
-                for (i, v) in items.iter().enumerate() {
-                    tree(
-                        ui,
-                        &format!("{path}[{i}]"),
-                        &format!("[{i}]"),
-                        v,
-                        depth + 1,
-                        expanded,
-                        budget,
-                    );
-                }
-            }
-            _ => {}
+    let Some(json) = &exchange.json else {
+        if let Some(error) = &exchange.json_error {
+            ui.colored_label(p.error, format!("The body does not read as JSON: {error}"));
+            return;
         }
-    }
+        if exchange.json_job.is_none() {
+            exchange.json_job = Some(super::body_view::parse_later(
+                exchange.raw.text.clone(),
+                ui.ctx(),
+            ));
+        }
+        ui.horizontal(|ui| {
+            let _ = Spinner::show(ui, 14.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Reading {} of JSON into the tree…",
+                    human_size(exchange.raw.text.len())
+                ))
+                .color(p.text_muted),
+            );
+        });
+        return;
+    };
+    let signature = super::body_view::signature(expanded);
+    let rows = match &exchange.tree_rows {
+        Some((sig, rows)) if *sig == signature => rows.clone(),
+        _ => {
+            let rows = std::sync::Arc::new(super::body_view::flatten(json, expanded));
+            exchange.tree_rows = Some((signature, rows.clone()));
+            rows
+        }
+    };
+    let row_height = theme.metrics.row;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::both()
+            .id_salt(("http-json-tree", id))
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    let Some(value) = super::body_view::node_at(json, &row.at) else {
+                        continue;
+                    };
+                    let container = matches!(value, Json::Array(_) | Json::Object(_));
+                    // The root starts open.
+                    let open = container && (expanded.contains(&row.path) != (row.depth == 0));
+                    let (icon, color) = match value {
+                        Json::Object(_) => (IconId::FileJson, theme.syntax.type_),
+                        Json::Array(_) => (IconId::ListBullet, theme.syntax.type_),
+                        Json::String(_) => (IconId::Quote, theme.syntax.string),
+                        Json::Number(_) => (IconId::Hint, theme.syntax.number),
+                        Json::Bool(_) | Json::Null => (IconId::Check, theme.syntax.keyword),
+                    };
+                    let shown = TreeRow::new(row.key.as_str())
+                        .depth(row.depth)
+                        .expanded(container.then_some(open))
+                        .icon(icon, color)
+                        .detail(value.summary())
+                        .label_color(p.text_primary)
+                        .show(ui);
+                    if container
+                        && (shown.toggled || shown.response.clicked())
+                        && !expanded.remove(&row.path)
+                    {
+                        expanded.insert(row.path.clone());
+                    }
+                }
+            });
+    });
 }
 
 /// The response's headers as grid rows: name and value.

@@ -9,6 +9,7 @@ description = "Interface gráfica (egui/eframe) do phpide"
 eframe = "0.36"
 notify = "7"
 serde_json = "1"
+base64 = "0.22"
 libc = "0.2"
 phpide-core = { path = "../phpide-core" }
 phpide-db = { path = "../phpide-db" }
@@ -25,7 +26,12 @@ phpide-php = { path = "../phpide-php" }
 phpide-syntax = { path = "../phpide-syntax" }
 phpide-term = { path = "../phpide-term" }
 # Project icons (.phpide/icon.png); already in the tree through eframe.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# The HTTP Client's image preview (L-26): JPEG, GIF, WebP, BMP and ICO
+# too, all pure Rust (zune-jpeg, gif, image-webp).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+# SVG responses drawn for the preview (the icons' own SVG reader draws
+# only stroked outlines); text with the system's fonts.
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 [features]
 # Features frozen until v1.0: the Plugins and Learn tabs of the Welcome

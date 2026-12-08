@@ -102,18 +102,25 @@ impl PhpIdeApp {
         let session = self.http.session.clone();
         let secrets = self.http.secrets.clone();
         let verify_tls = self.http.verify_tls;
+        let prefs = self.http.prefs.clone();
+        let spill_after = self.http.spill_after;
         let description = format!("HTTP run: {}", config.name);
         let label = description.clone();
         let starter: TaskStarter = Arc::new(move || {
-            let (plan, jar, session, secrets) =
-                (plan.clone(), jar.clone(), session.clone(), secrets.clone());
+            let (plan, jar, session, secrets, prefs) = (
+                plan.clone(),
+                jar.clone(),
+                session.clone(),
+                secrets.clone(),
+                prefs.clone(),
+            );
             phpide_exec::spawn_task(label.clone(), move |out| {
                 let cancel = CancelToken::new();
                 let stop = cancel.clone();
                 out.on_cancel(move || stop.cancel());
                 let open = |url: &str| crate::services::desktop::open_url(url);
                 let shared = Shared {
-                    options: super::tabs::options(verify_tls),
+                    options: super::tabs::options(&prefs, verify_tls, spill_after),
                     jar: &jar,
                     session: &session,
                     secrets: &secrets,

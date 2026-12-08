@@ -98,6 +98,10 @@ pub(crate) fn arm(
 pub(crate) fn io_error(e: io::Error, cancel: &CancelToken, stage: &'static str) -> Error {
     if cancel.is_cancelled() {
         Error::Cancelled
+    } else if e.kind() == io::ErrorKind::InvalidData {
+        // Only TLS says the data is invalid: an alert after the handshake
+        // (a client certificate refused in TLS 1.3).
+        Error::Tls(crate::tls::explain(&e.to_string(), true))
     } else if matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut

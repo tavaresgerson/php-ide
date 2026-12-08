@@ -2,12 +2,15 @@
 //! collection or a folder inherit — headers, auth, variables (before and
 //! after the response), the pre-request and post-response scripts, the
 //! tests — and the docs, edited in a dialog and written to
-//! `opencollection.yml`/`collection.bru` or `folder.yml`/`folder.bru`.
+//! `opencollection.yml`/`collection.bru` or `folder.yml`/`folder.bru`;
+//! and a collection's transport (L-22–L-24): its HTTP version, proxy and
+//! client certificates, in `bruno.json` or `opencollection.yml`.
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use phpide_http::collection::{File, Format};
+use phpide_http::config::{CollectionConfig, ProxyUse};
 use phpide_http::model::{Defaults, Folder};
 use phpide_http::ops;
 use phpide_http::vars::Vars;
@@ -27,16 +30,30 @@ enum Section {
     Script,
     Tests,
     Docs,
+    Http,
+    Proxy,
+    Certificates,
 }
 
-const SECTIONS: [(Section, &str); 6] = [
+const SECTIONS: [(Section, &str); 9] = [
     (Section::Headers, "Headers"),
     (Section::Auth, "Auth"),
     (Section::Vars, "Vars"),
     (Section::Script, "Script"),
     (Section::Tests, "Tests"),
     (Section::Docs, "Docs"),
+    (Section::Http, "HTTP"),
+    (Section::Proxy, "Proxy"),
+    (Section::Certificates, "Client Certificates"),
 ];
+
+/// The collection's own sections (a folder has none of these).
+fn collection_only(section: Section) -> bool {
+    matches!(
+        section,
+        Section::Http | Section::Proxy | Section::Certificates
+    )
+}
 
 pub(crate) struct SettingsDialog {
     /// The collection's root or the folder.
@@ -47,6 +64,11 @@ pub(crate) struct SettingsDialog {
     defaults: Defaults,
     original: Defaults,
     section: Section,
+    /// The collection's transport settings (collections only).
+    config: CollectionConfig,
+    config_original: CollectionConfig,
+    format: Format,
+    files: super::transport::Files,
     /// Closed with changes not saved: asking whether to save them.
     confirm_close: bool,
     error: Option<String>,
@@ -75,6 +97,7 @@ pub(crate) fn open(app: &mut PhpIdeApp, path: &Path) {
         c.name.clone()
     };
     let defaults = read(path, &c.root, c.format);
+    let config = phpide_http::config::read(&c.root, c.format);
     app.http.settings_dialog = Some(SettingsDialog {
         path: path.to_path_buf(),
         root: c.root.clone(),
@@ -87,6 +110,10 @@ pub(crate) fn open(app: &mut PhpIdeApp, path: &Path) {
         original: defaults.clone(),
         defaults,
         section: Section::Headers,
+        config_original: config.clone(),
+        config,
+        format: c.format,
+        files: super::transport::Files::default(),
         confirm_close: false,
         error: None,
     });
@@ -94,7 +121,7 @@ pub(crate) fn open(app: &mut PhpIdeApp, path: &Path) {
 
 impl SettingsDialog {
     fn dirty(&self) -> bool {
-        self.defaults != self.original
+        self.defaults != self.original || self.config != self.config_original
     }
 
     fn save(&mut self, app: &mut PhpIdeApp) -> Result<(), String> {
@@ -105,8 +132,17 @@ impl SettingsDialog {
             .ok_or("The collection is gone")?;
         if self.folder {
             ops::set_folder_defaults(&c, &self.path, &self.defaults)?;
-        } else {
+        } else if self.defaults != self.original {
             ops::set_collection_defaults(&c, &self.defaults)?;
+        }
+        if !self.folder && self.config != self.config_original {
+            phpide_http::config::write(
+                &self.root,
+                self.format,
+                &self.config_original,
+                &self.config,
+            )?;
+            self.config_original = self.config.clone();
         }
         self.original = self.defaults.clone();
         app.http.reload(&self.root);
@@ -129,6 +165,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     let vars = Vars::new();
     let id = egui::Id::new(("http-settings", &dialog.path)).value();
     let dirty = dialog.dirty();
+    let app_version = app.http.prefs.http_version;
     let response = Dialog::new("http-settings", dialog.title.clone())
         .width(860.0)
         .show(
@@ -136,6 +173,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
             |ui| {
                 ui.horizontal(|ui| {
                     for (section, text) in SECTIONS {
+                        if dialog.folder && collection_only(section) {
+                            continue;
+                        }
                         if ui
                             .selectable_label(dialog.section == section, text)
                             .clicked()
@@ -157,6 +197,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let d = &mut dialog.defaults;
+                        let ide_version = app_version.label();
+                        let config = &mut dialog.config;
                         match dialog.section {
                             Section::Headers => {
                                 label(ui, &format!("Headers sent with {what}"));
@@ -229,6 +271,72 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     None,
                                 );
                                 script_help(ui);
+                            }
+                            Section::Http => {
+                                super::request_view::field(ui, "HTTP version", |ui| {
+                                    super::transport::version_select(
+                                        ui,
+                                        ("http-settings-version", id),
+                                        &mut config.http_version,
+                                        Some(&format!("preferences: {ide_version}")),
+                                    );
+                                });
+                                label(
+                                    ui,
+                                    "Kept in the collection (Bruno's http.version); a request's \
+                                     Settings may choose its own.",
+                                );
+                            }
+                            Section::Proxy => {
+                                super::request_view::field(ui, "Proxy", |ui| {
+                                    let modes = [
+                                        (ProxyUse::Inherit, "Inherit (HTTP Client preferences)"),
+                                        (ProxyUse::Off, "Off (no proxy)"),
+                                        (ProxyUse::On, "On (this proxy)"),
+                                    ];
+                                    let labels: Vec<&str> = modes.iter().map(|m| m.1).collect();
+                                    let current = modes
+                                        .iter()
+                                        .position(|m| m.0 == config.proxy.mode)
+                                        .unwrap_or(0);
+                                    let mut index = current;
+                                    let response = crate::design::components::Select::new(
+                                        ("http-settings-proxy", id),
+                                        &mut index,
+                                        &labels,
+                                    )
+                                    .width(300.0)
+                                    .show(ui);
+                                    super::request_view::name(ui, &response, "Collection proxy");
+                                    config.proxy.mode = modes[index].0;
+                                });
+                                if config.proxy.mode == ProxyUse::On {
+                                    super::transport::proxy_editor(
+                                        ui,
+                                        id,
+                                        &mut config.proxy.settings,
+                                    );
+                                    label(
+                                        ui,
+                                        "Local addresses go through this proxy too unless the \
+                                         bypass list names them (as in Bruno).",
+                                    );
+                                }
+                            }
+                            Section::Certificates => {
+                                dialog.files.poll(
+                                    ui.ctx(),
+                                    None,
+                                    Some(&mut config.client_certs),
+                                    Some(&dialog.root),
+                                );
+                                super::transport::certs_editor(
+                                    ui,
+                                    id,
+                                    &mut config.client_certs,
+                                    &mut dialog.files,
+                                    Some(&dialog.root),
+                                );
                             }
                             Section::Docs => {
                                 label(ui, "Documentation (Markdown)");

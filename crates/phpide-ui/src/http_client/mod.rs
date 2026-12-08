@@ -6,6 +6,7 @@
 //! scripts, assertions and tests with each send, and collection and folder
 //! runs in the Run tool window (Phase 20).
 
+pub(crate) mod body_view;
 pub(crate) mod dialogs;
 mod graphql_editor;
 pub(crate) mod highlight;
@@ -15,6 +16,7 @@ mod response_view;
 pub(crate) mod run;
 pub(crate) mod settings;
 pub(crate) mod tabs;
+pub(crate) mod transport;
 
 pub(crate) use panel::show;
 pub(crate) use panel::METHODS;
@@ -113,6 +115,12 @@ pub(crate) struct HttpState {
     pub token_job: Option<(String, mpsc::Receiver<Result<Token, String>>)>,
     /// Verify TLS certificates (this session).
     pub verify_tls: bool,
+    /// The transport's preferences (`http-client.json` in the IDE's
+    /// config folder): HTTP version, proxy, CA, client certificates.
+    pub prefs: phpide_http::config::Preferences,
+    pub prefs_dialog: Option<transport::PreferencesDialog>,
+    /// Bodies larger than this go to a temporary file (L-26).
+    pub spill_after: usize,
     pub env_dialog: Option<dialogs::EnvDialog>,
     pub import_dialog: Option<dialogs::ImportDialog>,
     pub save_dialog: Option<dialogs::SaveDialog>,
@@ -145,6 +153,9 @@ impl HttpState {
             session: Arc::new(Mutex::new(Session::default())),
             token_job: None,
             verify_tls: true,
+            prefs: transport::load_preferences(),
+            prefs_dialog: None,
+            spill_after: tabs::SPILL_AFTER,
             env_dialog: None,
             import_dialog: None,
             save_dialog: None,
@@ -560,6 +571,8 @@ fn setup(app: &PhpIdeApp, index: usize) -> Option<tabs::SendSetup> {
         cookies: app.http.cookies.clone(),
         session: app.http.session.clone(),
         verify_tls: app.http.verify_tls,
+        prefs: app.http.prefs.clone(),
+        spill_after: app.http.spill_after,
         collection,
     })
 }
@@ -623,6 +636,24 @@ fn example_name(taken: &[phpide_http::model::Example], status: u16, reason: &str
     name
 }
 
+/// Bruno's `isBinaryContentType` and its sniffing of the bytes
+/// (`getExampleBodyType`): images (SVG aside), audio, video, PDF and
+/// `application/octet-stream` are kept as base64.
+pub(crate) fn example_is_binary(response: &phpide_http::client::Response) -> bool {
+    let ct = response.content_type().to_ascii_lowercase();
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    if mime.ends_with("+xml") {
+        return false;
+    }
+    mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || mime == "application/pdf"
+        || mime == "application/octet-stream"
+        || body_view::sniff_image(&response.body)
+        || response.body.starts_with(b"%PDF-")
+}
+
 /// Save as Example: the response of the tab, with the request as it is in
 /// the tab, written into the request file (the request's other edits stay
 /// unsaved). Bruno shows it under the request too.
@@ -636,21 +667,34 @@ pub(crate) fn save_example(app: &mut PhpIdeApp, index: usize) {
         return;
     };
     let response = &exchange.response;
+    if !response.body_complete() {
+        tab.status = format!(
+            "The body ({}) is too large for an example: Export Response to File… saves it",
+            response_view::human_size(response.body_size() as usize)
+        );
+        return;
+    }
     let (body_type, body) = match exchange.kind {
-        tabs::BodyKind::Json => ("json", exchange.pretty.clone()),
-        tabs::BodyKind::Xml => ("xml", exchange.pretty.clone()),
-        tabs::BodyKind::Html => ("html", exchange.raw.clone()),
-        tabs::BodyKind::Text => ("text", exchange.raw.clone()),
+        _ if example_is_binary(response) => {
+            // As Bruno keeps a binary body: its bytes in base64.
+            use base64::Engine;
+            (
+                "binary",
+                base64::engine::general_purpose::STANDARD.encode(&response.body),
+            )
+        }
+        tabs::BodyKind::Json => ("json", exchange.pretty.text.to_string()),
+        tabs::BodyKind::Xml => ("xml", exchange.pretty.text.to_string()),
+        tabs::BodyKind::Html => ("html", exchange.raw.text.to_string()),
+        tabs::BodyKind::Text | tabs::BodyKind::Image => ("text", exchange.raw.text.to_string()),
         tabs::BodyKind::Empty => ("", String::new()),
-        // Images and other bytes stay out of the request file.
-        tabs::BodyKind::Image | tabs::BodyKind::Binary => (
-            "text",
-            format!(
-                "({} of {})",
-                response_view::human_size(response.body.len()),
-                response.content_type()
-            ),
-        ),
+        tabs::BodyKind::Binary => {
+            use base64::Engine;
+            (
+                "binary",
+                base64::engine::general_purpose::STANDARD.encode(&response.body),
+            )
+        }
     };
     let request = &tab.file.value;
     let example = Example {
@@ -799,7 +843,10 @@ pub(crate) fn open_environments(app: &mut PhpIdeApp, root: &Path) {
 
 /// The OAuth 2 settings a tab's request uses (its own auth), with the
 /// variables in.
-fn oauth_config(app: &mut PhpIdeApp, index: usize) -> Result<(String, OAuth2), String> {
+fn oauth_config(
+    app: &mut PhpIdeApp,
+    index: usize,
+) -> Result<(String, OAuth2, phpide_http::client::Options), String> {
     let setup = setup(app, index).ok_or("The request is no longer in a collection")?;
     let tab = app
         .http
@@ -818,7 +865,19 @@ fn oauth_config(app: &mut PhpIdeApp, index: usize) -> Result<(String, OAuth2), S
     match (&auth.mode, &auth.oauth2) {
         (AuthMode::OAuth2, Some(o)) => {
             let cfg = phpide_http::prepare::interpolate_oauth2(o, &vars);
-            Ok((oauth2::cache_key(&setup.collection.root, &cfg), cfg))
+            // The token endpoint goes through the collection's proxy and
+            // with its certificates too.
+            let version = request
+                .settings
+                .http_version
+                .as_deref()
+                .and_then(phpide_http::client::HttpVersion::parse);
+            let options = tabs::transport(&setup, &vars, version)?;
+            Ok((
+                oauth2::cache_key(&setup.collection.root, &cfg),
+                cfg,
+                options,
+            ))
         }
         _ => Err("This request does not use OAuth 2".into()),
     }
@@ -830,8 +889,8 @@ pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
         return;
     }
     match oauth_config(app, index) {
-        Ok((key, cfg)) => {
-            let rx = tabs::fetch_token(cfg, app.http.verify_tls);
+        Ok((key, cfg, options)) => {
+            let rx = tabs::fetch_token(cfg, options);
             app.http.token_job = Some((key, rx));
         }
         Err(e) => {
@@ -843,7 +902,7 @@ pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
 }
 
 pub(crate) fn clear_token(app: &mut PhpIdeApp, index: usize) {
-    if let Ok((key, _)) = oauth_config(app, index) {
+    if let Ok((key, _, _)) = oauth_config(app, index) {
         if let Ok(mut session) = app.http.session.lock() {
             session.tokens.remove(&key);
         }
