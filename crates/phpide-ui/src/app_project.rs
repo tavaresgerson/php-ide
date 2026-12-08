@@ -12,9 +12,10 @@ impl PhpIdeApp {
         let db = database::DatabaseState::new(&root);
         let http = http_client::HttpState::new(&root, has_project);
         let (settings, settings_err) = settings::Settings::load_or_default();
+        let fe_env = fe_install::FeEnv::system();
         let fe = if has_project && settings.frontend_servers {
             let (tab_size, spaces) = settings.indent_options();
-            fe_servers::FeServers::start(&root, tab_size, spaces)
+            fe_servers::FeServers::start(&root, tab_size, spaces, &fe_env)
         } else {
             fe_servers::FeServers::empty()
         };
@@ -91,6 +92,9 @@ impl PhpIdeApp {
             pending_folding: None,
             folding_revision: None,
             fe_plan_dirty: false,
+            fe_env,
+            fe_install: None,
+            fe_install_confirm: None,
             save_actions: Default::default(),
             composer: None,
             composer_warned: false,
@@ -298,7 +302,7 @@ impl PhpIdeApp {
         self.fe.stop_all();
         self.fe = if self.settings.frontend_servers {
             let (tab_size, spaces) = self.settings.indent_options();
-            fe_servers::FeServers::start(&root, tab_size, spaces)
+            fe_servers::FeServers::start(&root, tab_size, spaces, &self.fe_env)
         } else {
             fe_servers::FeServers::empty()
         };

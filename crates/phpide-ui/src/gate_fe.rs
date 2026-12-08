@@ -662,9 +662,11 @@ fn gate_linters_and_formatter_with_typescript() {
         .all(|s| matches!(s.client.status(), LspStatus::Running(_))));
 }
 
-/// A project formatted by Prettier is not formatted by the IDE.
+/// A project formatted by Prettier, without Prettier installed, is not
+/// formatted another way (that would fight its formatting): the IDE says
+/// so and offers to add Prettier (installed, it formats: `gate_fe_format`).
 #[test]
-fn gate_prettier_projects_are_not_reformatted() {
+fn gate_prettier_projects_without_prettier_are_not_reformatted() {
     if !have("typescript-language-server") {
         skip("typescript-language-server missing");
         return;
@@ -679,8 +681,19 @@ fn gate_prettier_projects_are_not_reformatted() {
     let file = root.join("a.ts");
     let mut app = open(&root, vec![file.clone()]);
     assert_eq!(app.fe.plan.formatter, Formatter::Prettier);
+    assert!(app
+        .fe
+        .plan
+        .installs()
+        .contains(&crate::fe_install::Install::Project("prettier")));
     app.reformat_code();
-    assert!(app.ws.message.contains("Prettier"), "{}", app.ws.message);
+    assert!(
+        app.ws
+            .message
+            .contains("Prettier is configured but not installed"),
+        "{}",
+        app.ws.message
+    );
     assert!(app.intel.formatting.is_none());
     assert_eq!(text_of(&app, &file), "const   a=1\n");
 }

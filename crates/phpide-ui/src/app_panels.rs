@@ -391,15 +391,29 @@ impl PhpIdeApp {
             return;
         };
         let indices = close::targets(&pending, self.ws.buffers.len());
-        let report = if matches!(
-            &pending,
-            PendingClose::Project(_) | PendingClose::Exit | PendingClose::Home
-        ) {
-            self.save_all_dirty()
-        } else {
-            self.save_dirty_indices(&indices)
-        };
-        match close::after_successful_save(&mut self.ws, &pending, &report) {
+        let dirty: Vec<usize> = indices
+            .into_iter()
+            .filter(|i| self.ws.buffers.get(*i).is_some_and(|b| b.dirty))
+            .collect();
+        // Each file after its actions on save; the tabs close (or the
+        // project, or the IDE) when every one is saved.
+        self.pending_close = None;
+        let ctx = ctx.clone();
+        self.save_files_then(
+            dirty,
+            Some(Box::new(move |app, report| {
+                app.finish_save_close(pending, report, &ctx)
+            })),
+        );
+    }
+
+    fn finish_save_close(
+        &mut self,
+        pending: PendingClose,
+        report: &close::SaveReport,
+        ctx: &egui::Context,
+    ) {
+        match close::after_successful_save(&mut self.ws, &pending, report) {
             close::CloseAction::Closed => self.pending_close = None,
             close::CloseAction::Home => {
                 self.pending_close = None;
@@ -415,6 +429,7 @@ impl PhpIdeApp {
             }
             close::CloseAction::Blocked => {
                 self.ws.message = format!("{} ({})", report.summary(), self.ws.message);
+                self.pending_close = Some(pending);
             }
         }
     }

@@ -12,20 +12,25 @@
 //! - any number of **linters** (ESLint, Biome, Oxlint): diagnostics and code
 //!   actions only;
 //! - one **formatter**: Biome, Oxfmt or dprint when the project configures
-//!   one, else the language server. A project formatted by Prettier is not
-//!   formatted by the IDE (Prettier has no language server; formatting it
-//!   another way would fight the project's own formatting).
+//!   one, else Prettier when the project configures it (run from its
+//!   `node_modules` by a Node helper, [`crate::prettier`]), else the
+//!   language server.
 //!
-//! A missing server is skipped and the reason is shown (NFR-003). Each
-//! server's diagnostics are kept apart, so one does not erase another's.
+//! A missing server is skipped and the reason is shown (NFR-003), with what
+//! can install it ([`crate::fe_install`]). Each server's diagnostics are
+//! kept apart, so one does not erase another's.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use phpide_lsp::{FileChange, InitOptions, LspClient, LspDiagnostic, LspStatus};
 use serde_json::{json, Value};
+
+use crate::fe_install::{FeEnv, IdeSet, Install};
+use crate::prettier::{HelperState, PrettierHelper};
 
 /// Extensions of each language.
 pub const TS_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -141,6 +146,8 @@ pub struct Launch {
     pub label: String,
     /// Its `initializationOptions`.
     pub init: Value,
+    /// Its environment beside the IDE's (the `PATH` with the IDE's Node).
+    pub env: Vec<(OsString, OsString)>,
 }
 
 /// Who formats the files of a language.
@@ -150,8 +157,24 @@ pub enum Formatter {
     Tool(FeKind),
     /// The language server's own formatting.
     Language,
-    /// Prettier: the IDE does not format.
+    /// Prettier, from the project's `node_modules`.
     Prettier,
+}
+
+/// A tool the project needs that cannot run, why, and what installs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Missing {
+    pub reason: String,
+    pub install: Option<Install>,
+}
+
+impl Missing {
+    fn new(reason: impl Into<String>, install: Option<Install>) -> Self {
+        Missing {
+            reason: reason.into(),
+            install,
+        }
+    }
 }
 
 /// The frontend tools of a project, from its files.
@@ -160,7 +183,9 @@ pub struct FePlan {
     pub launches: Vec<Launch>,
     pub formatter: Formatter,
     /// Configured tools that cannot run, with the reason.
-    pub missing: Vec<String>,
+    pub missing: Vec<Missing>,
+    /// Prettier formats and can run: its version.
+    pub prettier: Option<String>,
 }
 
 impl FePlan {
@@ -168,8 +193,22 @@ impl FePlan {
         match self.formatter {
             Formatter::Tool(kind) => kind.name().to_string(),
             Formatter::Language => "the language server".to_string(),
-            Formatter::Prettier => "Prettier (not run by the IDE)".to_string(),
+            Formatter::Prettier => match &self.prettier {
+                Some(version) => format!("Prettier {version}"),
+                None => "Prettier (not installed)".to_string(),
+            },
         }
+    }
+
+    /// The installs that fill the gaps, once each.
+    pub fn installs(&self) -> Vec<Install> {
+        let mut out: Vec<Install> = Vec::new();
+        for install in self.missing.iter().filter_map(|m| m.install.clone()) {
+            if !out.contains(&install) {
+                out.push(install);
+            }
+        }
+        out
     }
 }
 
@@ -283,59 +322,107 @@ fn typescript_native(root: &Path) -> Option<PathBuf> {
 }
 
 /// A program of the project (`node_modules/.bin`), else of the PATH.
-fn project_bin(root: &Path, name: &str) -> Option<String> {
-    let local = root.join("node_modules/.bin").join(name);
-    if local.is_file() {
-        return Some(local.to_string_lossy().into_owned());
-    }
-    on_path(name)
+fn project_bin(root: &Path, name: &str, env: &FeEnv) -> Option<String> {
+    crate::fe_install::bin_in(&root.join("node_modules"), name)
+        .or_else(|| env.which(name))
+        .map(|found| found.to_string_lossy().into_owned())
 }
 
 /// A language server: the project's, the IDE's development copy
-/// (`third_party`), or the PATH.
-fn server_bin(root: &Path, name: &str) -> Option<String> {
-    let candidates = [
-        root.join("node_modules/.bin").join(name),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../third_party/node_modules/.bin")
-            .join(name),
-    ];
-    candidates
-        .iter()
-        .find(|c| c.is_file())
-        .map(|c| c.to_string_lossy().into_owned())
-        .or_else(|| on_path(name))
+/// (`third_party`), the IDE's own install, or the PATH.
+fn server_bin(root: &Path, name: &str, env: &FeEnv) -> Option<String> {
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../third_party/node_modules");
+    crate::fe_install::bin_in(&root.join("node_modules"), name)
+        .or_else(|| {
+            env.dev_servers
+                .then(|| crate::fe_install::bin_in(&dev, name))
+                .flatten()
+        })
+        .or_else(|| env.ide_bin(name))
+        .or_else(|| env.which(name))
+        .map(|found| found.to_string_lossy().into_owned())
 }
 
-fn on_path(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-        .map(|found| found.to_string_lossy().into_owned())
+/// Whether a program is run by Node (a script, or a Windows shim).
+fn runs_on_node(program: &str) -> bool {
+    let path = Path::new(program);
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+    {
+        return true;
+    }
+    let mut head = [0u8; 128];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    let head = &head[..read];
+    head.starts_with(b"#!") && head.windows(4).any(|w| w == b"node")
+}
+
+/// Biome's own executable (`@biomejs/cli-<os>-<arch>`), which runs without
+/// Node, when the project has it.
+fn biome_native(root: &Path) -> Option<String> {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let exe = if cfg!(windows) { "biome.exe" } else { "biome" };
+    [format!("cli-{os}-{arch}"), format!("cli-{os}-{arch}-musl")]
+        .iter()
+        .map(|dir| root.join("node_modules/@biomejs").join(dir).join(exe))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// The tools of the project at `root`.
 pub fn detect(root: &Path) -> FePlan {
+    detect_with(root, &FeEnv::system())
+}
+
+/// [`detect`] with the tools found where `env` says.
+pub fn detect_with(root: &Path, env: &FeEnv) -> FePlan {
     let package = package_json(root);
     let mut launches = Vec::new();
     let mut missing = Vec::new();
+    let node = env.node().is_some();
+    let tool_env = env.tool_env();
+    let needs_node = |name: &str| {
+        Missing::new(
+            format!("{name} needs Node.js, which was not found"),
+            Some(Install::Node),
+        )
+    };
 
     // TypeScript and JavaScript.
     match typescript_version(root) {
         Some((major, version)) if major >= 7 => match typescript_native(root) {
+            Some(tsc) if !node && runs_on_node(&tsc.to_string_lossy()) => {
+                missing.push(needs_node("TypeScript"))
+            }
             Some(tsc) => launches.push(Launch {
                 kind: FeKind::TypeScript,
                 command: tsc.to_string_lossy().into_owned(),
                 args: vec!["--lsp".into(), "--stdio".into()],
                 label: format!("TypeScript {version}"),
                 init: Value::Null,
+                env: tool_env.clone(),
             }),
-            None => missing.push(format!(
-                "TypeScript {version} is in node_modules without its executable (run npm install)"
+            None => missing.push(Missing::new(
+                format!("TypeScript {version} is in node_modules without its executable"),
+                Some(Install::Project("typescript")),
             )),
         },
-        project => match server_bin(root, "typescript-language-server") {
+        project => match server_bin(root, "typescript-language-server", env) {
+            Some(server) if !node && runs_on_node(&server) => {
+                missing.push(needs_node("typescript-language-server"))
+            }
             Some(server) => {
                 // The project's TypeScript, when it has one; otherwise the
                 // server finds one (its own, or the global install).
@@ -354,77 +441,124 @@ pub fn detect(root: &Path) -> FePlan {
                         None => "TypeScript".to_string(),
                     },
                     init,
+                    env: tool_env.clone(),
                 });
             }
-            None => missing.push(
-                "TypeScript: no TypeScript 7 in node_modules and no typescript-language-server"
-                    .to_string(),
-            ),
+            None => missing.push(Missing::new(
+                "TypeScript: no TypeScript 7 in node_modules and no typescript-language-server",
+                Some(Install::Ide {
+                    set: IdeSet::TypeScript,
+                    latest: false,
+                }),
+            )),
         },
     }
+    let mut vscode_missing = false;
     for (kind, bin) in [
         (FeKind::Html, "vscode-html-language-server"),
         (FeKind::Css, "vscode-css-language-server"),
     ] {
-        if let Some(server) = server_bin(root, bin) {
-            launches.push(Launch {
+        match server_bin(root, bin, env) {
+            Some(server) if !node && runs_on_node(&server) => {
+                if !missing.iter().any(|m| m.install == Some(Install::Node)) {
+                    missing.push(needs_node("The HTML and CSS servers"));
+                }
+            }
+            Some(server) => launches.push(Launch {
                 kind,
                 command: server,
                 args: vec!["--stdio".into()],
                 label: kind.name().to_string(),
                 init: init_options(kind),
-            });
+                env: tool_env.clone(),
+            }),
+            None => vscode_missing = true,
         }
+    }
+    if vscode_missing {
+        missing.push(Missing::new(
+            "HTML and CSS: the vscode-langservers-extracted servers were not found",
+            Some(Install::Ide {
+                set: IdeSet::Vscode,
+                latest: false,
+            }),
+        ));
     }
 
     // Linters.
     let eslint = any_exists(root, ESLINT_CONFIGS) || !package["eslintConfig"].is_null();
     if eslint {
         if !root.join("node_modules/eslint").is_dir() {
-            missing.push("ESLint is configured but not installed (run npm install)".into());
+            missing.push(Missing::new(
+                "ESLint is configured but not installed",
+                Some(Install::Project("eslint")),
+            ));
         } else {
-            match server_bin(root, "vscode-eslint-language-server") {
+            match server_bin(root, "vscode-eslint-language-server", env) {
+                Some(_) if !node => missing.push(needs_node("ESLint")),
                 Some(server) => launches.push(Launch {
                     kind: FeKind::Eslint,
                     command: server,
                     args: vec!["--stdio".into()],
                     label: "ESLint".into(),
                     init: Value::Null,
+                    env: tool_env.clone(),
                 }),
-                None => missing.push(
-                    "ESLint: vscode-eslint-language-server was not found (npm install -g vscode-langservers-extracted)"
-                        .into(),
-                ),
+                None => missing.push(Missing::new(
+                    "ESLint: vscode-eslint-language-server was not found",
+                    Some(Install::Ide {
+                        set: IdeSet::Vscode,
+                        latest: false,
+                    }),
+                )),
             }
         }
     }
     let tools = [
-        (FeKind::Biome, BIOME_CONFIGS, "biome", "lsp-proxy"),
-        (FeKind::Oxlint, OXLINT_CONFIGS, "oxlint", "--lsp"),
-        (FeKind::Oxfmt, OXFMT_CONFIGS, "oxfmt", "--lsp"),
-        (FeKind::Dprint, DPRINT_CONFIGS, "dprint", "lsp"),
+        (
+            FeKind::Biome,
+            BIOME_CONFIGS,
+            "biome",
+            "lsp-proxy",
+            "@biomejs/biome",
+        ),
+        (FeKind::Oxlint, OXLINT_CONFIGS, "oxlint", "--lsp", "oxlint"),
+        (FeKind::Oxfmt, OXFMT_CONFIGS, "oxfmt", "--lsp", "oxfmt"),
+        (FeKind::Dprint, DPRINT_CONFIGS, "dprint", "lsp", "dprint"),
     ];
-    for (kind, configs, bin, arg) in tools {
+    for (kind, configs, bin, arg, package) in tools {
         if !any_exists(root, configs) {
             continue;
         }
-        match project_bin(root, bin) {
+        // Without Node, Biome runs its own executable.
+        let command = project_bin(root, bin, env).map(|command| {
+            if !node && kind == FeKind::Biome && runs_on_node(&command) {
+                biome_native(root).unwrap_or(command)
+            } else {
+                command
+            }
+        });
+        match command {
+            Some(command) if !node && runs_on_node(&command) => {
+                missing.push(needs_node(kind.name()))
+            }
             Some(command) => launches.push(Launch {
                 kind,
                 command,
                 args: vec![arg.into()],
                 label: kind.name().to_string(),
                 init: Value::Null,
+                env: tool_env.clone(),
             }),
-            None => missing.push(format!(
-                "{} is configured but not installed (run npm install)",
-                kind.name()
+            None => missing.push(Missing::new(
+                format!("{} is configured but not installed", kind.name()),
+                Some(Install::Project(package)),
             )),
         }
     }
 
-    // The formatter: Biome, Oxfmt or dprint when configured and found;
-    // Prettier configured means the IDE does not format.
+    // The formatter: Biome, Oxfmt or dprint when configured and found,
+    // else Prettier when configured.
     let running = |kind: FeKind| launches.iter().any(|l| l.kind == kind);
     let biome_formats = running(FeKind::Biome) && biome_formatter_enabled(root);
     let prettier = any_exists(root, PRETTIER_CONFIGS) || !package["prettier"].is_null();
@@ -439,10 +573,22 @@ pub fn detect(root: &Path) -> FePlan {
     } else {
         Formatter::Language
     };
+    let mut prettier_version = None;
+    if formatter == Formatter::Prettier {
+        match crate::prettier::project_version(root) {
+            None => missing.push(Missing::new(
+                "Prettier is configured but not installed",
+                Some(Install::Project("prettier")),
+            )),
+            Some(_) if !node => missing.push(needs_node("Prettier")),
+            Some(version) => prettier_version = Some(version),
+        }
+    }
     FePlan {
         launches,
         formatter,
         missing,
+        prettier: prettier_version,
     }
 }
 
@@ -635,9 +781,17 @@ impl FeServer {
     }
 }
 
+/// Who formats a file.
+pub enum FormatWith<'a> {
+    Server(&'a FeServer),
+    Prettier(&'a PrettierHelper),
+}
+
 /// The frontend servers of the project.
 pub struct FeServers {
     pub servers: Vec<FeServer>,
+    /// Prettier's helper, when Prettier formats the project.
+    pub prettier: Option<PrettierHelper>,
     pub plan: FePlan,
     /// Last diagnostics of each server, by file.
     diagnostics: HashMap<PathBuf, HashMap<FeKind, Vec<LspDiagnostic>>>,
@@ -657,10 +811,12 @@ impl FeServers {
     pub fn empty() -> Self {
         FeServers {
             servers: Vec::new(),
+            prettier: None,
             plan: FePlan {
                 launches: Vec::new(),
                 formatter: Formatter::Language,
                 missing: Vec::new(),
+                prettier: None,
             },
             diagnostics: HashMap::new(),
             failed: Vec::new(),
@@ -669,14 +825,28 @@ impl FeServers {
     }
 
     /// Detects the project's tools and starts them.
-    pub fn start(root: &Path, tab_size: usize, spaces: bool) -> Self {
-        let plan = detect(root);
+    pub fn start(root: &Path, tab_size: usize, spaces: bool, env: &FeEnv) -> Self {
+        let plan = detect_with(root, env);
         let mut out = FeServers::empty();
+        if plan.prettier.is_some() {
+            let started = env
+                .node()
+                .ok_or_else(|| "Node.js was not found".to_string())
+                .and_then(|node| {
+                    let script = crate::prettier::helper_script(env)?;
+                    PrettierHelper::spawn(&node, &script, root, env.tool_env())
+                });
+            match started {
+                Ok(helper) => out.prettier = Some(helper),
+                Err(error) => out.failed.push(format!("Prettier: {error}")),
+            }
+        }
         for launch in &plan.launches {
             let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
             let options = InitOptions {
                 initialization_options: launch.init.clone(),
                 frontend: true,
+                env: launch.env.clone(),
                 ..Default::default()
             };
             match LspClient::spawn_with(&launch.command, &args, root, &options) {
@@ -702,12 +872,15 @@ impl FeServers {
         for server in self.servers.drain(..) {
             server.client.stop();
         }
+        if let Some(helper) = self.prettier.take() {
+            helper.stop();
+        }
         self.diagnostics.clear();
     }
 
     /// True when no server runs (NFR-003 skip).
     pub fn is_empty(&self) -> bool {
-        self.servers.is_empty()
+        self.servers.is_empty() && self.prettier.is_none()
     }
 
     fn of_kind(&self, kind: FeKind) -> Option<&FeServer> {
@@ -737,31 +910,102 @@ impl FeServers {
             .collect()
     }
 
-    /// Who formats the file: a server, or the reason nobody does.
-    pub fn formatter_for(&self, path: &Path) -> Result<&FeServer, String> {
+    /// Who formats the file: a server, Prettier, or the reason nobody does.
+    pub fn formatter_for(&self, path: &Path) -> Result<FormatWith<'_>, String> {
         let language = || {
             self.for_path(path)
                 .filter(|s| s.running())
+                .map(FormatWith::Server)
                 .ok_or_else(|| "no running language server formats this file".to_string())
         };
         match self.plan.formatter {
             Formatter::Tool(kind) if kind.accepts(path) => self
                 .of_kind(kind)
                 .filter(|s| s.running())
+                .map(FormatWith::Server)
                 .ok_or_else(|| format!("{} is not running", kind.name())),
-            Formatter::Prettier
-                if FeKind::TypeScript.accepts(path)
-                    || FeKind::Html.accepts(path)
-                    || FeKind::Css.accepts(path) =>
-            {
-                Err("This project is formatted by Prettier, which the IDE does not run".into())
-            }
+            Formatter::Prettier if crate::prettier::accepts(path) => match &self.prettier {
+                Some(helper) => match helper.state() {
+                    HelperState::Ready(_) => Ok(FormatWith::Prettier(helper)),
+                    HelperState::Starting => Err("Prettier is starting; try again".into()),
+                    HelperState::Failed(reason) => Err(format!("Prettier: {reason}")),
+                },
+                None => Err(self
+                    .plan
+                    .missing
+                    .iter()
+                    .find(|m| m.reason.contains("Prettier"))
+                    .map(|m| m.reason.clone())
+                    .or_else(|| self.failed.iter().find(|f| f.contains("Prettier")).cloned())
+                    .unwrap_or_else(|| "Prettier is not running".into())),
+            },
             _ => language(),
+        }
+    }
+
+    /// Asks the file's formatter for the edits that format `text` (the
+    /// buffer of `path`), or only the chars `range` of it; LSP text edits
+    /// (or `{"formatMessage"}` / `{"formatError"}` from Prettier).
+    pub fn format_request(
+        &self,
+        path: &Path,
+        text: &str,
+        range: Option<(usize, usize)>,
+        tab_size: usize,
+        spaces: bool,
+    ) -> Result<mpsc::Receiver<Value>, String> {
+        match self.formatter_for(path)? {
+            FormatWith::Prettier(helper) => {
+                let range = range.map(|(start, end)| {
+                    (
+                        crate::fe_format::utf16_offset(text, start),
+                        crate::fe_format::utf16_offset(text, end),
+                    )
+                });
+                Ok(helper.format_edits(path, text, range))
+            }
+            FormatWith::Server(server) => {
+                let caps = server.client.capabilities();
+                Ok(match range {
+                    Some((start, end)) if caps.range_formatting_provider => {
+                        let range = crate::fe_format::lsp_range_of(text, start, end);
+                        server
+                            .client
+                            .range_formatting(path, range, tab_size, spaces)
+                    }
+                    _ if caps.formatting_provider || range.is_none() => {
+                        server.client.formatting(path, tab_size, spaces)
+                    }
+                    _ => return Err(format!("{} cannot format a range", server.name())),
+                })
+            }
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &FeServer> {
         self.servers.iter()
+    }
+
+    /// A server already connected (tests: a fake one in this process).
+    #[cfg(test)]
+    pub fn add_client(&mut self, kind: FeKind, client: LspClient, init_rx: mpsc::Receiver<Value>) {
+        self.servers.push(FeServer {
+            kind,
+            client,
+            launch: Launch {
+                kind,
+                command: "fake".into(),
+                args: Vec::new(),
+                label: format!("{} (fake)", kind.name()),
+                init: Value::Null,
+                env: Vec::new(),
+            },
+            init_rx: Some(init_rx),
+            opened: HashMap::new(),
+            initialized: false,
+            settings: Value::Null,
+            pull_due: HashMap::new(),
+        });
     }
 
     /// Finishes the handshakes, syncs the documents and pulls the
@@ -877,6 +1121,7 @@ impl FeServers {
         self.servers
             .iter()
             .map(|s| s.launch.label.clone())
+            .chain(self.prettier.as_ref().map(PrettierHelper::label))
             .collect::<Vec<_>>()
             .join(" · ")
     }
@@ -985,15 +1230,20 @@ mod tests {
         let dir = project(&[("eslint.config.mjs", "export default [];")]);
         let plan = detect(dir.path());
         assert!(!kinds(&plan).contains(&FeKind::Eslint));
-        assert!(plan
+        let eslint = plan
             .missing
             .iter()
-            .any(|m| m.starts_with("ESLint is configured")));
+            .find(|m| m.reason.starts_with("ESLint is configured"))
+            .unwrap();
+        assert_eq!(eslint.install, Some(Install::Project("eslint")));
         assert_eq!(plan.formatter, Formatter::Language);
 
-        // Prettier: nobody formats.
+        // Prettier configured: it formats, once installed.
         let dir = project(&[(".prettierrc", "{}")]);
-        assert_eq!(detect(dir.path()).formatter, Formatter::Prettier);
+        let plan = detect(dir.path());
+        assert_eq!(plan.formatter, Formatter::Prettier);
+        assert!(plan.prettier.is_none());
+        assert!(plan.installs().contains(&Install::Project("prettier")));
         let dir = project(&[("package.json", r#"{"prettier":{"semi":false}}"#)]);
         assert_eq!(detect(dir.path()).formatter, Formatter::Prettier);
 
@@ -1017,6 +1267,143 @@ mod tests {
         assert!(is_plan_file(Path::new("/p/eslint.config.mjs")));
         assert!(is_plan_file(Path::new("/p/package.json")));
         assert!(!is_plan_file(Path::new("/p/src/a.ts")));
+    }
+
+    /// An environment with nothing but what the test puts in it.
+    fn bare_env(dir: &Path) -> FeEnv {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        FeEnv {
+            data: Some(dir.join("data")),
+            path: Some(bin.into_os_string()),
+            dev_servers: false,
+            node_dist: String::new(),
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn missing_tools_say_what_installs_them() {
+        let tools = tempfile::tempdir().unwrap();
+        let env = bare_env(tools.path());
+        let dir = project(&[
+            ("package.json", "{}"),
+            ("biome.json", "{}"),
+            ("dprint.json", "{}"),
+        ]);
+        let plan = detect_with(dir.path(), &env);
+        assert!(plan.launches.is_empty());
+        let installs = plan.installs();
+        assert!(installs.contains(&Install::Ide {
+            set: IdeSet::TypeScript,
+            latest: false
+        }));
+        assert!(installs.contains(&Install::Ide {
+            set: IdeSet::Vscode,
+            latest: false
+        }));
+        assert!(installs.contains(&Install::Project("@biomejs/biome")));
+        assert!(installs.contains(&Install::Project("dprint")));
+
+        // The IDE's own servers, once installed, are used.
+        let modules = env.ide_modules().unwrap();
+        let node_script = "#!/usr/bin/env node\nconsole.log(1)\n";
+        for bin in [
+            "typescript-language-server",
+            "vscode-html-language-server",
+            "vscode-css-language-server",
+        ] {
+            write(&modules.join(".bin").join(bin), node_script);
+        }
+        // …but they need Node: there is none.
+        let plan = detect_with(dir.path(), &env);
+        assert!(plan.launches.is_empty());
+        assert_eq!(
+            plan.installs()
+                .iter()
+                .filter(|i| **i == Install::Node)
+                .count(),
+            1
+        );
+        // With the IDE's Node they start, with it in their PATH.
+        let node = if cfg!(windows) {
+            env.ide_node_dir().unwrap().join("node.exe")
+        } else {
+            env.ide_node_dir().unwrap().join("bin/node")
+        };
+        write(&node, "");
+        let plan = detect_with(dir.path(), &env);
+        let kinds = kinds(&plan);
+        assert!(
+            kinds.contains(&FeKind::TypeScript) && kinds.contains(&FeKind::Html),
+            "{kinds:?}"
+        );
+        let ts = &plan.launches[0];
+        assert!(
+            ts.command.starts_with(&*modules.to_string_lossy()),
+            "{ts:?}"
+        );
+        assert_eq!(ts.env[0].0, "PATH");
+        assert!(!plan.installs().contains(&Install::Node));
+    }
+
+    #[test]
+    fn prettier_runs_from_the_project() {
+        let tools = tempfile::tempdir().unwrap();
+        let env = bare_env(tools.path());
+        let dir = project(&[
+            ("package.json", r#"{"prettier":{}}"#),
+            (
+                "node_modules/prettier/package.json",
+                r#"{"version":"3.3.3"}"#,
+            ),
+        ]);
+        // Installed, but no Node.
+        let plan = detect_with(dir.path(), &env);
+        assert_eq!(plan.formatter, Formatter::Prettier);
+        assert!(plan.prettier.is_none());
+        assert!(plan.installs().contains(&Install::Node));
+        // With Node: Prettier 3.3.3 formats.
+        let node = tools
+            .path()
+            .join("bin")
+            .join(if cfg!(windows) { "node.exe" } else { "node" });
+        write(&node, "");
+        let plan = detect_with(dir.path(), &env);
+        assert_eq!(plan.prettier.as_deref(), Some("3.3.3"));
+        assert_eq!(plan.formatter_name(), "Prettier 3.3.3");
+        assert!(
+            plan.missing.is_empty() || !plan.missing.iter().any(|m| m.reason.contains("Prettier"))
+        );
+
+        // Formatting goes to the helper; a file it does not format does not.
+        let mut servers = FeServers::empty();
+        servers.plan = plan;
+        servers.prettier = Some(crate::prettier::fake("3.3.3", Duration::ZERO));
+        let started = Instant::now();
+        while !servers.prettier.as_ref().unwrap().running() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            servers.formatter_for(Path::new("/p/a.md")),
+            Ok(FormatWith::Prettier(_))
+        ));
+        assert!(servers.formatter_for(Path::new("/p/a.php")).is_err());
+        let edits = servers
+            .format_request(Path::new("/p/a.ts"), "let  a", None, 2, true)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            crate::fe_format::apply_text_edits("let  a", edits.as_array().unwrap()).unwrap(),
+            "let a"
+        );
+        assert!(servers.summary().contains("Prettier 3.3.3"));
     }
 
     #[test]

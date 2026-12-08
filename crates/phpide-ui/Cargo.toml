@@ -26,6 +26,13 @@ phpide-syntax = { path = "../phpide-syntax" }
 phpide-term = { path = "../phpide-term" }
 # Project icons (.phpide/icon.png); already in the tree through eframe.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Frontend tools (L-41/L-43): Prettier's output turned into small edits, and
+# the official Node.js builds the IDE downloads (checked against SHASUMS256).
+similar = "2"
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [features]
 # Features frozen until v1.0: the Plugins and Learn tabs of the Welcome

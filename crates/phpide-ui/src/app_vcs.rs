@@ -169,21 +169,21 @@ impl PhpIdeApp {
         }
     }
 
-    /// A quick Git operation; files on disk are saved first when it writes
-    /// them.
+    /// A quick Git operation; files on disk are saved first (after their
+    /// actions on save) when it writes them.
     pub(crate) fn git_quick(&mut self, op: QuickOp) {
         if op.changes_disk() {
-            self.save_all_quietly();
+            self.save_all_then(move |app| app.vcs.run_op(op));
+        } else {
+            self.vcs.run_op(op);
         }
-        self.vcs.run_op(op);
     }
 
     /// Runs a command after saving the open files (Git reads them).
     pub(crate) fn git_command(&mut self, command: Result<GitCommand, String>, kind: CommandKind) {
         match command {
             Ok(command) => {
-                self.save_all_quietly();
-                self.vcs.run_command(command, kind);
+                self.save_all_then(move |app| app.vcs.run_command(command, kind));
             }
             Err(message) => self.ws.message = format!("Git: {message}"),
         }
@@ -198,13 +198,14 @@ impl PhpIdeApp {
             .build(|top| git_commands::commit(top, &message, amend))
         {
             Ok(command) => {
-                self.save_all_quietly();
-                self.commit_ui.watch_output(self.vcs.console.len());
-                if push {
-                    self.vcs.commit_and_push(command);
-                } else {
-                    self.vcs.run_command(command, CommandKind::Commit);
-                }
+                self.save_all_then(move |app| {
+                    app.commit_ui.watch_output(app.vcs.console.len());
+                    if push {
+                        app.vcs.commit_and_push(command);
+                    } else {
+                        app.vcs.run_command(command, CommandKind::Commit);
+                    }
+                });
             }
             Err(message) => self.ws.message = format!("Commit failed: {message}"),
         }
@@ -267,21 +268,24 @@ impl PhpIdeApp {
             self.ws.message = "The file is not in a Git repository".into();
             return;
         };
-        self.save_all_quietly();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.open_diff(
-            ctx,
-            DiffRequest {
-                path: rel,
-                old_path: None,
-                from: Side::Head,
-                to: Side::WorkTree,
-            },
-            format!("{name} (HEAD)"),
-        );
+        let ctx = ctx.clone();
+        // The work tree side is what is saved: after the actions on save.
+        self.save_all_then(move |app| {
+            app.open_diff(
+                &ctx,
+                DiffRequest {
+                    path: rel,
+                    old_path: None,
+                    from: Side::Head,
+                    to: Side::WorkTree,
+                },
+                format!("{name} (HEAD)"),
+            );
+        });
     }
 
     /// Show History for the active file: the log filtered by its path.

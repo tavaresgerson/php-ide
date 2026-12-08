@@ -1095,7 +1095,7 @@ impl PhpIdeApp {
         self.fe.stop_all();
         self.fe = if self.settings.frontend_servers && self.project_open {
             let (tab_size, spaces) = self.settings.indent_options();
-            fe_servers::FeServers::start(&self.ws.root, tab_size, spaces)
+            fe_servers::FeServers::start(&self.ws.root, tab_size, spaces, &self.fe_env)
         } else {
             fe_servers::FeServers::empty()
         };

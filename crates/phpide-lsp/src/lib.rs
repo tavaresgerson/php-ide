@@ -425,6 +425,9 @@ pub struct InitOptions {
     /// offers pulled diagnostics, file watchers, file operations and the
     /// dynamic registration of formatting.
     pub frontend: bool,
+    /// Environment variables of the server process, beside the IDE's (the
+    /// `PATH` with the Node.js the IDE installed, for servers run by Node).
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl Shared {
@@ -474,6 +477,7 @@ impl LspClient {
     ) -> Result<(Self, mpsc::Receiver<Value>), String> {
         let mut cmd = Command::new(command);
         cmd.args(args).current_dir(root);
+        cmd.envs(options.env.iter().map(|(key, value)| (key, value)));
         // intelephense and phpactor are the user's; the bundled PHPantom
         // (under /app in the Flatpak) stays in the sandbox.
         let mut child = phpide_core::host::on_host(cmd)

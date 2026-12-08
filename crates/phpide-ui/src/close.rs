@@ -46,6 +46,7 @@ pub fn targets(pending: &PendingClose, buffer_count: usize) -> Vec<usize> {
     }
 }
 
+#[cfg(test)]
 pub fn save_dirty_indices(
     descriptors: &[(usize, Option<PathBuf>, bool)],
     mut save: impl FnMut(usize) -> bool,

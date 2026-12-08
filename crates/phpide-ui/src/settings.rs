@@ -210,12 +210,16 @@ pub struct Settings {
     /// Language servers of TypeScript/JavaScript, HTML and CSS, and the
     /// project's linters and formatter.
     pub frontend_servers: bool,
-    /// On save of a JavaScript/TypeScript file: organize imports, fix what
-    /// the linters can fix, reformat (in this order; all off by default).
+    /// On save of a frontend file: organize imports, fix what the linters
+    /// can fix, reformat (in this order; all off by default).
     pub js_save_organize_imports: bool,
     pub js_save_fix_all: bool,
     pub js_save_reformat: bool,
-    /// Reformat while typing (`}`, `;`, Enter), when the server can.
+    /// How long each action on save waits for its server, in seconds
+    /// (then the file is saved without it, and a notification says so).
+    pub js_save_timeout_secs: u64,
+    /// Reformat while typing (`}`, `;`, Enter), with the project's
+    /// formatter.
     pub js_format_on_type: bool,
     /// Minimap to the right of the text (Settings › Editor › General).
     pub minimap: bool,
@@ -322,6 +326,7 @@ impl Default for Settings {
             js_save_organize_imports: false,
             js_save_fix_all: false,
             js_save_reformat: false,
+            js_save_timeout_secs: 30,
             js_format_on_type: false,
             minimap: true,
             minimap_width: "normal".to_string(),
@@ -640,6 +645,9 @@ impl Settings {
         if let Some(value) = v["sql_result_rows"].as_u64() {
             s.sql_result_rows = value.clamp(10, 100_000);
         }
+        if let Some(value) = v["js_save_timeout_secs"].as_u64() {
+            s.js_save_timeout_secs = value.clamp(1, 600);
+        }
         (s, report.recovered)
     }
 
@@ -733,6 +741,7 @@ impl Settings {
         v["js_save_organize_imports"] = json!(self.js_save_organize_imports);
         v["js_save_fix_all"] = json!(self.js_save_fix_all);
         v["js_save_reformat"] = json!(self.js_save_reformat);
+        v["js_save_timeout_secs"] = json!(self.js_save_timeout_secs);
         v["js_format_on_type"] = json!(self.js_format_on_type);
         v["minimap"] = json!(self.minimap);
         v["minimap_width"] = json!(self.minimap_width);
@@ -1053,7 +1062,7 @@ mod tests {
             let file = config_dir().join("settings.json");
             std::fs::write(
                 &file,
-                r#"{"tab_limit": 500, "zoom": 99.0, "sql_result_rows": 0}"#,
+                r#"{"tab_limit": 500, "zoom": 99.0, "sql_result_rows": 0, "js_save_timeout_secs": 0}"#,
             )
             .unwrap();
             Settings::load_or_default().0
@@ -1061,6 +1070,8 @@ mod tests {
         assert_eq!(clamped.tab_limit, 99);
         assert_eq!(clamped.zoom, 3.0);
         assert_eq!(clamped.sql_result_rows, 10);
+        assert_eq!(clamped.js_save_timeout_secs, 1);
+        assert_eq!(Settings::default().js_save_timeout_secs, 30);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
