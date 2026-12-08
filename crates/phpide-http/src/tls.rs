@@ -427,9 +427,9 @@ fn pem_blocks(text: &str) -> Vec<PemBlock> {
 /// padding.
 fn legacy_decrypt(dek_info: &str, data: &[u8], password: &str) -> Result<Vec<u8>, KeyError> {
     use aes08 as aes;
+    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     use cbc01 as cbc;
     use des08 as des;
-    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     let unsupported = || KeyError::Unreadable(format!("DEK-Info: {dek_info}"));
     let wrong = || KeyError::WrongPassword("the decrypted key is not valid".into());
     let (cipher, iv) = dek_info.split_once(',').ok_or_else(unsupported)?;

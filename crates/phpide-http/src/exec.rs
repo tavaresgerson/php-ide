@@ -509,6 +509,21 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
         };
         oauth2::apply(&token, cfg, &mut wire);
     }
+    // NTLM: the transport answers the challenge on one HTTP/1.1
+    // connection (L-25).
+    if let Some(credentials) = prepared.ntlm {
+        if matches!(
+            options.http_version,
+            client::HttpVersion::Http2 | client::HttpVersion::Http3
+        ) {
+            exec.warnings.push(
+                "NTLM authenticates a connection, which HTTP/2 and HTTP/3 share among \
+                 requests: the request goes with HTTP/1.1"
+                    .into(),
+            );
+        }
+        options.ntlm = Some(credentials);
+    }
     let mut sent = client::send(&wire, &options, Some(setup.jar), setup.cancel);
     // Digest: answer the server's challenge once.
     if let (Some((user, password)), Ok(response)) = (&prepared.digest, &sent) {
@@ -524,12 +539,13 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
                 })
                 .unwrap_or_else(|_| "/".into());
             let cnonce = crate::vars::random_string(16, true);
-            let value = crate::digest::authorization(
+            let value = crate::digest::authorization_for(
                 &challenge,
                 user,
                 password,
                 &wire.method,
                 &uri,
+                &wire.body,
                 &cnonce,
                 1,
             );

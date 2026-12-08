@@ -268,13 +268,19 @@ pub(crate) fn default_port(kind: Kind) -> u16 {
 }
 
 /// A `CONNECT` tunnel to `host:port`; returns what came after the proxy's
-/// answer (the start of the tunnel's bytes).
+/// answer (the start of the tunnel's bytes). The proxy's credentials go as
+/// Basic; a proxy that asks for NTLM (or Negotiate, L-25) is remembered,
+/// and the transport connects again to do the handshake on the `CONNECT`
+/// (bound to an HTTPS proxy's certificate, `channel`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_tunnel(
     io: &mut dyn Io,
     proxy: &Url,
     host: &str,
     port: u16,
     user_agent: &str,
+    allow_ntlm_v1: bool,
+    channel: Option<[u8; 16]>,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
     let authority = if host.contains(':') {
@@ -282,31 +288,89 @@ pub(crate) fn connect_tunnel(
     } else {
         format!("{host}:{port}")
     };
-    let mut connect = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\n"
-    );
-    if !proxy.username().is_empty() {
-        connect.push_str(&format!(
-            "Proxy-Authorization: {}\r\n",
-            basic(proxy.username(), proxy.password().unwrap_or(""))
-        ));
-    }
-    connect.push_str("\r\n");
-    send_all(io, connect.as_bytes(), cancel, "proxy")?;
+    let mut ntlm = crate::ntlm::Credentials::from_url(proxy)
+        .zip(crate::ntlm::proxy_scheme(proxy))
+        .map(|(credentials, scheme)| {
+            crate::ntlm::Handshake::proxy(
+                crate::ntlm::Credentials {
+                    allow_v1: allow_ntlm_v1,
+                    ..credentials
+                },
+                scheme,
+                crate::ntlm::Binding {
+                    spn: proxy.host_str().map(|h| format!("HTTP/{h}")),
+                    channel,
+                },
+            )
+        });
     let mut input = Input::new(io);
-    let (status, reason, _, _, _) = input.head(cancel).map_err(|e| match e {
-        Error::Protocol(e) => Error::Proxy(format!("bad answer to CONNECT: {e}")),
-        other => other,
-    })?;
-    if status == 407 {
-        return Err(Error::Proxy(
-            "the proxy asks for credentials (407): set the proxy's user and password".into(),
-        ));
+    loop {
+        let mut headers = vec![
+            ("Host".to_string(), authority.clone()),
+            ("User-Agent".to_string(), user_agent.to_string()),
+        ];
+        match &mut ntlm {
+            Some(handshake) => {
+                handshake.next(&mut headers);
+                headers.push(("Proxy-Connection".into(), "Keep-Alive".into()));
+            }
+            None if !proxy.username().is_empty() => headers.push((
+                "Proxy-Authorization".into(),
+                basic(proxy.username(), proxy.password().unwrap_or("")),
+            )),
+            None => {}
+        }
+        let mut connect = format!("CONNECT {authority} HTTP/1.1\r\n");
+        for (name, value) in &headers {
+            connect.push_str(&format!("{name}: {value}\r\n"));
+        }
+        connect.push_str("\r\n");
+        send_all(&mut *input.inner, connect.as_bytes(), cancel, "proxy")?;
+        let (status, reason, version, headers, _) = input.head(cancel).map_err(|e| match e {
+            Error::Protocol(e) => Error::Proxy(format!("bad answer to CONNECT: {e}")),
+            other => other,
+        })?;
+        if status == 407 {
+            let offered = crate::ntlm::offered_scheme(&headers, "proxy-authenticate");
+            if let Some(handshake) = &mut ntlm {
+                if offered.is_none() {
+                    // It no longer wants NTLM: Basic from the next connection.
+                    crate::ntlm::forget_ntlm_proxy(proxy);
+                    return Err(Error::Proxy(
+                        "the proxy no longer asks for NTLM (407)".into(),
+                    ));
+                }
+                if handshake.challenged(status, &headers) {
+                    let delimited =
+                        crate::client::skip_body(&mut input, status, &headers, false, cancel)?;
+                    if !delimited || !crate::client::persistent(&version, &headers) {
+                        return Err(Error::Proxy(
+                            "the proxy closed the connection in the middle of the NTLM \
+                             handshake"
+                                .into(),
+                        ));
+                    }
+                    continue;
+                }
+                return Err(Error::Proxy(
+                    "the proxy refused the NTLM credentials (407): check the proxy's user \
+                     (DOMAIN\\user) and password"
+                        .into(),
+                ));
+            }
+            if let (false, Some(scheme)) = (proxy.username().is_empty(), offered) {
+                crate::ntlm::remember_ntlm_proxy(proxy, scheme);
+                return Err(Error::Proxy("the proxy asks for NTLM (407)".into()));
+            }
+            return Err(Error::Proxy(
+                "the proxy asks for credentials (407): set the proxy's user and password".into(),
+            ));
+        }
+        if status / 100 != 2 {
+            return Err(Error::Proxy(format!("CONNECT answered {status} {reason}")));
+        }
+        return Ok(input.into_parts().1);
     }
-    if status / 100 != 2 {
-        return Err(Error::Proxy(format!("CONNECT answered {status} {reason}")));
-    }
-    Ok(input.into_parts().1)
 }
 
 /// Resolves `host` here, for the SOCKS versions that send an address.

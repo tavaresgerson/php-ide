@@ -879,6 +879,8 @@ mod gate_fe;
 mod gate_fe_format;
 
 #[cfg(test)]
+mod gate_http_auth;
+#[cfg(test)]
 mod gate_http_client;
 #[cfg(test)]
 mod gate_http_collections;

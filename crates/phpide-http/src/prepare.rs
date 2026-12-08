@@ -178,6 +178,10 @@ pub struct Prepared {
     pub oauth2: Option<OAuth2>,
     /// Digest: user and password, for the server's challenge.
     pub digest: Option<(String, String)>,
+    /// NTLM: the credentials for the handshake the transport does.
+    pub ntlm: Option<crate::ntlm::Credentials>,
+    /// AWS v4: the keys the request was signed with (Copy as cURL).
+    pub aws: Option<crate::aws::Config>,
     /// What the IDE could not do (an auth or body it does not support).
     pub warnings: Vec<String>,
     /// The request's own HTTP version (its `httpVersion` setting).
@@ -483,6 +487,12 @@ pub fn prepare(request: &Request, ctx: &Context, vars: &Vars) -> Result<Prepared
             let c = auth.digest.clone().unwrap_or_default();
             prepared.digest = Some((vars.interpolate(&c.username), vars.interpolate(&c.password)));
         }
+        // They sign the request as it goes (below).
+        AuthMode::Ntlm
+        | AuthMode::AwsV4
+        | AuthMode::OAuth1
+        | AuthMode::Wsse
+        | AuthMode::EdgeGrid => {}
         AuthMode::Other(mode) => prepared.warnings.push(format!(
             "The auth mode \"{mode}\" is not supported: the request goes without it"
         )),
@@ -526,6 +536,14 @@ pub fn prepare(request: &Request, ctx: &Context, vars: &Vars) -> Result<Prepared
     if prepared.wire.method.is_empty() {
         prepared.wire.method = "GET".into();
     }
+    // WSSE, OAuth 1, AWS v4 and EdgeGrid sign the final request; NTLM
+    // leaves its credentials to the transport (L-25).
+    let signing = crate::sign::Signing {
+        vars,
+        root: &ctx.root,
+    };
+    let signed = crate::sign::apply(auth, &signing, &mut prepared.wire, &mut prepared.warnings)?;
+    (prepared.ntlm, prepared.aws) = (signed.ntlm, signed.aws);
     Ok(prepared)
 }
 
@@ -728,7 +746,7 @@ mod tests {
         let p = prepare(&r, &Context::default(), &vars).unwrap();
         assert!(p.warnings.is_empty());
         assert_eq!(p.digest, Some(("ana".into(), "pw".into())));
-        r.auth.mode = AuthMode::Other("awsv4".into());
+        r.auth.mode = AuthMode::Other("hawk".into());
         assert_eq!(
             prepare(&r, &Context::default(), &vars)
                 .unwrap()
@@ -736,5 +754,10 @@ mod tests {
                 .len(),
             1
         );
+        // AWS without keys goes unsigned, with a warning, as in Bruno.
+        r.auth.mode = AuthMode::AwsV4;
+        let p = prepare(&r, &Context::default(), &vars).unwrap();
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.wire.header("authorization").is_none());
     }
 }

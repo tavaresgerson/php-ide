@@ -8,8 +8,11 @@
 //!
 //! The same server speaks HTTP/2 in clear text (prior knowledge, or the
 //! `Upgrade: h2c` of a request); [`net`] adds TLS (ALPN, client
-//! certificates), HTTP/3 and proxies (HTTP, HTTPS, SOCKS4/5).
+//! certificates), HTTP/3 and proxies (HTTP, HTTPS, SOCKS4/5); [`auth`]
+//! checks the auth modes that sign (NTLM, a proxy that wants NTLM, WSSE,
+//! OAuth 1, AWS v4, EdgeGrid, Digest with `auth-int`).
 
+pub mod auth;
 pub mod net;
 
 use std::io::{Read, Write};
@@ -143,6 +146,7 @@ fn reason(status: u16) -> &'static str {
         307 => "Temporary Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
+        407 => "Proxy Authentication Required",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "Status",
@@ -375,6 +379,9 @@ fn basic_credentials(request: &TestRequest) -> Option<(String, String)> {
 
 fn api(request: &TestRequest) -> Reply {
     use serde_json::json;
+    if let Some(reply) = auth::route(request) {
+        return reply;
+    }
     let form = request.form();
     let field = |name: &str| {
         form.iter()

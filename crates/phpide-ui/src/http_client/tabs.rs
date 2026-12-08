@@ -688,6 +688,8 @@ pub(crate) struct SendSetup {
     pub prefs: Preferences,
     /// Bodies larger than this go to a temporary file.
     pub spill_after: usize,
+    /// Where an MFA code is asked for.
+    pub mfa: super::mfa::Asks,
 }
 
 /// The request of a tab prepared for sending (or why it cannot be).
@@ -748,7 +750,11 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
                 open_url: &open,
                 runner: false,
             };
-            let e = exec::execute(&request, &path, &ctx, &run);
+            // A role with MFA asks for its code in the IDE's dialog.
+            let mfa = setup.mfa.prompt(job_cancel.clone());
+            let e = phpide_http::aws::with_mfa_prompt(mfa, || {
+                exec::execute(&request, &path, &ctx, &run)
+            });
             let outcome = match (e.response, e.sent) {
                 (Some(response), Some(sent)) => Ok(Box::new(Exchange::new(response, sent))),
                 _ if e.skipped => Err("Not sent: a script skipped the request".into()),

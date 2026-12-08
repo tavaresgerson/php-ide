@@ -237,8 +237,17 @@ pub enum AuthMode {
     ApiKey,
     Digest,
     OAuth2,
-    /// A mode the IDE does not edit (awsv4, ntlm, wsse, oauth1,
-    /// akamai-edgegrid), by its `.bru` name.
+    /// NTLM (NTLMv2, over HTTP/1.1).
+    Ntlm,
+    /// AWS Signature Version 4.
+    AwsV4,
+    /// OAuth 1.0a.
+    OAuth1,
+    /// WSSE UsernameToken (`X-WSSE`).
+    Wsse,
+    /// Akamai EdgeGrid (EG1-HMAC-SHA256).
+    EdgeGrid,
+    /// A mode the IDE does not know, by its `.bru` name.
     Other(String),
 }
 
@@ -252,6 +261,11 @@ impl AuthMode {
             AuthMode::ApiKey => "apikey",
             AuthMode::Digest => "digest",
             AuthMode::OAuth2 => "oauth2",
+            AuthMode::Ntlm => "ntlm",
+            AuthMode::AwsV4 => "awsv4",
+            AuthMode::OAuth1 => "oauth1",
+            AuthMode::Wsse => "wsse",
+            AuthMode::EdgeGrid => "akamai-edgegrid",
             AuthMode::Other(name) => name,
         }
     }
@@ -265,9 +279,82 @@ impl AuthMode {
             "apikey" => AuthMode::ApiKey,
             "digest" => AuthMode::Digest,
             "oauth2" => AuthMode::OAuth2,
+            "ntlm" => AuthMode::Ntlm,
+            "awsv4" => AuthMode::AwsV4,
+            "oauth1" => AuthMode::OAuth1,
+            "wsse" => AuthMode::Wsse,
+            "akamai-edgegrid" => AuthMode::EdgeGrid,
             other => AuthMode::Other(other.to_string()),
         }
     }
+}
+
+/// NTLM, with Bruno's fields (`auth:ntlm`). A user written `DOMAIN\user`
+/// gives the domain when the field is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ntlm {
+    pub username: String,
+    pub password: String,
+    pub domain: String,
+}
+
+/// AWS Signature Version 4 (`auth:awsv4`). With a profile, the keys come
+/// from `~/.aws/credentials` and `~/.aws/config`, as in Bruno.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AwsV4 {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+    pub service: String,
+    pub region: String,
+    pub profile_name: String,
+}
+
+/// OAuth 1.0a (`auth:oauth1`), with Bruno's fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OAuth1 {
+    pub consumer_key: String,
+    pub consumer_secret: String,
+    pub access_token: String,
+    pub token_secret: String,
+    pub callback_url: String,
+    pub verifier: String,
+    /// `HMAC-SHA1` (empty), `HMAC-SHA256`, `HMAC-SHA512`, `RSA-SHA1`,
+    /// `RSA-SHA256`, `RSA-SHA512` or `PLAINTEXT`.
+    pub signature_method: String,
+    /// The RSA key: PEM text, or a file's path (`private_key_file`).
+    pub private_key: String,
+    /// `@file(…)` in `.bru`, `privateKey: {type: file}` in YAML.
+    pub private_key_file: bool,
+    /// The passphrase of an encrypted key (the IDE's: Bruno has none;
+    /// written only when set, `private_key_passphrase` /
+    /// `privateKeyPassphrase`).
+    pub private_key_passphrase: String,
+    /// Empty: now, and a random nonce.
+    pub timestamp: String,
+    pub nonce: String,
+    pub version: String,
+    pub realm: String,
+    /// `header` (empty), `query` or `body`.
+    pub placement: String,
+    pub include_body_hash: bool,
+}
+
+/// Akamai EdgeGrid (`auth:akamai-edgegrid`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EdgeGrid {
+    pub access_token: String,
+    pub client_token: String,
+    pub client_secret: String,
+    /// Empty: a random UUID, and now.
+    pub nonce: String,
+    pub timestamp: String,
+    /// The host the request is signed for, when it is not the URL's.
+    pub base_url: String,
+    /// Header names, separated by commas.
+    pub headers_to_sign: String,
+    /// Bytes of a POST body that are hashed; empty: 131072.
+    pub max_body_size: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -322,6 +409,11 @@ pub struct Auth {
     pub apikey: Option<ApiKey>,
     pub digest: Option<Credentials>,
     pub oauth2: Option<OAuth2>,
+    pub ntlm: Option<Ntlm>,
+    pub awsv4: Option<AwsV4>,
+    pub oauth1: Option<OAuth1>,
+    pub wsse: Option<Credentials>,
+    pub edgegrid: Option<EdgeGrid>,
 }
 
 /// Per-request settings; `None` leaves Bruno's default.

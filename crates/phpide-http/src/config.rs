@@ -204,6 +204,8 @@ pub struct Preferences {
     pub keep_system_roots: bool,
     /// For every collection, after the collection's own.
     pub client_certs: Vec<CertEntry>,
+    /// NTLMv1 when a server refuses NTLMv2 (weak: off).
+    pub allow_ntlm_v1: bool,
 }
 
 impl Default for Preferences {
@@ -218,6 +220,7 @@ impl Default for Preferences {
             ca_file: String::new(),
             keep_system_roots: true,
             client_certs: Vec::new(),
+            allow_ntlm_v1: false,
         }
     }
 }
@@ -651,6 +654,7 @@ impl Preferences {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().map(cert_json).collect())
                 .unwrap_or_default(),
+            allow_ntlm_v1: v.pointer("/ntlm/allowV1").and_then(Value::as_bool) == Some(true),
         }
     }
 
@@ -686,6 +690,7 @@ impl Preferences {
                 "keepDefaultCaCertificates": self.keep_system_roots,
             },
             "clientCertificates": self.client_certs.iter().map(cert_to_json).collect::<Vec<_>>(),
+            "ntlm": { "allowV1": self.allow_ntlm_v1 },
         })
     }
 
@@ -743,6 +748,7 @@ impl Preferences {
                     .map(|c| c.resolve(None, &Vars::new()))
                     .collect(),
             },
+            allow_ntlm_v1: self.allow_ntlm_v1,
             ..Options::default()
         }
     }
@@ -1181,9 +1187,11 @@ mod tests {
                 pfx_file: "/me.p12".into(),
                 ..CertEntry::default()
             }],
+            allow_ntlm_v1: true,
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
         let options = prefs.options(false);
+        assert!(options.allow_ntlm_v1);
         assert!(!options.verify_tls);
         assert_eq!(options.http_version, HttpVersion::Http1);
         assert_eq!(

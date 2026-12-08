@@ -93,7 +93,7 @@ fn requests_written_from_scratch_match_bruno() {
         let doc = yaml::parse(text).unwrap();
         let r = yaml_map::read_request(&doc);
         if matches!(r.auth.mode, AuthMode::Other(_)) {
-            continue; // OAuth 1 and the like are kept, not written.
+            continue; // Modes the IDE does not know are kept, not written.
         }
         let mut fresh = yaml::Node::map();
         yaml_map::write_request(&mut fresh, &Request::default(), &r);

@@ -20,13 +20,12 @@ percent-encoding = "2"
 base64 = "0.22"
 # PKCE (S256) and random values ($guid, boundaries, OAuth 2 state);
 # Digest authentication.
-sha2 = "0.10"
+sha2 = { version = "0.11", features = ["oid"] }
 getrandom = "0.3"
 # Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded, with
 # its module loader for ES modules of npm packages (L-29); SHA-1 for
 # `crypto.createHash('sha1')`.
 rquickjs = { version = "0.15", features = ["loader"] }
-sha1 = "0.10"
 # The other digests Node's OpenSSL has: SHA-3, SHAKE and Keccak, BLAKE2,
 # RIPEMD-160, SM3.
 sha3 = "0.10"
@@ -39,7 +38,7 @@ sm3 = "0.4"
 # crypto-primes), AES (CBC, CTR, ECB, GCM from GHASH, key wrap), DES-EDE3,
 # ChaCha20(-Poly1305), scrypt, PKCS#1/#8, SPKI and SEC1 keys
 # (encrypted too); Brotli.
-rsa = { version = "0.10", features = ["sha1", "pkcs1v15", "hazmat"] }
+rsa = { version = "0.10", features = ["std", "encoding", "sha1", "pkcs1v15", "hazmat"] }
 p256 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
 p384 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
 p521 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
@@ -62,12 +61,16 @@ crypto-primes = "0.7"
 num-bigint = "0.4"
 scrypt = { version = "0.12", default-features = false }
 pkcs8 = { version = "0.11", features = ["pem", "encryption", "pkcs5", "std", "3des", "des-insecure"] }
-sha2_11 = { package = "sha2", version = "0.11", features = ["oid"] }
-sha1_11 = { package = "sha1", version = "0.11", features = ["oid"] }
 rand_core_10 = { package = "rand_core", version = "0.10" }
 getrandom4 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 brotli = { version = "9", default-features = false, features = ["std"] }
 
+# The auth modes that sign (L-25): NTLMv2 (MD4, HMAC-MD5), AWS Signature
+# v4, OAuth 1.0a (HMAC-SHA1/256/512, RSA-SHA1/256/512), WSSE, Akamai
+# EdgeGrid — RustCrypto, pure Rust (RSA: above).
+hmac = "0.13"
+md4 = "0.11"
+sha1 = { version = "0.11", features = ["oid"] }
 # HTTP/2 (L-22): the IDE's own framing on the blocking connection, with
 # HPACK from a crate. HTTP/3: QUIC (quinn, rustls with ring) and h3, on a
 # small tokio runtime inside the transport.
@@ -81,7 +84,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 # Client certificates (L-23): PEM keys protected by a passphrase (PKCS#8
 # encrypted, and OpenSSL's traditional form with its MD5-derived key and
 # AES or 3DES in CBC mode); PKCS#12/PFX files.
-md-5 = "0.10"
+md-5 = "0.11"
 # (the older RustCrypto generation, under other names: the scripts use
 # aes 0.9, cbc 0.2 and des 0.9)
 aes08 = { package = "aes", version = "0.8" }

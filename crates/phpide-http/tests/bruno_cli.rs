@@ -17,7 +17,8 @@ use std::sync::Mutex;
 use phpide_http::client::{CancelToken, Options};
 use phpide_http::collection::{create_collection, Collection, Format};
 use phpide_http::model::{
-    Assertion, Auth, AuthMode, BodyMode, EnvVar, Environment, KeyValue, OAuth2, Request, Variable,
+    Assertion, Auth, AuthMode, AwsV4, BodyMode, Credentials, EdgeGrid, EnvVar, Environment,
+    KeyValue, Ntlm, OAuth1, OAuth2, Request, Variable,
 };
 use phpide_http::ops;
 use phpide_http::runner::{self, Plan, Shared};
@@ -404,6 +405,210 @@ fn the_ide_runs_scripts_assertions_and_tests_as_bruno_does() {
         if let Some(bru) = &bru {
             let bruno = bruno_run(bru, &root, &dir.join("results.json"));
             assert_eq!(bruno, ide, "Bruno and the IDE on the {format:?} collection");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The auth modes that sign (L-25), as the IDE writes them: every request
+/// verified by the test server (WSSE, OAuth 1, AWS v4, EdgeGrid) or by the
+/// NTLM server that authenticates connections.
+fn write_signing_collection(root: &Path, format: Format, base: &str, ntlm: &str) -> Collection {
+    use phpide_http::testing::auth::*;
+    let c = create_collection(root, "Signing", format).unwrap();
+    let env = ops::create_environment(&c, "Local").unwrap();
+    let c = Collection::load(root).unwrap();
+    let mut environment = Environment::default();
+    environment.vars.push(EnvVar::new("baseUrl", base));
+    environment.vars.push(EnvVar::new("ntlmUrl", ntlm));
+    environment
+        .vars
+        .push(EnvVar::new("oauthSecret", OAUTH1_CONSUMER_SECRET));
+    ops::save_environment(&c, &env, &environment).unwrap();
+    let c = Collection::load(root).unwrap();
+    let add = |name: &str,
+               method: &str,
+               url: &str,
+               auth: Auth,
+               body: Option<(BodyMode, &str)>,
+               headers: &[(&str, &str)]| {
+        let mut r = Request::new(name, method, url);
+        r.auth = auth;
+        if let Some((mode, text)) = body {
+            match mode {
+                BodyMode::FormUrlEncoded => {
+                    r.body.form_urlencoded = text
+                        .split('&')
+                        .filter_map(|p| p.split_once('='))
+                        .map(|(k, v)| KeyValue::new(k, v))
+                        .collect();
+                }
+                _ => r.body.json = text.into(),
+            }
+            r.body.mode = mode;
+        }
+        for (n, v) in headers {
+            r.headers.push(KeyValue::new(*n, *v));
+        }
+        assert_that(&mut r, "res.status", "eq 200");
+        ops::create_request(&c, root, r).unwrap();
+    };
+    add(
+        "WSSE",
+        "POST",
+        "{{baseUrl}}/auth/wsse",
+        Auth {
+            mode: AuthMode::Wsse,
+            wsse: Some(Credentials {
+                username: WSSE_USER.into(),
+                password: WSSE_PASSWORD.into(),
+            }),
+            ..Auth::default()
+        },
+        None,
+        &[],
+    );
+    let oauth1 = |method: &str, placement: &str, body_hash: bool| Auth {
+        mode: AuthMode::OAuth1,
+        oauth1: Some(OAuth1 {
+            consumer_key: "ck".into(),
+            consumer_secret: "{{oauthSecret}}".into(),
+            access_token: "tok".into(),
+            token_secret: OAUTH1_TOKEN_SECRET.into(),
+            signature_method: method.into(),
+            version: "1.0".into(),
+            placement: placement.into(),
+            realm: "Photos".into(),
+            include_body_hash: body_hash,
+            ..OAuth1::default()
+        }),
+        ..Auth::default()
+    };
+    add(
+        "OAuth1 SHA1 header",
+        "GET",
+        "{{baseUrl}}/auth/oauth1?a=1&b=two",
+        oauth1("HMAC-SHA1", "header", false),
+        None,
+        &[],
+    );
+    add(
+        "OAuth1 SHA256 query",
+        "POST",
+        "{{baseUrl}}/auth/oauth1?a=1",
+        oauth1("HMAC-SHA256", "query", false),
+        Some((BodyMode::Json, "{\"q\": 1}")),
+        &[],
+    );
+    add(
+        "OAuth1 PLAINTEXT body",
+        "POST",
+        "{{baseUrl}}/auth/oauth1",
+        oauth1("PLAINTEXT", "body", false),
+        Some((BodyMode::FormUrlEncoded, "name=ana&city=S%C3%A3o")),
+        &[],
+    );
+    add(
+        "OAuth1 SHA512 body hash",
+        "PUT",
+        "{{baseUrl}}/auth/oauth1",
+        oauth1("HMAC-SHA512", "header", true),
+        Some((BodyMode::Json, "{\"h\": true}")),
+        &[],
+    );
+    let aws = |service: &str| Auth {
+        mode: AuthMode::AwsV4,
+        awsv4: Some(AwsV4 {
+            access_key_id: AWS_ACCESS_KEY.into(),
+            secret_access_key: AWS_SECRET_KEY.into(),
+            service: service.into(),
+            region: "eu-west-1".into(),
+            ..AwsV4::default()
+        }),
+        ..Auth::default()
+    };
+    add(
+        "AWS s3",
+        "PUT",
+        "{{baseUrl}}/auth/aws/key-one?x=1",
+        aws("s3"),
+        Some((BodyMode::Json, "{\"put\": 1}")),
+        &[],
+    );
+    add(
+        "AWS api",
+        "GET",
+        "{{baseUrl}}/auth/aws/items?b=2&a=1",
+        aws("execute-api"),
+        None,
+        &[],
+    );
+    add(
+        "EdgeGrid",
+        "POST",
+        "{{baseUrl}}/auth/edgegrid?x=1",
+        Auth {
+            mode: AuthMode::EdgeGrid,
+            edgegrid: Some(EdgeGrid {
+                access_token: "akab-access".into(),
+                client_token: "akab-client".into(),
+                client_secret: EDGEGRID_CLIENT_SECRET.into(),
+                headers_to_sign: "X-Sig".into(),
+                ..EdgeGrid::default()
+            }),
+            ..Auth::default()
+        },
+        Some((BodyMode::Json, "{\"edge\": 1}")),
+        &[
+            ("X-Sig", "  signed   value "),
+            ("X-Test-Headers-To-Sign", "X-Sig"),
+        ],
+    );
+    add(
+        "NTLM",
+        "GET",
+        "{{ntlmUrl}}/ntlm",
+        Auth {
+            mode: AuthMode::Ntlm,
+            ntlm: Some(Ntlm {
+                username: NTLM_USER.into(),
+                password: NTLM_PASSWORD.into(),
+                domain: NTLM_DOMAIN.into(),
+            }),
+            ..Auth::default()
+        },
+        None,
+        &[],
+    );
+    Collection::load(root).unwrap()
+}
+
+#[test]
+fn the_signing_auth_modes_pass_in_the_ide_and_in_bruno() {
+    let server = TestServer::api();
+    let ntlm = phpide_http::testing::auth::NtlmServer::start(false);
+    let bru = std::env::var("PHPIDE_BRUNO_CLI").ok();
+    if bru.is_none() {
+        eprintln!("BLOCKED: set PHPIDE_BRUNO_CLI=bru to compare with Bruno (the IDE's part runs)");
+    }
+    for format in [Format::Yaml, Format::Bru] {
+        let dir = std::env::temp_dir().join(format!(
+            "phpide-bruno-signing-{format:?}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("api");
+        write_signing_collection(&root, format, &server.url(""), &ntlm.url(""));
+        let ide = ide_run(&root);
+        assert_eq!(ide.len(), 9, "{format:?}");
+        for (i, (status, asserts, _)) in ide.iter().enumerate() {
+            assert_eq!(*status, 200, "{format:?} request {i}: {ide:?}");
+            assert!(asserts.iter().all(|(_, ok)| *ok), "{format:?} {i}");
+        }
+        if let Some(bru) = &bru {
+            let bruno = bruno_run(bru, &root, &dir.join("results.json"));
+            let statuses: Vec<u16> = bruno.iter().map(|o| o.0).collect();
+            assert_eq!(statuses, vec![200; 9], "{format:?}: Bruno {bruno:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

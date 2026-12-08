@@ -1163,23 +1163,23 @@ macro_rules! with_hash {
     ($name:expr, $h:ident => $body:expr) => {
         match $name {
             "sha1" => {
-                type $h = sha1_11::Sha1;
+                type $h = sha1::Sha1;
                 $body
             }
             "sha224" => {
-                type $h = sha2_11::Sha224;
+                type $h = sha2::Sha224;
                 $body
             }
             "sha256" => {
-                type $h = sha2_11::Sha256;
+                type $h = sha2::Sha256;
                 $body
             }
             "sha384" => {
-                type $h = sha2_11::Sha384;
+                type $h = sha2::Sha384;
                 $body
             }
             "sha512" => {
-                type $h = sha2_11::Sha512;
+                type $h = sha2::Sha512;
                 $body
             }
             other => return Err(format!("Unsupported digest {other}")),

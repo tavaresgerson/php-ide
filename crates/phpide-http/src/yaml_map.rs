@@ -549,9 +549,150 @@ fn read_auth(node: Option<&Node>) -> Auth {
                 auto_refresh_token: flag(node.at(&["settings", "autoRefreshToken"])),
             });
         }
+        "ntlm" => {
+            auth.mode = AuthMode::Ntlm;
+            auth.ntlm = Some(Ntlm {
+                username: g("username"),
+                password: g("password"),
+                domain: g("domain"),
+            });
+        }
+        "awsv4" => {
+            auth.mode = AuthMode::AwsV4;
+            auth.awsv4 = Some(AwsV4 {
+                access_key_id: g("accessKeyId"),
+                secret_access_key: g("secretAccessKey"),
+                session_token: g("sessionToken"),
+                service: g("service"),
+                region: g("region"),
+                profile_name: g("profileName"),
+            });
+        }
+        "oauth1" => {
+            auth.mode = AuthMode::OAuth1;
+            // `privateKey`: `{type: file|text, value}`, or the text itself.
+            let (private_key, private_key_file) = match node.get("privateKey") {
+                Some(k) if k.get("value").is_some() || k.get("type").is_some() => {
+                    (text(k.get("value")), text(k.get("type")) == "file")
+                }
+                other => (text(other), false),
+            };
+            auth.oauth1 = Some(OAuth1 {
+                consumer_key: g("consumerKey"),
+                consumer_secret: g("consumerSecret"),
+                access_token: g("accessToken"),
+                token_secret: g("accessTokenSecret"),
+                callback_url: g("callbackUrl"),
+                verifier: g("verifier"),
+                signature_method: g("signatureMethod"),
+                private_key,
+                private_key_file,
+                private_key_passphrase: g("privateKeyPassphrase"),
+                timestamp: g("timestamp"),
+                nonce: g("nonce"),
+                version: g("version"),
+                realm: g("realm"),
+                placement: g("placement"),
+                include_body_hash: flag(node.get("includeBodyHash")),
+            });
+        }
+        "wsse" => {
+            auth.mode = AuthMode::Wsse;
+            auth.wsse = Some(Credentials {
+                username: g("username"),
+                password: g("password"),
+            });
+        }
+        "akamai-edgegrid" => {
+            auth.mode = AuthMode::EdgeGrid;
+            auth.edgegrid = Some(EdgeGrid {
+                access_token: g("accessToken"),
+                client_token: g("clientToken"),
+                client_secret: g("clientSecret"),
+                nonce: g("nonce"),
+                timestamp: g("timestamp"),
+                base_url: g("baseURL"),
+                headers_to_sign: g("headersToSign"),
+                max_body_size: g("maxBodySize"),
+            });
+        }
         other => auth.mode = AuthMode::Other(other.to_string()),
     }
     auth
+}
+
+/// `type` and the fields of `entries` that have a value (Bruno writes the
+/// strings it has; what it read as missing stays out).
+fn fields_node(kind: &str, entries: &[(&'static str, &str)]) -> Node {
+    let mut e = vec![("type", s(kind))];
+    for (k, v) in entries {
+        non_empty(&mut e, k, v);
+    }
+    map(e)
+}
+
+/// OAuth 1 (`buildOAuth1Auth`): the key as `{type, value}`.
+fn oauth1_node(o: &OAuth1) -> Node {
+    let mut node = fields_node(
+        "oauth1",
+        &[
+            ("consumerKey", &o.consumer_key),
+            ("consumerSecret", &o.consumer_secret),
+            ("accessToken", &o.access_token),
+            ("accessTokenSecret", &o.token_secret),
+            ("callbackUrl", &o.callback_url),
+            ("verifier", &o.verifier),
+            ("signatureMethod", &o.signature_method),
+        ],
+    );
+    let Node::Map(e) = &mut node else {
+        return node;
+    };
+    if !o.private_key.is_empty() || o.private_key_file {
+        e.push((
+            "privateKey".into(),
+            map(vec![
+                ("type", s(if o.private_key_file { "file" } else { "text" })),
+                ("value", s(&o.private_key)),
+            ]),
+        ));
+    }
+    if !o.private_key_passphrase.is_empty() {
+        e.push(("privateKeyPassphrase".into(), s(&o.private_key_passphrase)));
+    }
+    for (k, v) in [
+        ("timestamp", &o.timestamp),
+        ("nonce", &o.nonce),
+        ("version", &o.version),
+        ("realm", &o.realm),
+        ("placement", &o.placement),
+    ] {
+        if !v.is_empty() {
+            e.push((k.into(), s(v)));
+        }
+    }
+    e.push(("includeBodyHash".into(), Node::Bool(o.include_body_hash)));
+    node
+}
+
+/// EdgeGrid (`buildEdgeGridAuth`): `maxBodySize` only as a number.
+fn edgegrid_node(g: &EdgeGrid) -> Node {
+    let mut node = fields_node(
+        "akamai-edgegrid",
+        &[
+            ("accessToken", &g.access_token),
+            ("clientToken", &g.client_token),
+            ("clientSecret", &g.client_secret),
+            ("nonce", &g.nonce),
+            ("timestamp", &g.timestamp),
+            ("baseURL", &g.base_url),
+            ("headersToSign", &g.headers_to_sign),
+        ],
+    );
+    if let (Ok(n), Node::Map(entries)) = (g.max_body_size.trim().parse::<i64>(), &mut node) {
+        entries.push(("maxBodySize".into(), Node::Int(n)));
+    }
+    node
 }
 
 fn non_empty(entries: &mut Vec<(&str, Node)>, key: &'static str, value: &str) {
@@ -681,6 +822,34 @@ fn auth_node(auth: &Auth, old: Option<&Node>) -> Option<Node> {
             map(e)
         }
         AuthMode::OAuth2 => oauth2_node(&auth.oauth2.clone().unwrap_or_default()),
+        AuthMode::Ntlm => {
+            let n = auth.ntlm.clone().unwrap_or_default();
+            fields_node(
+                "ntlm",
+                &[
+                    ("username", &n.username),
+                    ("password", &n.password),
+                    ("domain", &n.domain),
+                ],
+            )
+        }
+        AuthMode::AwsV4 => {
+            let a = auth.awsv4.clone().unwrap_or_default();
+            fields_node(
+                "awsv4",
+                &[
+                    ("accessKeyId", &a.access_key_id),
+                    ("secretAccessKey", &a.secret_access_key),
+                    ("sessionToken", &a.session_token),
+                    ("service", &a.service),
+                    ("region", &a.region),
+                    ("profileName", &a.profile_name),
+                ],
+            )
+        }
+        AuthMode::OAuth1 => oauth1_node(&auth.oauth1.clone().unwrap_or_default()),
+        AuthMode::Wsse => creds("wsse", &auth.wsse),
+        AuthMode::EdgeGrid => edgegrid_node(&auth.edgegrid.clone().unwrap_or_default()),
     };
     if let (Some(Node::Map(old_entries)), Node::Map(entries)) = (old, &mut node) {
         let same_type = old_entries
