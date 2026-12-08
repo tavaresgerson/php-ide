@@ -451,6 +451,8 @@ pub struct Defaults {
 pub struct Folder {
     pub name: String,
     pub seq: Option<i64>,
+    /// Inherited by its requests (`bru run --tags`).
+    pub tags: Vec<String>,
     pub defaults: Defaults,
 }
 

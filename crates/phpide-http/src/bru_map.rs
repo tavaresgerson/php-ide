@@ -1009,15 +1009,28 @@ pub fn read_folder(doc: &BruDoc) -> Folder {
     Folder {
         name: meta.and_then(|b| b.get("name")).unwrap_or_default(),
         seq: meta.and_then(|b| b.get("seq")).and_then(|s| s.parse().ok()),
+        tags: meta
+            .and_then(|b| b.pairs().into_iter().find(|p| p.key == "tags"))
+            .and_then(|p| match p.value {
+                Value::List(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_default(),
         defaults: read_defaults(doc),
     }
 }
 
 pub fn write_folder(doc: &mut BruDoc, old: &Folder, new: &Folder) {
-    if old.name != new.name || old.seq != new.seq {
+    if old.name != new.name || old.seq != new.seq || old.tags != new.tags {
         let mut updates = vec![("name", Some(text_value(&new.name)))];
         if old.seq != new.seq {
             updates.push(("seq", new.seq.map(|s| text_value(s.to_string()))));
+        }
+        if old.tags != new.tags {
+            updates.push((
+                "tags",
+                (!new.tags.is_empty()).then(|| Value::List(new.tags.clone())),
+            ));
         }
         let pairs = merge_pairs(doc, "meta", &updates);
         doc.put(

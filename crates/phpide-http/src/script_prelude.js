@@ -119,10 +119,13 @@ const __validName = (key) => /^[\w\-.]+$/.test(key);
 // expect: the common part of Chai's BDD style (and chai-string's
 // startWith/endWith)
 
+// `actual` and `expected` as Chai sets them (Bruno's report shows them
+// for a failed test with `--sandbox developer`).
 class AssertionError extends Error {
-  constructor(message) {
+  constructor(message, props) {
     super(message);
     this.name = "AssertionError";
+    if (props) Object.assign(this, props);
   }
 }
 
@@ -181,7 +184,10 @@ class Assertion {
         .replace(/#\{this\}/g, () => __inspect(this._obj))
         .replace(/#\{exp\}/g, () => __inspect(expected))
         .replace(/#\{act\}/g, () => __inspect(actual === undefined ? this._obj : actual));
-      throw new AssertionError(this._message ? this._message + ": " + m : m);
+      throw new AssertionError(this._message ? this._message + ": " + m : m, {
+        actual: actual === undefined ? this._obj : actual,
+        expected,
+      });
     }
     return this;
   }
@@ -424,8 +430,12 @@ expect.fail = (message) => {
 
 const assert = (ok, message) => expect(ok, message).to.be.ok;
 assert.ok = (v, m) => expect(v, m).to.be.ok;
-assert.equal = (a, b, m) => { if (a != b) throw new AssertionError(m || "expected " + __inspect(a) + " to equal " + __inspect(b)); };
-assert.notEqual = (a, b, m) => { if (a == b) throw new AssertionError(m || "expected " + __inspect(a) + " to not equal " + __inspect(b)); };
+assert.equal = (a, b, m) => {
+  if (a != b) throw new AssertionError(m || "expected " + __inspect(a) + " to equal " + __inspect(b), { actual: a, expected: b });
+};
+assert.notEqual = (a, b, m) => {
+  if (a == b) throw new AssertionError(m || "expected " + __inspect(a) + " to not equal " + __inspect(b), { actual: a, expected: b });
+};
 assert.strictEqual = (a, b, m) => expect(a, m).to.equal(b);
 assert.notStrictEqual = (a, b, m) => expect(a, m).to.not.equal(b);
 assert.deepEqual = (a, b, m) => expect(a, m).to.eql(b);
@@ -639,32 +649,51 @@ const console = {
   debug: __log("debug"),
 };
 
-// test(): recorded in order; async bodies are awaited before the phase ends.
+// A failed test as Bruno's `test()` records it in its developer sandbox:
+// Chai's `actual` and `expected`, the stack and the error's name.
+function __failed(result, e) {
+  result.status = "fail";
+  result.error = __message(e);
+  const isAssertion = e instanceof AssertionError;
+  if (isAssertion && e.actual !== undefined) result.actual = e.actual;
+  if (isAssertion && e.expected !== undefined) result.expected = e.expected;
+  const name = (e && e.name) || (isAssertion ? "AssertionError" : "Error");
+  if (e && e.stack) result.stack = name + ": " + (e.message || "") + "\n" + String(e.stack).replace(/\n$/, "");
+  result.errorName = name;
+}
+
+// test(): recorded when it settles, as Bruno's `async` test() does — a body
+// that throws at once right away, any other after `await` (a microtask
+// later): `test('a', ok); test('b', fails)` records b, then a. Async
+// bodies are awaited before the phase ends.
 const __pending = [];
 function test(description, fn) {
   const result = { description: String(description), status: "pass", stage: __stage };
-  __out.tests.push(result);
   const started = __clock();
+  let p;
   try {
-    const p = fn();
-    if (p && typeof p.then === "function") {
-      __pending.push(
-        p.then(
-          () => { result.ms = __clock() - started; },
-          (e) => {
-            result.status = "fail";
-            result.error = __message(e);
-            result.ms = __clock() - started;
-          },
-        ),
-      );
-      return;
-    }
+    p = fn();
   } catch (e) {
-    result.status = "fail";
-    result.error = __message(e);
+    __failed(result, e);
+    result.ms = __clock() - started;
+    __out.tests.push(result);
+    return;
   }
-  result.ms = __clock() - started;
+  const sync = !(p && typeof p.then === "function");
+  if (sync) result.ms = __clock() - started;
+  __pending.push(
+    Promise.resolve(p).then(
+      () => {
+        if (!sync) result.ms = __clock() - started;
+        __out.tests.push(result);
+      },
+      (e) => {
+        __failed(result, e);
+        result.ms = __clock() - started;
+        __out.tests.push(result);
+      },
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------

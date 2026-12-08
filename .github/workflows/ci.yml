@@ -68,8 +68,11 @@ jobs:
       # collection with scripts, assertions and tests gives the same results
       # in Bruno and in the IDE's runner (Phase 20 gate); nested folders run
       # in the same order, CSV and JSON data files give the same iterations,
-      # and the JSON, JUnit and HTML reports match Bruno's (L-30). The CLI
-      # is pinned: a new Bruno is a deliberate update.
+      # and the JSON, JUnit and HTML reports match Bruno's (L-30); and with
+      # `bru run`'s options — --tags/--exclude-tags (folders' tags too),
+      # --tests-only, --reporter-skip-* (with --bail), --sandbox developer
+      # (failed tests' actual/expected) and --parallel — the same requests
+      # and reports. The CLI is pinned: a new Bruno is a deliberate update.
       - name: Bruno CLI against the IDE's collections and runner
         shell: bash
         run: |

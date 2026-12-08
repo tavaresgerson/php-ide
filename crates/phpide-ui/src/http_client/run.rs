@@ -52,6 +52,11 @@ pub(crate) fn config_for(app: &PhpIdeApp, root: &Path, dir: Option<&Path>) -> Op
             data_file: None,
             iterations: 0,
             reports: Default::default(),
+            parallel: false,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            tests_only: false,
+            report_options: Default::default(),
         },
     ))
 }
@@ -94,6 +99,11 @@ impl PhpIdeApp {
             data_file,
             iterations,
             reports,
+            parallel,
+            tags,
+            exclude_tags,
+            tests_only,
+            report_options,
         } = &config.kind
         else {
             return;
@@ -122,6 +132,17 @@ impl PhpIdeApp {
             only: requests.iter().map(|r| root.join(r)).collect(),
             data_file: data_file.as_ref().map(|f| absolute(f, &self.ws.root)),
             iterations: *iterations as usize,
+            parallel: *parallel,
+            tags: tags.clone(),
+            exclude_tags: exclude_tags.clone(),
+            tests_only: *tests_only,
+            reporter: phpide_http::report::ReportOptions {
+                skip_all_headers: report_options.skip_all_headers,
+                skip_headers: report_options.skip_headers.clone(),
+                skip_request_body: report_options.skip_request_body,
+                skip_response_body: report_options.skip_response_body,
+                failure_details: report_options.failure_details,
+            },
             collection: root,
         };
         let outputs: Vec<(phpide_http::report::Kind, PathBuf)> = [

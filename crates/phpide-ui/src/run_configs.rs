@@ -645,6 +645,11 @@ fn new_kind(which: &str) -> RunKind {
             data_file: None,
             iterations: 0,
             reports: Default::default(),
+            parallel: false,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            tests_only: false,
+            report_options: Default::default(),
         },
         _ => RunKind::PhpScript {
             file: PathBuf::new(),
@@ -684,6 +689,28 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, salt: &
             .changed()
     })
     .inner
+}
+
+/// Names as `a, b` (Bruno's `--tags a,b`): split at the commas, each
+/// trimmed. The text as typed is kept while it says the same.
+pub(crate) fn split_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn list_field(ui: &mut egui::Ui, label: &str, list: &mut Vec<String>, hint: &str, salt: &str) {
+    let id = egui::Id::new((salt, "typed"));
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .filter(|t| split_list(t) == *list)
+        .unwrap_or_else(|| list.join(", "));
+    if field(ui, label, &mut text, hint, salt) {
+        *list = split_list(&text);
+    }
+    ui.data_mut(|d| d.insert_temp(id, text));
 }
 
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, hint: &str, salt: &str) {
@@ -852,6 +879,11 @@ fn config_form(
             data_file,
             iterations,
             reports,
+            parallel,
+            tags,
+            exclude_tags,
+            tests_only,
+            report_options,
         } => {
             if collections.is_empty() {
                 let mut text = collection.display().to_string();
@@ -938,6 +970,23 @@ fn config_form(
                     *iterations = count.trim().parse().unwrap_or(0);
                 }
             }
+            Checkbox::new(parallel, "Run the iterations in parallel").show(ui);
+            // Which requests (`--tags`, `--exclude-tags`, `--tests-only`).
+            list_field(
+                ui,
+                "Tags",
+                tags,
+                "smoke, api: requests with one of them (or their folder)",
+                "rc-http-tags",
+            );
+            list_field(
+                ui,
+                "Exclude tags",
+                exclude_tags,
+                "slow",
+                "rc-http-exclude-tags",
+            );
+            Checkbox::new(tests_only, "Only requests with tests or assertions").show(ui);
             // The reports written when the run ends, as Bruno writes them.
             path_field(
                 ui,
@@ -960,6 +1009,36 @@ fn config_form(
                 "not written",
                 "rc-http-json",
             );
+            // What the reports leave out (`--reporter-skip-*`) and add.
+            Checkbox::new(
+                &mut report_options.skip_all_headers,
+                "Reports without headers",
+            )
+            .show(ui);
+            if !report_options.skip_all_headers {
+                list_field(
+                    ui,
+                    "Headers left out",
+                    &mut report_options.skip_headers,
+                    "Authorization, Cookie",
+                    "rc-http-skip-headers",
+                );
+            }
+            Checkbox::new(
+                &mut report_options.skip_request_body,
+                "Reports without request bodies",
+            )
+            .show(ui);
+            Checkbox::new(
+                &mut report_options.skip_response_body,
+                "Reports without response bodies",
+            )
+            .show(ui);
+            Checkbox::new(
+                &mut report_options.failure_details,
+                "Failed tests with actual, expected and stack (as --sandbox developer)",
+            )
+            .show(ui);
             if !requests.is_empty() {
                 ui.horizontal(|ui| {
                     ui.weak(format!("Only {} request(s) that failed", requests.len()));

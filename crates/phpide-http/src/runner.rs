@@ -4,7 +4,10 @@
 //! cookies and tokens; Bruno's runner controls
 //! (`bru.runner.setNextRequest`, `skipRequest`, `stopExecution`), a delay
 //! between requests and bail; iterations over the rows of a CSV or JSON
-//! file ([`crate::run_data`], L-30) — or a number of them.
+//! file ([`crate::run_data`], L-30) — or a number of them —, one after
+//! the other or in parallel (`--parallel`); the requests chosen by their
+//! tags and their folders' (`--tags`, `--exclude-tags`) or by having
+//! tests (`--tests-only`).
 //!
 //! The run writes TeamCity service messages (the Run tool window's test
 //! tree, as PHPUnit's) and readable lines: a suite per iteration (when
@@ -14,7 +17,9 @@
 //! the IDE opens the request from the tree. The [`Report`] it returns
 //! makes Bruno's JUnit, HTML and JSON reports ([`crate::report`]).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,8 +27,9 @@ use crate::client::{CancelToken, Options};
 use crate::collection::{Collection, Entry, File, Format};
 use crate::cookies::CookieJar;
 use crate::exec::{self, Execution, Iteration, Session, Setup};
-use crate::model::Request;
+use crate::model::{Folder, Request};
 use crate::prepare::Context;
+use crate::report::ReportOptions;
 use crate::script::{Check, ScriptError};
 use crate::secrets::Secrets;
 
@@ -47,7 +53,24 @@ pub struct Plan {
     /// How many times to run without a data file (`--iteration-count`);
     /// 0 is once.
     pub iterations: usize,
+    /// The iterations at the same time (`--parallel`): at most
+    /// [`PARALLEL`] at once.
+    pub parallel: bool,
+    /// Only the requests with one of these tags, their own or a folder's
+    /// (`--tags`); empty = all.
+    pub tags: Vec<String>,
+    /// Not the requests with one of these (`--exclude-tags`).
+    pub exclude_tags: Vec<String>,
+    /// Only the requests with a test or an assertion (`--tests-only`).
+    pub tests_only: bool,
+    /// What the reports leave out and add (`--reporter-skip-*`, the
+    /// details of `--sandbox developer`).
+    pub reporter: ReportOptions,
 }
+
+/// How many iterations run at once with [`Plan::parallel`] (Bruno starts
+/// them all; a thread each here).
+pub const PARALLEL: usize = 16;
 
 /// What every request of a run shares.
 pub struct Shared<'a> {
@@ -57,7 +80,8 @@ pub struct Shared<'a> {
     pub session: &'a Mutex<Session>,
     pub secrets: &'a Secrets,
     pub cancel: &'a CancelToken,
-    pub open_url: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Called from the iterations' threads too (`--parallel`).
+    pub open_url: &'a (dyn Fn(&str) -> Result<(), String> + Sync),
 }
 
 /// Why a request of the run was not sent.
@@ -125,6 +149,9 @@ pub struct RequestReport {
     pub next: Option<Option<String>>,
     /// `bru.runner.stopExecution()`.
     pub stop: bool,
+    /// Its place in Bruno's `results` (the order the requests ended in:
+    /// with parallel iterations, not the iterations' order).
+    pub order: usize,
 }
 
 impl RequestReport {
@@ -148,6 +175,7 @@ impl RequestReport {
             exchange: None,
             next: None,
             stop: false,
+            order: 0,
         }
     }
 
@@ -187,6 +215,8 @@ pub struct Report {
     pub collection: PathBuf,
     pub environment: Option<String>,
     pub finished: Option<std::time::SystemTime>,
+    /// The plan's [`Plan::reporter`].
+    pub options: ReportOptions,
 }
 
 impl Report {
@@ -229,7 +259,146 @@ pub fn requests(collection: &Collection, plan: &Plan) -> Vec<(PathBuf, String)> 
     if !plan.only.is_empty() {
         out.retain(|(path, _)| plan.only.contains(path));
     }
+    let by_tags = !plan.tags.is_empty() || !plan.exclude_tags.is_empty();
+    if plan.tests_only || by_tags {
+        let mut folders = HashMap::new();
+        out.retain(|(path, _)| {
+            let Ok(request) = File::<Request>::open(collection.format, path).map(|f| f.value)
+            else {
+                return true;
+            };
+            if plan.tests_only && !has_tests(&request) {
+                return false;
+            }
+            !by_tags || {
+                let tags = effective_tags(collection, path, &request.tags, &mut folders);
+                tags_included(&tags, &plan.tags, &plan.exclude_tags)
+            }
+        })
+    }
     out
+}
+
+/// `normalizeTags`: trimmed, no empty ones, each once.
+fn normalize_tags<'a>(tags: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && !out.iter().any(|t| t == tag) {
+            out.push(tag.to_string());
+        }
+    }
+    out
+}
+
+/// A request's tags and those of the folders it is in (`getEffectiveTags`).
+fn effective_tags(
+    collection: &Collection,
+    path: &Path,
+    own: &[String],
+    folders: &mut HashMap<PathBuf, Vec<String>>,
+) -> Vec<String> {
+    let mut tags = normalize_tags(own);
+    for dir in folders_of(&collection.root, path).iter().rev() {
+        let folder_tags = folders.entry(dir.clone()).or_insert_with(|| {
+            let file = dir.join(collection.format.folder_file());
+            File::<Folder>::open(collection.format, &file)
+                .map(|f| normalize_tags(&f.value.tags))
+                .unwrap_or_default()
+        });
+        for tag in folder_tags.iter() {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags
+}
+
+/// `isRequestTagsIncluded`.
+fn tags_included(tags: &[String], include: &[String], exclude: &[String]) -> bool {
+    let included = include.is_empty() || tags.iter().any(|t| include.contains(t));
+    let excluded = tags.iter().any(|t| exclude.contains(t));
+    included && !excluded
+}
+
+/// A request `--tests-only` runs: with an enabled assertion, or a
+/// `test(` in its tests or scripts.
+fn has_tests(request: &Request) -> bool {
+    request.assertions.iter().any(|a| a.enabled)
+        || [&request.tests, &request.script_req, &request.script_res]
+            .into_iter()
+            .any(|s| has_executable_test(s))
+}
+
+/// Bruno's `hasExecutableTestInScript`: a `test(` that is not a method
+/// call, once comments and strings are out (the same regular
+/// expressions, one after the other).
+pub fn has_executable_test(script: &str) -> bool {
+    let line_end = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+    // `//.*$` (multiline): to the end of the line.
+    let mut text = String::with_capacity(script.len());
+    let mut rest = script;
+    while let Some(at) = rest.find("//") {
+        text.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let end = after.find(line_end).unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    text.push_str(rest);
+    // `/\*[\s\S]*?\*/`.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("/*") {
+        match rest[at + 2..].find("*/") {
+            Some(close) => {
+                out.push_str(&rest[..at]);
+                rest = &rest[at + 2 + close + 2..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    // `"(?:[^"\\]|\\.)*"` and the same for `'` and `` ` ``.
+    for quote in ['"', '\'', '`'] {
+        let chars: Vec<char> = out.chars().collect();
+        let mut next = String::with_capacity(out.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == quote {
+                let mut j = i + 1;
+                let close = loop {
+                    match chars.get(j) {
+                        None => break None,
+                        Some(c) if *c == quote => break Some(j),
+                        Some('\\') => match chars.get(j + 1) {
+                            Some(c) if !line_end(*c) => j += 2,
+                            _ => break None,
+                        },
+                        Some(_) => j += 1,
+                    }
+                };
+                if let Some(j) = close {
+                    next.push(quote);
+                    next.push(quote);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            next.push(chars[i]);
+            i += 1;
+        }
+        out = next;
+    }
+    let mut from = 0;
+    while let Some(at) = out[from..].find("test").map(|a| a + from) {
+        let call = out[at + 4..].trim_start().starts_with('(');
+        if call && !out[..at].ends_with('.') {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// The files of `plan` that do not read, and why: Bruno reports them as
@@ -394,67 +563,95 @@ fn iterations(plan: &Plan) -> Result<Vec<serde_json::Map<String, serde_json::Val
     }
 }
 
-/// Runs `plan`; `out` gets the output's lines.
-pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Report, String> {
-    let started = Instant::now();
-    let collection = Collection::load(&plan.collection)
-        .ok_or_else(|| format!("{} is not an HTTP collection", plan.collection.display()))?;
-    let rows = iterations(plan)?;
-    let flow = exec::script_flow(&collection.root, collection.format);
-    let list = requests(&collection, plan);
-    let broken = unreadable(&collection, plan);
-    let total = rows.len();
-    let many = total > 1 || plan.data_file.is_some();
-    let mut report = Report {
-        iterations: total,
-        collection: collection.root.clone(),
-        environment: plan.environment.clone(),
-        ..Report::default()
-    };
-    if let Some(env) = &plan.environment {
-        out(&format!("Environment: {env}"));
+/// What the iterations of a run share (those run in parallel too).
+struct Runner<'a> {
+    plan: &'a Plan,
+    shared: &'a Shared<'a>,
+    collection: &'a Collection,
+    flow: exec::Flow,
+    list: &'a [(PathBuf, String)],
+    broken: &'a [(PathBuf, String)],
+    total: usize,
+    many: bool,
+    /// What halted the run (bail, stopExecution): the first one.
+    halt: Mutex<Option<SkipReason>>,
+    /// The next place in Bruno's `results`.
+    order: AtomicUsize,
+}
+
+/// An iteration's requests, and whether it stopped before the end.
+struct Outcome {
+    requests: Vec<RequestReport>,
+    stopped: bool,
+}
+
+impl Runner<'_> {
+    fn halted(&self) -> Option<SkipReason> {
+        self.halt.lock().ok().and_then(|h| *h)
     }
-    if let Some(file) = &plan.data_file {
-        out(&format!(
-            "Data file: {} ({total} iterations)",
-            file.display()
-        ));
-    }
-    out(&message("testSuiteStarted", &[("name", &collection.name)]));
-    // What ends the run: the user, stopExecution, bail.
-    let mut halted: Option<SkipReason> = None;
-    for (index, data) in rows.into_iter().enumerate() {
-        if halted.is_some() || shared.cancel.is_cancelled() {
-            if halted == Some(SkipReason::Bail) {
-                // Bruno lists the iterations bail did not get to.
-                for item in &list {
-                    report.requests.push(RequestReport::placeholder(
-                        collection.format,
-                        item,
-                        index,
-                        SkipReason::Bail,
-                    ));
-                }
-                continue;
-            }
-            break;
+
+    fn halt(&self, reason: SkipReason) {
+        if let Ok(mut h) = self.halt.lock() {
+            h.get_or_insert(reason);
         }
+    }
+
+    fn push(&self, requests: &mut Vec<RequestReport>, mut r: RequestReport) {
+        r.order = self.order.fetch_add(1, Ordering::SeqCst);
+        requests.push(r);
+    }
+
+    /// Placeholders for the requests an iteration will not get to.
+    fn skip(
+        &self,
+        requests: &mut Vec<RequestReport>,
+        rest: &[(PathBuf, String)],
+        iteration: usize,
+        reason: SkipReason,
+    ) {
+        for item in rest {
+            let r = RequestReport::placeholder(self.collection.format, item, iteration, reason);
+            self.push(requests, r);
+        }
+    }
+
+    /// Runs iteration `index`; `cancel` stops its request in flight.
+    fn iteration(
+        &self,
+        index: usize,
+        data: serde_json::Map<String, serde_json::Value>,
+        cancel: &CancelToken,
+        out: &mut dyn FnMut(&str),
+    ) -> Outcome {
+        let (plan, shared, collection, list) = (self.plan, self.shared, self.collection, self.list);
+        let mut requests = Vec::new();
+        let mut stopped = false;
         let iteration_name = format!("Iteration {}", index + 1);
-        if many {
+        if self.many {
             out("");
             out(&format!("{iteration_name}{}", describe(&data)));
             out(&message("testSuiteStarted", &[("name", &iteration_name)]));
         }
-        let iteration = Mutex::new(Iteration { index, total, data });
+        let iteration = Mutex::new(Iteration {
+            index,
+            total: self.total,
+            data,
+        });
         let mut suites = Suites {
             open: Vec::new(),
-            collection: &collection,
+            collection,
         };
         let mut i = 0;
         let mut jumps = 0;
         while i < list.len() {
             if shared.cancel.is_cancelled() {
-                report.stopped = true;
+                stopped = true;
+                break;
+            }
+            // Another iteration halted the run (in parallel).
+            if let Some(reason) = self.halted() {
+                self.skip(&mut requests, &list[i..], index, reason);
+                stopped = true;
                 break;
             }
             let (path, name) = &list[i];
@@ -469,16 +666,11 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
                     test(out, name, &location, Some(&error), None);
                     let mut r = RequestReport::new(path, name, index);
                     r.error = Some(error);
-                    report.requests.push(r);
+                    self.push(&mut requests, r);
                     if plan.bail {
-                        halted = Some(SkipReason::Bail);
-                        push_skipped(
-                            &mut report,
-                            collection.format,
-                            &list[i + 1..],
-                            index,
-                            SkipReason::Bail,
-                        );
+                        self.halt(SkipReason::Bail);
+                        self.skip(&mut requests, &list[i + 1..], index, SkipReason::Bail);
+                        stopped = true;
                         break;
                     }
                     i += 1;
@@ -486,19 +678,19 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
                 }
             };
             let ctx = Context::load(
-                &collection,
+                collection,
                 path,
                 plan.environment.as_deref(),
                 shared.secrets,
             );
             let setup = Setup {
-                collection: &collection,
+                collection,
                 environment: plan.environment.as_deref(),
-                flow,
+                flow: self.flow,
                 options: shared.options.clone(),
                 jar: shared.jar,
                 session: shared.session,
-                cancel: shared.cancel,
+                cancel,
                 open_url: shared.open_url,
                 runner: true,
                 iteration: Some(&iteration),
@@ -509,35 +701,28 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
             write(out, &request, name, &location, &execution);
             let r = request_report(path, name, index, &request, execution, duration);
             let (next, stop, failed) = (r.next.clone(), r.stop, !r.skipped && !r.passed);
-            report.requests.push(r);
+            self.push(&mut requests, r);
             if shared.cancel.is_cancelled() {
-                report.stopped = true;
+                stopped = true;
                 break;
             }
             if stop {
                 out("Stopped by bru.runner.stopExecution()");
-                report.stopped = true;
-                halted = Some(SkipReason::StopExecution);
-                push_skipped(
-                    &mut report,
-                    collection.format,
+                self.halt(SkipReason::StopExecution);
+                self.skip(
+                    &mut requests,
                     &list[i + 1..],
                     index,
                     SkipReason::StopExecution,
                 );
+                stopped = true;
                 break;
             }
             if plan.bail && failed {
                 out("Stopped at the first failure (bail)");
-                report.stopped = true;
-                halted = Some(SkipReason::Bail);
-                push_skipped(
-                    &mut report,
-                    collection.format,
-                    &list[i + 1..],
-                    index,
-                    SkipReason::Bail,
-                );
+                self.halt(SkipReason::Bail);
+                self.skip(&mut requests, &list[i + 1..], index, SkipReason::Bail);
+                stopped = true;
                 break;
             }
             i = match &next {
@@ -546,7 +731,7 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
                     jumps += 1;
                     if jumps > 10_000 {
                         out("setNextRequest: too many jumps, possible infinite loop");
-                        report.stopped = true;
+                        stopped = true;
                         break;
                     }
                     match list.iter().position(|(_, n)| n == next) {
@@ -569,7 +754,7 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
             }
         }
         // Files that do not read: skipped, at the end of each iteration.
-        for (path, error) in &broken {
+        for (path, error) in self.broken {
             suites.enter(out, path);
             let name = path
                 .file_name()
@@ -589,15 +774,158 @@ pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Re
             r.passed = true;
             r.skip_reason = Some(SkipReason::Unreadable);
             r.error = Some(error.clone());
-            report.requests.push(r);
+            self.push(&mut requests, r);
         }
         suites.close(out);
-        if many {
+        if self.many {
             out(&message("testSuiteFinished", &[("name", &iteration_name)]));
         }
-        if report.stopped && halted.is_none() {
-            break;
+        Outcome { requests, stopped }
+    }
+
+    /// The iterations one after the other: after one halted by bail,
+    /// the others' requests are listed as skipped; after
+    /// stopExecution, the run ends.
+    fn sequential(
+        &self,
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        report: &mut Report,
+        out: &mut dyn FnMut(&str),
+    ) {
+        for (index, data) in rows.into_iter().enumerate() {
+            match self.halted() {
+                Some(SkipReason::Bail) => {
+                    // Bruno lists the iterations bail did not get to.
+                    self.skip(&mut report.requests, self.list, index, SkipReason::Bail);
+                    continue;
+                }
+                Some(_) => break,
+                None => {}
+            }
+            if self.shared.cancel.is_cancelled() {
+                report.stopped = true;
+                break;
+            }
+            let outcome = self.iteration(index, data, self.shared.cancel, out);
+            report.requests.extend(outcome.requests);
+            if outcome.stopped {
+                report.stopped = true;
+                if self.halted().is_none() {
+                    break;
+                }
+            }
         }
+    }
+
+    /// The iterations at the same time (`--parallel`), [`PARALLEL`] at
+    /// most: each one's lines come out when it ends; a halt (bail,
+    /// stopExecution) stops the others' requests in flight, and they
+    /// list the rest as skipped.
+    fn parallel(
+        &self,
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        report: &mut Report,
+        out: &mut dyn FnMut(&str),
+    ) {
+        out(&format!(
+            "Executing {} iterations in parallel{}",
+            rows.len(),
+            if self.plan.bail {
+                " (bail: the first failure halts the whole run)"
+            } else {
+                ""
+            }
+        ));
+        let workers = rows.len().min(PARALLEL);
+        let tokens: Vec<CancelToken> = (0..workers).map(|_| CancelToken::new()).collect();
+        let next = AtomicUsize::new(0);
+        let mut outcomes: Vec<Option<Outcome>> = (0..rows.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>, Outcome)>();
+            for token in &tokens {
+                let (tx, next, rows) = (tx.clone(), &next, &rows);
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(data) = rows.get(index) else {
+                        break;
+                    };
+                    let mut lines = Vec::new();
+                    let outcome = self.iteration(index, data.clone(), token, &mut |line| {
+                        lines.push(line.to_string());
+                    });
+                    if tx.send((index, lines, outcome)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok((index, lines, outcome)) => {
+                        for line in &lines {
+                            out(line);
+                        }
+                        outcomes[index] = Some(outcome);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if self.shared.cancel.is_cancelled() || self.halted().is_some() {
+                    for token in &tokens {
+                        token.cancel();
+                    }
+                }
+            }
+        });
+        for outcome in outcomes.into_iter().flatten() {
+            report.stopped |= outcome.stopped;
+            report.requests.extend(outcome.requests);
+        }
+    }
+}
+
+/// Runs `plan`; `out` gets the output's lines.
+pub fn run(plan: &Plan, shared: &Shared, out: &mut dyn FnMut(&str)) -> Result<Report, String> {
+    let started = Instant::now();
+    let collection = Collection::load(&plan.collection)
+        .ok_or_else(|| format!("{} is not an HTTP collection", plan.collection.display()))?;
+    let rows = iterations(plan)?;
+    let list = requests(&collection, plan);
+    let broken = unreadable(&collection, plan);
+    let total = rows.len();
+    let mut report = Report {
+        iterations: total,
+        collection: collection.root.clone(),
+        environment: plan.environment.clone(),
+        options: plan.reporter.clone(),
+        ..Report::default()
+    };
+    if let Some(env) = &plan.environment {
+        out(&format!("Environment: {env}"));
+    }
+    if let Some(file) = &plan.data_file {
+        out(&format!(
+            "Data file: {} ({total} iterations)",
+            file.display()
+        ));
+    }
+    let runner = Runner {
+        plan,
+        shared,
+        collection: &collection,
+        flow: exec::script_flow(&collection.root, collection.format),
+        list: &list,
+        broken: &broken,
+        total,
+        many: total > 1 || plan.data_file.is_some(),
+        halt: Mutex::new(None),
+        order: AtomicUsize::new(0),
+    };
+    out(&message("testSuiteStarted", &[("name", &collection.name)]));
+    if plan.parallel && total > 1 {
+        runner.parallel(rows, &mut report, out);
+    } else {
+        runner.sequential(rows, &mut report, out);
     }
     out(&message("testSuiteFinished", &[("name", &collection.name)]));
     report.duration = started.elapsed();
@@ -616,21 +944,6 @@ fn describe(data: &serde_json::Map<String, serde_json::Value>) -> String {
         .map(|(k, v)| format!("{k}={}", exec::var_text(v)))
         .collect();
     format!(" — {}", values.join(", "))
-}
-
-/// The requests the run will not get to in this iteration.
-fn push_skipped(
-    report: &mut Report,
-    format: Format,
-    rest: &[(PathBuf, String)],
-    iteration: usize,
-    reason: SkipReason,
-) {
-    for item in rest {
-        report
-            .requests
-            .push(RequestReport::placeholder(format, item, iteration, reason));
-    }
 }
 
 fn request_report(
@@ -692,6 +1005,7 @@ fn request_report(
         exchange,
         next: e.next,
         stop: e.stop,
+        order: 0,
     }
 }
 
@@ -816,6 +1130,58 @@ mod tests {
     use crate::model::*;
     use crate::ops;
     use crate::testing::TestServer;
+
+    #[test]
+    fn tests_only_finds_tests_as_bruno_does() {
+        for (script, has) in [
+            ("test('a', () => {})", true),
+            ("  test ('a', fn)", true),
+            ("x.test('a')", false),
+            ("// test('a')", false),
+            ("/* test('a') */", false),
+            ("/* test('a')", true),
+            (
+                "const s = \"test()\"; const t = 'test('; const u = `test()`;",
+                false,
+            ),
+            ("const a = \"// x\"; test('b', f)", false),
+            ("contest(1)", true),
+            ("testing()", false),
+            ("", false),
+        ] {
+            assert_eq!(has_executable_test(script), has, "{script}");
+        }
+        assert!(tags_included(&["a".into()], &[], &[]));
+        assert!(tags_included(&["a".into()], &["a".into(), "b".into()], &[]));
+        assert!(!tags_included(&[], &["a".into()], &[]));
+        assert!(!tags_included(
+            &["a".into(), "c".into()],
+            &[],
+            &["c".into()]
+        ));
+        assert_eq!(
+            normalize_tags(&[" a ".to_string(), "".into(), "a".into(), "b".into()]),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn folder_tags_are_read_and_written() {
+        for format in [Format::Bru, Format::Yaml] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(format.folder_file());
+            let folder = Folder {
+                name: "F".into(),
+                seq: Some(2),
+                tags: vec!["smoke".into(), "api".into()],
+                ..Folder::default()
+            };
+            File::new(format, folder.clone()).save(&file).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("smoke"), "{format:?}: {text}");
+            assert_eq!(File::<Folder>::open(format, &file).unwrap().value, folder);
+        }
+    }
 
     fn assertion(expression: &str, value: &str) -> Assertion {
         Assertion {

@@ -357,6 +357,11 @@ mod tests {
                 data_file: None,
                 iterations: 0,
                 reports: Default::default(),
+                parallel: false,
+                tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                tests_only: false,
+                report_options: Default::default(),
             },
         );
         let mut m = RunManager::new();

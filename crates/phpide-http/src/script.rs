@@ -56,6 +56,20 @@ pub struct Check {
     /// Where a `test()` was: in a pre-request or post-response script, or
     /// in the tests (Bruno reports the three apart).
     pub stage: Stage,
+    /// A failed `test()`'s details, as Bruno's developer sandbox records
+    /// them.
+    pub failure: Option<Failure>,
+}
+
+/// What a failed `test()` threw: Chai's `actual` and `expected` (when it
+/// was an assertion that has them), the stack (QuickJS's, under the
+/// error's name and message as Node writes it) and the error's name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Failure {
+    pub actual: Option<Value>,
+    pub expected: Option<Value>,
+    pub stack: Option<String>,
+    pub name: String,
 }
 
 /// The scripts a `test()` ran in.
@@ -280,6 +294,15 @@ fn checks(value: &Value, name: impl Fn(&Value) -> String) -> Vec<Check> {
                 Some("script") => Stage::PostResponse,
                 _ => Stage::Tests,
             },
+            failure: c
+                .get("errorName")
+                .and_then(Value::as_str)
+                .map(|name| Failure {
+                    actual: c.get("actual").cloned(),
+                    expected: c.get("expected").cloned(),
+                    stack: c.get("stack").and_then(Value::as_str).map(str::to_string),
+                    name: name.to_string(),
+                }),
         })
         .collect()
 }
@@ -493,21 +516,34 @@ mod tests {
             .iter()
             .map(|t| (t.name.as_str(), t.passed))
             .collect();
+        // In the order they settle, as Bruno's `async` test(): what throws
+        // at once first.
         assert_eq!(
             tests,
             vec![
+                ("fails", false),
                 ("status is 201", true),
                 ("has the id", true),
-                ("fails", false),
                 ("async", true)
             ],
             "{:#?}",
             out.tests
         );
         assert_eq!(
-            out.tests[2].error.as_deref(),
+            out.tests[0].error.as_deref(),
             Some("status: expected 201 to equal 200")
         );
+        // Chai's actual and expected, for the developer sandbox's report.
+        let failure = out.tests[0].failure.as_ref().unwrap();
+        assert_eq!(
+            (&failure.actual, &failure.expected, failure.name.as_str()),
+            (&Some(json!(201)), &Some(json!(200)), "AssertionError")
+        );
+        assert!(failure
+            .stack
+            .as_deref()
+            .is_some_and(|s| s.starts_with("AssertionError: status: expected 201")));
+        assert_eq!(out.tests[1].failure, None);
     }
 
     #[test]

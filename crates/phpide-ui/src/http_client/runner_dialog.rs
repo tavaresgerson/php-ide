@@ -1,7 +1,9 @@
 //! The Runner (L-30): a collection or folder run with its environment,
 //! delay and bail, a CSV or JSON data file (an iteration per row) or a
-//! number of iterations, and the reports to write (JUnit XML, HTML, JSON)
-//! — as Bruno's Runner and `bru run` take them. It runs once (a temporary
+//! number of iterations (in parallel or not), the requests by tags or with
+//! tests, and the reports to write (JUnit XML, HTML, JSON: with or without
+//! headers and bodies, with the failed tests' details) — as Bruno's
+//! Runner and `bru run` take them. It runs once (a temporary
 //! run configuration) or is saved as a run configuration; and the last
 //! run of a configuration exports its reports from the Run tool window.
 
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use phpide_http::report::Kind;
 use phpide_icons::IconId;
-use phpide_run::{HttpReports, RunKind};
+use phpide_run::{HttpReportOptions, HttpReports, RunKind};
 
 use super::dialogs::Picker;
 use super::request_view::{field, name, tick};
@@ -30,8 +32,16 @@ pub(crate) struct RunnerDialog {
     pub bail: bool,
     pub data_file: String,
     pub iterations: String,
+    pub parallel: bool,
+    pub tags: String,
+    pub exclude_tags: String,
+    pub tests_only: bool,
     /// JUnit, HTML, JSON.
     pub reports: [String; 3],
+    /// Bruno's `--reporter-skip-*` (the headers as `a, b`) and the
+    /// failed tests' details.
+    pub report_options: HttpReportOptions,
+    pub skip_headers: String,
     picker: Picker,
     /// What the file chooser is for: 0 the data file, 1–3 a report.
     picking: usize,
@@ -63,7 +73,13 @@ pub(crate) fn open(app: &mut PhpIdeApp, path: &Path) {
         bail: false,
         data_file: String::new(),
         iterations: String::new(),
+        parallel: false,
+        tags: String::new(),
+        exclude_tags: String::new(),
+        tests_only: false,
         reports: Default::default(),
+        report_options: HttpReportOptions::default(),
+        skip_headers: String::new(),
         picker: Picker::default(),
         picking: 0,
         error: None,
@@ -110,6 +126,11 @@ impl RunnerDialog {
             data_file: data,
             iterations,
             reports,
+            parallel,
+            tags,
+            exclude_tags,
+            tests_only,
+            report_options,
             ..
         } = &mut config.kind
         {
@@ -125,6 +146,18 @@ impl RunnerDialog {
                 junit: path(&self.reports[0]),
                 html: path(&self.reports[1]),
                 json: path(&self.reports[2]),
+            };
+            *parallel = self.parallel;
+            *tags = crate::run_configs::split_list(&self.tags);
+            *exclude_tags = crate::run_configs::split_list(&self.exclude_tags);
+            *tests_only = self.tests_only;
+            *report_options = HttpReportOptions {
+                skip_headers: if self.report_options.skip_all_headers {
+                    Vec::new()
+                } else {
+                    crate::run_configs::split_list(&self.skip_headers)
+                },
+                ..self.report_options.clone()
             };
         }
         if self.data_file.trim().is_empty() && count > 1 {
@@ -220,6 +253,36 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                             .show(ui);
                     });
                 }
+                field(ui, "", |ui| {
+                    tick(ui, &mut dialog.parallel, "Run the iterations in parallel");
+                });
+                ui.add_space(space::S3);
+                // Which requests: by tags (theirs or their folders'), or
+                // those with tests.
+                for (label, value, hint) in [
+                    (
+                        "Tags",
+                        &mut dialog.tags,
+                        "smoke, api: requests with one of them",
+                    ),
+                    ("Exclude tags", &mut dialog.exclude_tags, "slow"),
+                ] {
+                    field(ui, label, |ui| {
+                        TextInput::new(value)
+                            .label(label)
+                            .hint(hint)
+                            .id_salt(("http-runner", label))
+                            .width(300.0)
+                            .show(ui);
+                    });
+                }
+                field(ui, "", |ui| {
+                    tick(
+                        ui,
+                        &mut dialog.tests_only,
+                        "Only requests with tests or assertions",
+                    );
+                });
                 ui.add_space(space::S3);
                 for (k, kind) in [Kind::Junit, Kind::Html, Kind::Json]
                     .into_iter()
@@ -237,6 +300,42 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                         browse = Some(k + 1);
                     }
                 }
+                let options = &mut dialog.report_options;
+                field(ui, "", |ui| {
+                    tick(ui, &mut options.skip_all_headers, "Reports without headers");
+                });
+                if !options.skip_all_headers {
+                    field(ui, "Headers left out", |ui| {
+                        TextInput::new(&mut dialog.skip_headers)
+                            .label("Headers left out")
+                            .hint("Authorization, Cookie")
+                            .id_salt("http-runner-skip-headers")
+                            .width(300.0)
+                            .show(ui);
+                    });
+                }
+                let options = &mut dialog.report_options;
+                field(ui, "", |ui| {
+                    tick(
+                        ui,
+                        &mut options.skip_request_body,
+                        "Reports without request bodies",
+                    );
+                });
+                field(ui, "", |ui| {
+                    tick(
+                        ui,
+                        &mut options.skip_response_body,
+                        "Reports without response bodies",
+                    );
+                });
+                field(ui, "", |ui| {
+                    tick(
+                        ui,
+                        &mut options.failure_details,
+                        "Failed tests with actual, expected and stack (as --sandbox developer)",
+                    );
+                });
                 if let Some(error) = &dialog.error {
                     let p = crate::design::current(ui.ctx()).palette;
                     ui.add_space(space::S3);

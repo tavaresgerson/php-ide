@@ -3,7 +3,10 @@
 //! summary), JUnit XML (`--reporter-junit`: a suite per request, a test
 //! case per assertion and test) and HTML (`--reporter-html`: Bruno's run
 //! dashboard, `report_template.html`, from Bruno 4.4 — MIT — with the
-//! results in it).
+//! results in it). What they leave out (`--reporter-skip-all-headers`,
+//! `--reporter-skip-headers`, `--reporter-skip-request-body`,
+//! `--reporter-skip-response-body`) and the failed tests' details of
+//! `--sandbox developer` ([`ReportOptions`]).
 
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
@@ -15,6 +18,76 @@ use crate::runner::{Report, RequestReport, SkipReason};
 use crate::script::{Check, Stage};
 
 const HTML_TEMPLATE: &str = include_str!("report_template.html");
+
+/// What the reports leave out and add.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReportOptions {
+    /// `--reporter-skip-all-headers`.
+    pub skip_all_headers: bool,
+    /// `--reporter-skip-headers`: these, whatever their case.
+    pub skip_headers: Vec<String>,
+    /// `--reporter-skip-request-body` (`--reporter-skip-body`: both).
+    pub skip_request_body: bool,
+    /// `--reporter-skip-response-body`.
+    pub skip_response_body: bool,
+    /// A failed test's `actual`, `expected`, `stack` and `errorName`, as
+    /// Bruno's developer sandbox (`--sandbox developer`) reports them.
+    pub failure_details: bool,
+}
+
+impl ReportOptions {
+    fn skips(&self) -> bool {
+        self.skip_all_headers
+            || !self.skip_headers.is_empty()
+            || self.skip_request_body
+            || self.skip_response_body
+    }
+}
+
+/// `sanitizeResultsForReporter`, on one result.
+fn sanitize(v: &mut Value, o: &ReportOptions) {
+    if o.skip_all_headers {
+        v["request"]["headers"] = json!({});
+        v["response"]["headers"] = json!({});
+    }
+    if !o.skip_headers.is_empty() {
+        for side in ["request", "response"] {
+            if let Some(Value::Object(headers)) = v[side].get_mut("headers") {
+                headers.retain(|name, _| {
+                    !o.skip_headers
+                        .iter()
+                        .any(|skip| skip.to_lowercase() == name.to_lowercase())
+                });
+            }
+        }
+    }
+    for (side, skip) in [
+        ("request", o.skip_request_body),
+        ("response", o.skip_response_body),
+    ] {
+        if let Some(part) = v[side].as_object_mut().filter(|_| skip) {
+            part.shift_remove("data");
+        }
+    }
+}
+
+/// Whether Bruno's run cleaned `r` for the reports: it cleans the
+/// results so far after each request it sends, so what comes after the
+/// last one (the requests bail or stopExecution skipped, the files that
+/// do not read, in the last iteration) stays as it was.
+fn sanitized(report: &Report, r: &RequestReport) -> bool {
+    let sent = |x: &&RequestReport| {
+        !matches!(
+            x.skip_reason,
+            Some(SkipReason::Bail | SkipReason::StopExecution | SkipReason::Unreadable)
+        )
+    };
+    report
+        .requests
+        .iter()
+        .filter(sent)
+        .any(|x| x.order >= r.order)
+}
 
 /// The report kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,21 +192,31 @@ fn body_value(body: &[u8]) -> Value {
     serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.into_owned()))
 }
 
-fn check_json(c: &Check) -> Value {
+fn check_json(c: &Check, details: bool) -> Value {
     let mut v = json!({"description": c.name, "status": if c.passed { "pass" } else { "fail" }});
     if !c.passed {
         v["error"] = Value::String(c.error.clone().unwrap_or_default());
+        if let Some(f) = c.failure.as_ref().filter(|_| details) {
+            if let Some(actual) = &f.actual {
+                v["actual"] = actual.clone();
+            }
+            if let Some(expected) = &f.expected {
+                v["expected"] = expected.clone();
+            }
+            v["stack"] = json!(f.stack);
+            v["errorName"] = json!(f.name);
+        }
     }
     v["uid"] = Value::String(uid());
     v
 }
 
-fn tests_of(r: &RequestReport, stage: Stage) -> Vec<Value> {
+fn tests_of(r: &RequestReport, stage: Stage, details: bool) -> Vec<Value> {
     let mut list: Vec<Value> = r
         .tests
         .iter()
         .filter(|c| c.stage == stage)
-        .map(check_json)
+        .map(|c| check_json(c, details))
         .collect();
     // A script that failed, as Bruno lists it.
     let (prefix, description) = match stage {
@@ -192,8 +275,17 @@ fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
 
-/// One request's result, as `bru run` writes it.
+/// One request's result, as `bru run` writes it (with what the report
+/// leaves out, left out).
 pub fn result(report: &Report, r: &RequestReport) -> Value {
+    let mut v = raw_result(report, r);
+    if report.options.skips() && sanitized(report, r) {
+        sanitize(&mut v, &report.options);
+    }
+    v
+}
+
+fn raw_result(report: &Report, r: &RequestReport) -> Value {
     let rel = relative(report, &r.path);
     let suitename = strip_extension(&r.path.to_string_lossy());
     let format = Format::detect(&report.collection).unwrap_or(Format::Bru);
@@ -300,17 +392,18 @@ pub fn result(report: &Report, r: &RequestReport) -> Value {
         out.insert("status".into(), json!("error"));
     }
     out.insert("assertionResults".into(), Value::Array(assertions_of(r)));
+    let details = report.options.failure_details;
     out.insert(
         "testResults".into(),
-        Value::Array(tests_of(r, Stage::Tests)),
+        Value::Array(tests_of(r, Stage::Tests, details)),
     );
     out.insert(
         "preRequestTestResults".into(),
-        Value::Array(tests_of(r, Stage::PreRequest)),
+        Value::Array(tests_of(r, Stage::PreRequest, details)),
     );
     out.insert(
         "postResponseTestResults".into(),
-        Value::Array(tests_of(r, Stage::PostResponse)),
+        Value::Array(tests_of(r, Stage::PostResponse, details)),
     );
     if let Some(next) = &r.next {
         out.insert("nextRequestName".into(), json!(next));
@@ -510,12 +603,12 @@ fn hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-/// `--reporter-junit`: every iteration's results, a suite each.
+/// `--reporter-junit`: every iteration's results, a suite each, in the
+/// order they ended (with parallel iterations, mixed).
 pub fn junit(report: &Report) -> String {
-    let results: Vec<Value> = iterations(report)
-        .into_iter()
-        .flat_map(|i| i["results"].as_array().cloned().unwrap_or_default())
-        .collect();
+    let mut requests: Vec<&RequestReport> = report.requests.iter().collect();
+    requests.sort_by_key(|r| r.order);
+    let results: Vec<Value> = requests.into_iter().map(|r| result(report, r)).collect();
     let host = hostname();
     let stamp = timestamp();
     let mut out = String::from("<?xml version=\"1.0\"?>\n");

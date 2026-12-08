@@ -119,7 +119,42 @@ pub enum RunKind {
         /// The reports written when the run ends, in Bruno's formats.
         #[serde(default)]
         reports: HttpReports,
+        /// The iterations at the same time (`bru run --parallel`).
+        #[serde(default)]
+        parallel: bool,
+        /// Only the requests with one of these tags, their own or a
+        /// folder's (`--tags`); empty = all.
+        #[serde(default)]
+        tags: Vec<String>,
+        /// Not the requests with one of these (`--exclude-tags`).
+        #[serde(default)]
+        exclude_tags: Vec<String>,
+        /// Only the requests with a test or an assertion (`--tests-only`).
+        #[serde(default)]
+        tests_only: bool,
+        /// What the reports leave out and add.
+        #[serde(default)]
+        report_options: HttpReportOptions,
     },
+}
+
+/// What an HTTP Collection run's reports leave out (`bru run
+/// --reporter-skip-*`) and add (the failed tests' details of `--sandbox
+/// developer`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpReportOptions {
+    #[serde(default)]
+    pub skip_all_headers: bool,
+    /// These headers, whatever their case.
+    #[serde(default)]
+    pub skip_headers: Vec<String>,
+    #[serde(default)]
+    pub skip_request_body: bool,
+    #[serde(default)]
+    pub skip_response_body: bool,
+    /// `actual`, `expected`, `stack` and `errorName` of a failed test.
+    #[serde(default)]
+    pub failure_details: bool,
 }
 
 /// Where an HTTP Collection run writes its reports (relative to the

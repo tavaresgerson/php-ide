@@ -5,8 +5,10 @@
 //! preferences, a collection opened from outside the project (and
 //! remembered for it), a request dragged to a collection of the other
 //! format (asked, then converted); the Runner with a CSV data file and a
-//! JUnit report, the iterations in the test tree, each check's duration,
-//! and the reports exported from the Run tool window.
+//! JUnit report, the iterations in parallel, requests by tags and reports
+//! without what Bruno leaves out (`bru run`'s options), the iterations in
+//! the test tree, each check's duration, and the reports exported from
+//! the Run tool window.
 
 use std::path::{Path, PathBuf};
 
@@ -314,6 +316,13 @@ fn gate_http_runner_data_files_and_reports() {
     no_unnamed_controls(&h, "the Runner");
     fill(&mut h, "Data file", "users.csv");
     fill(&mut h, "JUnit XML report", "reports/junit.xml");
+    // `bru run`'s options: --parallel, --exclude-tags, and what the
+    // reports leave out.
+    click(&mut h, "Run the iterations in parallel");
+    fill(&mut h, "Exclude tags", "slow");
+    fill(&mut h, "Headers left out", "Content-Type");
+    click(&mut h, "Reports without response bodies");
+    no_unnamed_controls(&h, "the Runner's options");
     // The report's folder must exist, as in Bruno.
     std::fs::create_dir_all(project.join("reports")).unwrap();
     button(&mut h, "Run");
@@ -328,8 +337,17 @@ fn gate_http_runner_data_files_and_reports() {
     let config = session.config.clone();
     match &config.kind {
         RunKind::HttpCollection {
-            data_file, reports, ..
+            data_file,
+            reports,
+            parallel,
+            exclude_tags,
+            report_options,
+            ..
         } => {
+            assert!(parallel);
+            assert_eq!(exclude_tags, &["slow"]);
+            assert_eq!(report_options.skip_headers, ["Content-Type"]);
+            assert!(report_options.skip_response_body);
             assert_eq!(data_file.as_deref(), Some(Path::new("users.csv")));
             assert_eq!(
                 reports.junit.as_deref(),
@@ -339,6 +357,10 @@ fn gate_http_runner_data_files_and_reports() {
         other => panic!("{other:?}"),
     }
     assert!(output.contains("Iteration 2 — user=bob"), "{output}");
+    assert!(
+        output.contains("Executing 2 iterations in parallel"),
+        "{output}"
+    );
     assert!(output.contains("Wrote the JUnit XML report"), "{output}");
     let junit = std::fs::read_to_string(project.join("reports/junit.xml")).unwrap();
     assert_eq!(junit.matches("<testsuite ").count(), 2, "{junit}");
@@ -395,6 +417,13 @@ fn gate_http_runner_data_files_and_reports() {
         serde_json::from_str(&std::fs::read_to_string(project.join("run.json")).unwrap()).unwrap();
     assert_eq!(json.as_array().unwrap().len(), 2);
     assert_eq!(json[1]["summary"]["passedAssertions"], 1);
+    // Without the response's body nor its Content-Type, as asked.
+    let response = &json[1]["results"][0]["response"];
+    assert!(response.get("data").is_none(), "{response}");
+    assert!(
+        response["headers"].get("content-type").is_none(),
+        "{response}"
+    );
     assert_eq!(
         json[1]["results"][0]["path"], "Users/Find.yml",
         "{}",
