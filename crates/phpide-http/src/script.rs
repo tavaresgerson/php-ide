@@ -276,7 +276,6 @@ fn natives<'js>(
     ctx: &Ctx<'js>,
     sandbox: Sandbox,
     tx: mpsc::Sender<Call>,
-    deadline: Instant,
 ) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
     let sb = Arc::new(sandbox);
@@ -578,7 +577,6 @@ fn natives<'js>(
             },
         )?,
     )?;
-    let _ = deadline;
     Ok(o)
 }
 
@@ -711,7 +709,7 @@ fn engine(
         })
         .map_err(fail)?;
         globals.set("__sleep", sleep).map_err(fail)?;
-        let native = natives(&ctx, sandbox, tx, deadline).map_err(fail)?;
+        let native = natives(&ctx, sandbox, tx).map_err(fail)?;
         globals.set("__native", native).map_err(fail)?;
         for (name, source) in [
             ("ide:script_prelude.js", PRELUDE),

@@ -627,6 +627,7 @@
   // -------------------------------------------------------------------------
   // path (POSIX)
 
+  const windows = () => __in.platform === "win32";
   function normalizeArray(parts, absolute) {
     const out = [];
     for (const p of parts) {
@@ -657,16 +658,20 @@
     },
     resolve(...parts) {
       let resolved = "";
-      for (let i = parts.length - 1; i >= -1 && !resolved.startsWith("/"); i--) {
+      for (let i = parts.length - 1; i >= -1 && !path.isAbsolute(resolved); i--) {
         const p = i >= 0 ? parts[i] : process.cwd();
         if (typeof p !== "string") throw new TypeError("The \"path\" argument must be of type string");
         if (!p) continue;
         resolved = p + (resolved ? "/" + resolved : "");
       }
-      const out = normalizeArray(resolved.split("/"), true).join("/");
-      return "/" + out;
+      // A drive (C:) stays in front.
+      const drive = /^[A-Za-z]:/.exec(resolved);
+      const rest = drive ? resolved.slice(2) : resolved;
+      const out = normalizeArray(rest.split(windows() ? /[\\/]/ : "/"), true).join("/");
+      return (drive ? drive[0] : "") + "/" + out;
     },
-    isAbsolute: (p) => String(p).startsWith("/"),
+    // On Windows, C:\x and \\server are absolute too.
+    isAbsolute: (p) => (windows() ? /^(\/|[A-Za-z]:[\\/]|\\\\)/ : /^\//).test(String(p)),
     relative(from, to) {
       const f = path.resolve(from).split("/").filter(Boolean);
       const t = path.resolve(to).split("/").filter(Boolean);
@@ -1901,10 +1906,19 @@
       this.bodyUsed = false;
     }
     get ok() { return this.status >= 200 && this.status < 300; }
+    // A Node stream that also reads as a WHATWG one (getReader).
     get body() {
+      const bytes = this._bytes;
       const r = new Readable({ read() {} });
-      r.push(Buffer.from(this._bytes));
+      r.push(Buffer.from(bytes));
       r.push(null);
+      let given = false;
+      r.getReader = () => ({
+        read: async () => (given ? { done: true, value: undefined } : ((given = true), { done: false, value: Uint8Array.from(bytes) })),
+        releaseLock() {},
+        cancel: async () => {},
+        closed: Promise.resolve(),
+      });
       return r;
     }
     _use() {
