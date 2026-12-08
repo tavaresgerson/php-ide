@@ -772,6 +772,10 @@ CI run.
 - **Done when:** `gate_fe` runs every feature against TypeScript 7 and
   typescript-language-server, ESLint and Biome beside TypeScript, and a
   Prettier project left alone — in the default build.
+- [x] Prettier run from the project (2 and 3), the missing tools and
+      Node.js installed by the IDE, format on type with every formatter,
+      actions on save on every save, in the background (L-41, L-43, L-46;
+      `gate_fe_format`).
 
 #### Not scheduled yet
 

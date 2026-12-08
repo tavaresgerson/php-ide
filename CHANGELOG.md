@@ -32,6 +32,21 @@ All notable changes to PHP IDE. Dates are UTC.
   also lists the servers in use with their logs.
 - A status bar item for the frontend servers of the active file, with
   Restart, each server's log and the settings.
+- Prettier runs from the project's `node_modules` (Prettier 2 and 3, its
+  configuration, plugins, `.prettierignore`) through a Node helper: Reformat
+  Code (file or selection), reformat on save and format on type, for every
+  file type Prettier formats (L-41).
+- Installing what is missing, from the status bar, Settings and Services:
+  typescript-language-server and the vscode servers into the IDE's folder
+  (pinned versions, Update for the newest), the project's tools into its
+  `devDependencies` with its package manager after confirmation, and
+  Node.js (official LTS, SHA-256 checked) when the system has none; with
+  progress, Cancel and the servers restarted after (L-43).
+- Format on type with whoever formats the file (Biome's own on-type
+  formatting, else the statement, block or line as a range: TypeScript 6
+  servers, dprint, Oxfmt, Prettier); actions on save on every save (Save
+  All, before Run/Debug and Git commands, on close) in the background,
+  with progress, Cancel and a configurable timeout (L-46).
 - Services tool window (Alt+8) out of the `experimental` feature: the
   language servers (restart, log), runs (show, stop, rerun), the Xdebug
   listener and debug session (stop), commands of the Run panel (stop),

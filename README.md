@@ -80,11 +80,19 @@ offline through tree-sitter.
   imports updated when a file moves in the Project view.
 - The project's linters and formatter beside the language server, each
   with its own problems and fixes: ESLint, Biome, Oxlint, Oxfmt and dprint
-  start when the project configures and installs them. A project formatted
-  by Prettier is not reformatted by the IDE.
+  start when the project configures and installs them; Prettier runs from
+  the project's `node_modules` (2 or 3, with its configuration, plugins and
+  ignore files) for every file type it formats.
+- What is missing can be installed from the status bar, Settings and
+  Services: the language servers into the IDE's own folder, the project's
+  tools into its `devDependencies` (with its package manager, after you
+  confirm), and Node.js itself (the official LTS build, checked against
+  its SHA-256) when the system has none.
 - Optional actions on save (organize imports, fix what the linters can fix,
-  reformat) and format while typing, in Settings › Languages & Frameworks ›
-  JavaScript and TypeScript.
+  reformat) on every save — Ctrl+S, Save All, before a run or a Git
+  command, on close — in the background with progress and Cancel, and
+  format while typing with whoever formats the project, in Settings ›
+  Languages & Frameworks › JavaScript and TypeScript.
 
 ### Editor and navigation
 

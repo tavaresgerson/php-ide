@@ -132,7 +132,16 @@ with the project's `tsserver.js`), the vscode HTML and CSS servers, and the
 linters and formatters it configures and installs (ESLint, Biome, Oxlint,
 Oxfmt, dprint). Each server has a role per file: one language server, any
 number of linters, one formatter (Biome, Oxfmt or dprint when configured,
-the language server otherwise, nobody when Prettier formats the project).
+else Prettier when configured, else the language server). Prettier has no
+language server: `prettier.rs` runs a Node helper (`prettier_helper.mjs`,
+written to the IDE's data folder) that loads the project's Prettier 2 or 3
+and answers JSON lines; `fe_format.rs` turns any formatter's answer into
+small edits, carries the caret through them and picks the range a typed
+`;`, `}` or Enter formats. `fe_install.rs` says where tools come from (the
+project, the IDE's folder `~/.local/share/phpide/frontend`, the PATH),
+installs what is missing (npm into the IDE's folder, the project's package
+manager into its `devDependencies`, Node.js from nodejs.org checked against
+SHASUMS256) on a thread with Cancel.
 Each server's diagnostics are kept apart and merged per file, so a linter
 does not erase TypeScript's errors. The frontend clients are started with
 `InitOptions::frontend`: they also get pulled diagnostics
@@ -142,8 +151,10 @@ operations (`workspace/willRenameFiles`, applied before a move in the
 Project view) and dynamic formatting registration (Biome). The features
 route by file (`app_lsp::running_client`, `ServerRef`); follow-ups
 (resolve, commands) go back to the server that answered. Actions on save
-live in `save_actions.rs`; the settings page in `settings_frontend.rs`; the
-Services tool window in `services_panel.rs`.
+live in `save_actions.rs`: a queue of files, each written when its steps
+end, and what follows the save (a run, a Git command, closing) waits for
+the queue (`save_files_then`); the settings page in `settings_frontend.rs`;
+the Services tool window in `services_panel.rs`.
 
 ## Settings and data
 
