@@ -95,6 +95,9 @@ pub(crate) fn explain(text: &str, verify: bool) -> String {
     let hint = if text.contains("UnknownIssuer") || text.contains("BadSignature") {
         " — the certificate is not signed by a CA the IDE trusts: add the CA in the \
          HTTP Client's preferences (or turn Verify TLS certificates off for a test server)"
+    } else if text.contains("NoApplicationProtocol") {
+        " — the server does not speak the HTTP version asked for (ALPN): choose another \
+         HTTP version"
     } else if text.contains("NotValidForName") {
         " — the certificate is for another name"
     } else if text.contains("Expired") {

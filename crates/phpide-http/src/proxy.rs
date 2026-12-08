@@ -89,8 +89,36 @@ impl Proxy {
         self.http.is_some() || self.https.is_some()
     }
 
-    /// The proxy for `url`, if one applies.
+    /// The proxy for `url`, if one applies (an address that does not read
+    /// as one counts as none; the transport uses [`Proxy::try_for_url`]).
     pub fn for_url(&self, url: &Url) -> Option<Url> {
+        self.try_for_url(url).ok().flatten()
+    }
+
+    /// The proxy for `url`, if one applies; a proxy address that is not
+    /// one is an error, so a request never goes direct by mistake.
+    pub fn try_for_url(&self, url: &Url) -> Result<Option<Url>, Error> {
+        let Some(proxy) = self.applies(url) else {
+            return Ok(None);
+        };
+        let text = if proxy.contains("://") {
+            proxy.to_string()
+        } else {
+            format!("http://{proxy}")
+        };
+        let parsed =
+            Url::parse(&text).map_err(|e| Error::Proxy(format!("the address {proxy}: {e}")))?;
+        kind(&parsed)?;
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err(Error::Proxy(format!(
+                "no host in the proxy address {proxy}"
+            )));
+        }
+        Ok(Some(parsed))
+    }
+
+    /// The proxy address for `url`, as set, unless `url` goes direct.
+    fn applies(&self, url: &Url) -> Option<&str> {
         let host = url.host_str()?.trim_matches(['[', ']']).to_lowercase();
         let ip = host.parse::<IpAddr>().ok();
         if self.bypass_local
@@ -112,13 +140,7 @@ impl Proxy {
             "https" => self.https.as_ref(),
             _ => self.http.as_ref(),
         }?;
-        let proxy = proxy.trim();
-        let proxy = if proxy.contains("://") {
-            proxy.to_string()
-        } else {
-            format!("http://{proxy}")
-        };
-        Url::parse(&proxy).ok()
+        Some(proxy.trim())
     }
 }
 
@@ -498,6 +520,10 @@ mod tests {
                 .map(|u| u.to_string()),
             Some("socks5://127.0.0.1:1080".into())
         );
+        let bad = Proxy::manual("ftp://p:1", "", false);
+        assert!(bad
+            .try_for_url(&Url::parse("http://example.com/").unwrap())
+            .is_err());
         let all = Proxy::manual("http://p:1", "*", false);
         assert!(all
             .for_url(&Url::parse("http://example.com/").unwrap())

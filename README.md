@@ -142,6 +142,9 @@ offline through tree-sitter.
 - Environments, with secret values kept out of Git; Basic, Bearer, API key,
   Digest and OAuth 2.
 - Scripts, assertions and tests; collection runs in the test tree.
+- HTTP/1.1, HTTP/2 and HTTP/3; the collection's or the IDE's proxy (HTTP,
+  HTTPS, SOCKS), CA and client certificates (PEM or PFX); responses of any
+  size, and image previews (PNG, JPEG, GIF, WebP, BMP, ICO, SVG).
 - Import from Postman and cURL; copy as cURL or PHP (Guzzle, ext-curl).
 
 ### Themes

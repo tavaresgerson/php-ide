@@ -735,7 +735,7 @@ fn exchange(
     let port = url
         .port_or_known_default()
         .unwrap_or(if https { 443 } else { 80 });
-    let proxy = options.proxy.for_url(url);
+    let proxy = options.proxy.try_for_url(url)?;
     let version = options.http_version;
     let headers = common_headers(request, url, options, jar);
     let head_only = request.method == "HEAD";
@@ -798,7 +798,20 @@ fn exchange(
         &mut timings,
     )?;
     let use_h2 = if https {
-        version == HttpVersion::Http2 || conn.alpn.as_deref() == Some(b"h2")
+        if version == HttpVersion::Http2 {
+            // Asked for: HTTP/2 even without ALPN, but not against a
+            // server that chose HTTP/1.1.
+            if let Some(other) = conn.alpn.as_deref().filter(|a| *a != b"h2") {
+                return Err(Error::Protocol(format!(
+                    "the server does not speak HTTP/2 (it chose {}): choose another HTTP \
+                     version",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+            true
+        } else {
+            conn.alpn.as_deref() == Some(b"h2")
+        }
     } else {
         prior_knowledge
     };

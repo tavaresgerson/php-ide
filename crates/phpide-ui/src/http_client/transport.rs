@@ -582,6 +582,14 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
         return;
     }
     if save {
+        if dialog.prefs.proxy_mode == GlobalProxy::Manual
+            && dialog.prefs.proxy.hostname.trim().is_empty()
+        {
+            dialog.error = Some("Enter the proxy's host (Proxy), or choose another mode".into());
+            dialog.section = Section::Proxy;
+            app.http.prefs_dialog = Some(dialog);
+            return;
+        }
         if dialog.prefs != dialog.original {
             if let Err(e) = save_preferences(&dialog.prefs) {
                 dialog.error = Some(e);

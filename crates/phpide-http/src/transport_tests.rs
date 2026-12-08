@@ -204,6 +204,33 @@ fn h2_over_tls_by_alpn_does_it_all() {
     )
     .unwrap();
     assert_eq!(r.version, "HTTP/1.1");
+    // A server of HTTP/1.1 only: Auto speaks it; HTTP/2 asked for says why
+    // not.
+    let old = TestServer::tls(
+        TlsSetup {
+            alpn: vec![b"http/1.1".to_vec()],
+            client_auth: false,
+        },
+        version_echo,
+    );
+    let r = send(
+        &get(&old.https_url("/")),
+        &options,
+        None,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(r.version, "HTTP/1.1");
+    let h2 = Options {
+        http_version: HttpVersion::Http2,
+        ..options.clone()
+    };
+    // The server refuses the handshake (rustls) or answers in HTTP/1.1
+    // (others): either way, the error names the HTTP version.
+    match send(&get(&old.https_url("/")), &h2, None, &CancelToken::new()) {
+        Err(Error::Protocol(e) | Error::Tls(e)) => assert!(e.contains("HTTP version"), "{e}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -893,4 +920,40 @@ fn a_collection_s_transport_settings_reach_its_requests() {
             .all(|s| s.starts_with("SOCKS5 127.0.0.1:") || s.starts_with("SOCKS5 ::1:")));
     }
     assert_eq!(proxy.seen().len(), 2 * 4);
+}
+
+/// QUIC to every address at once: one that never answers does not hold
+/// the request up.
+#[test]
+fn h3_races_the_addresses() {
+    let server = TestServer::h3(version_echo);
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addrs = [silent.local_addr().unwrap(), server.addr];
+    let config = crate::tls::client_config(true, &ca(), None, &[b"h3"]).unwrap();
+    let url = url::Url::parse(&format!("https://localhost:{}/race", server.addr.port())).unwrap();
+    let request = crate::h3::Request {
+        method: "GET",
+        url: &url,
+        headers: &[],
+        body: &[],
+    };
+    let mut sink = crate::body::Sink::new(None, None);
+    let started = Instant::now();
+    let answer = crate::h3::exchange(
+        "localhost",
+        &addrs,
+        config,
+        &request,
+        false,
+        &mut sink,
+        &CancelToken::new(),
+        None,
+        Duration::from_secs(20),
+        &mut crate::client::Timings::default(),
+    )
+    .unwrap_or_else(|f| panic!("{:?}", f.error()));
+    assert_eq!(answer.status, 200);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let body = sink.finish().unwrap();
+    assert!(body.head.starts_with(b"HTTP/3 GET /race"));
 }

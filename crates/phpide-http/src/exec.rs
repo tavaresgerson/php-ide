@@ -349,6 +349,8 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
         exec.asserts = out.asserts;
         exec.tests.extend(out.tests);
         if let Some(body) = out.response_body {
+            // A script's body replaces the one received (and its file).
+            response.body_file = None;
             response.body = match body {
                 Value::String(s) => s.into_bytes(),
                 other => serde_json::to_vec_pretty(&other).unwrap_or_default(),

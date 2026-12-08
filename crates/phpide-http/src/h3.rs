@@ -221,10 +221,12 @@ async fn run(
     transport.max_idle_timeout(Duration::from_secs(60).try_into().ok());
     client.transport_config(Arc::new(transport));
 
-    // The handshake (QUIC carries TLS 1.3), with each address in turn.
+    // The handshake (QUIC carries TLS 1.3), to every address at once: the
+    // first that answers wins (an IPv6 address that UDP does not reach
+    // does not hold the request up).
     let started = Instant::now();
+    let mut attempts = tokio::task::JoinSet::new();
     let mut last = None;
-    let mut connected = None;
     for addr in addrs {
         let bind: SocketAddr = if addr.is_ipv6() {
             "[::]:0".parse().expect("an IPv6 wildcard")
@@ -246,15 +248,26 @@ async fn run(
                 continue;
             }
         };
-        match tokio::time::timeout(connect_limit, connecting).await {
-            Ok(Ok(conn)) => {
-                connected = Some((endpoint, conn));
+        attempts.spawn(async move {
+            match tokio::time::timeout(connect_limit, connecting).await {
+                Ok(Ok(conn)) => Ok((endpoint, conn)),
+                Ok(Err(e)) => Err(quic_error(e)),
+                Err(_) => Err(Error::Timeout("connection")),
+            }
+        });
+    }
+    let mut connected = None;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok(Ok(pair)) => {
+                connected = Some(pair);
                 break;
             }
-            Ok(Err(e)) => last = Some(quic_error(e)),
-            Err(_) => last = Some(Error::Timeout("connection")),
+            Ok(Err(e)) => last = Some(e),
+            Err(e) => last = Some(quic_error(e)),
         }
     }
+    attempts.abort_all();
     let (endpoint, conn) =
         connected.ok_or_else(|| early(last.unwrap_or_else(|| quic_error("no address"))))?;
     timings.tls = started.elapsed();
