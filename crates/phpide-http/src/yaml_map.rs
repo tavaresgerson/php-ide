@@ -1354,6 +1354,13 @@ pub fn read_folder(doc: &Node) -> Folder {
     Folder {
         name: text(doc.at(&["info", "name"])),
         seq: doc.at(&["info", "seq"]).and_then(Node::as_i64),
+        tags: doc
+            .at(&["info", "tags"])
+            .map(Node::as_seq)
+            .unwrap_or_default()
+            .iter()
+            .map(Node::text)
+            .collect(),
         defaults: read_defaults(doc),
     }
 }
@@ -1363,7 +1370,7 @@ pub fn write_folder(doc: &mut Node, old: &Folder, new: &Folder) {
     if fresh {
         *doc = Node::map();
     }
-    if fresh || old.name != new.name || old.seq != new.seq {
+    if fresh || old.name != new.name || old.seq != new.seq || old.tags != new.tags {
         let info = doc.map_at("info", FOLDER_KEYS);
         info.set(
             "name",
@@ -1376,6 +1383,11 @@ pub fn write_folder(doc: &mut Node, old: &Folder, new: &Folder) {
         );
         info.set("type", s("folder"), INFO_KEYS);
         info.set_or_remove("seq", new.seq.map(Node::Int), INFO_KEYS);
+        info.set_or_remove(
+            "tags",
+            seq_or_none(new.tags.iter().map(|t| s(t)).collect()),
+            INFO_KEYS,
+        );
     }
     write_defaults(doc, &old.defaults, &new.defaults, FOLDER_KEYS);
 }

@@ -333,6 +333,18 @@ pub struct Setup<'a> {
     pub open_url: &'a dyn Fn(&str) -> Result<(), String>,
     /// In a collection run (`req.getExecutionMode()`).
     pub runner: bool,
+    /// The run's iteration and its row of the data file (L-30).
+    pub iteration: Option<&'a Mutex<Iteration>>,
+}
+
+/// An iteration of a collection run: which one, of how many, and its row
+/// of the data file (`{{name}}` sees it first; `bru.runner.iterationData`
+/// changes it for the rest of the iteration).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Iteration {
+    pub index: usize,
+    pub total: usize,
+    pub data: Map<String, Value>,
 }
 
 /// How a request's run went.
@@ -422,7 +434,10 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
         let out = script::run_with(&input, &limits, &host(&limits));
         absorb(&mut exec, &out, setup, &root, &env_name, &env, &global);
         // test() in a pre-request script counts too.
-        exec.tests.extend(out.tests.iter().cloned());
+        exec.tests.extend(out.tests.iter().cloned().map(|mut c| {
+            c.stage = script::Stage::PreRequest;
+            c
+        }));
         if out.ran {
             runtime = out.runtime.clone();
             changes = lock(setup.session).env_changes(&root, &env_name);
@@ -455,7 +470,15 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
     for folder in &mut ctx.folders {
         folder.defaults.headers.clear();
     }
-    let vars = ctx.vars(&request_sent);
+    let mut vars = ctx.vars(&request_sent);
+    if let Some(iteration) = setup.iteration {
+        // The data file's row comes first (Bruno's `iterationData`).
+        let data = lock(iteration).data.clone();
+        vars.push_front(
+            crate::vars::Scope::Iteration,
+            data.iter().map(|(k, v)| (k.clone(), var_text(v))),
+        );
+    }
     let prepared = match prepare::prepare(&request_sent, &ctx, &vars) {
         Ok(p) => p,
         Err(e) => {
@@ -659,7 +682,12 @@ fn phase_input(
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
+    let iteration = setup.iteration.map(|i| {
+        let i = lock(i);
+        json!({"index": i.index, "total": i.total, "data": i.data})
+    });
     json!({
+        "iteration": iteration,
         "mode": if setup.runner { "runner" } else { "standalone" },
         "cwd": setup.collection.root.to_string_lossy(),
         "envName": setup.environment.unwrap_or_default(),
@@ -737,6 +765,9 @@ fn absorb(
 ) {
     exec.logs.extend(out.logs.iter().cloned());
     exec.script_errors.extend(out.errors.iter().cloned());
+    if let (Some(iteration), Some(data)) = (setup.iteration, &out.iteration_data) {
+        lock(iteration).data = data.clone();
+    }
     if out.next.is_some() {
         exec.next = out.next.clone();
     }
@@ -1480,6 +1511,7 @@ mod tests {
                 cancel: &self.cancel,
                 open_url: &open,
                 runner: false,
+                iteration: None,
             };
             execute(&request, path, &ctx, &setup)
         }
@@ -1943,6 +1975,7 @@ mod tests {
                 cancel: &bench.cancel,
                 open_url: &open,
                 runner: false,
+                iteration: None,
             };
             execute(&request, &path, &ctx, &setup)
         };

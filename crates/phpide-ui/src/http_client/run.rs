@@ -1,11 +1,16 @@
 //! Collection and folder runs (20.3) in the Run tool window: an HTTP
 //! Collection run configuration runs in a thread of the IDE
 //! (`phpide_http::runner`) as a task session, whose TeamCity messages make
-//! the test tree (a suite per collection, folder and request, a test per
-//! assertion and `test()`), with Rerun, Rerun Failed and Stop.
+//! the test tree (a suite per iteration, collection, folder and request, a
+//! test per assertion and `test()` with its duration), with Rerun, Rerun
+//! Failed and Stop. A data file makes an iteration per row; the reports
+//! the configuration names are written when the run ends, and the last
+//! run of each configuration can be exported from the Run tool window
+//! (JUnit XML, HTML, JSON, as Bruno writes them; L-30).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use phpide_http::client::CancelToken;
@@ -44,8 +49,29 @@ pub(crate) fn config_for(app: &PhpIdeApp, root: &Path, dir: Option<&Path>) -> Op
             delay_ms: 0,
             bail: false,
             requests: Vec::new(),
+            data_file: None,
+            iterations: 0,
+            reports: Default::default(),
+            parallel: false,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            tests_only: false,
+            report_options: Default::default(),
         },
     ))
+}
+
+/// The last run of each HTTP Collection configuration (by its id), for
+/// Export Report in the Run tool window.
+pub(crate) type LastRuns = Arc<Mutex<HashMap<String, runner::Report>>>;
+
+/// `path` under `project` when it is relative.
+fn absolute(path: &Path, project: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project.join(path)
+    }
 }
 
 /// Runs the collection or folder at `path` (the HTTP Client's Run).
@@ -70,6 +96,14 @@ impl PhpIdeApp {
             delay_ms,
             bail,
             requests,
+            data_file,
+            iterations,
+            reports,
+            parallel,
+            tags,
+            exclude_tags,
+            tests_only,
+            report_options,
         } = &config.kind
         else {
             return;
@@ -96,8 +130,31 @@ impl PhpIdeApp {
             delay: Duration::from_millis(*delay_ms),
             bail: *bail,
             only: requests.iter().map(|r| root.join(r)).collect(),
+            data_file: data_file.as_ref().map(|f| absolute(f, &self.ws.root)),
+            iterations: *iterations as usize,
+            parallel: *parallel,
+            tags: tags.clone(),
+            exclude_tags: exclude_tags.clone(),
+            tests_only: *tests_only,
+            reporter: phpide_http::report::ReportOptions {
+                skip_all_headers: report_options.skip_all_headers,
+                skip_headers: report_options.skip_headers.clone(),
+                skip_request_body: report_options.skip_request_body,
+                skip_response_body: report_options.skip_response_body,
+                failure_details: report_options.failure_details,
+            },
             collection: root,
         };
+        let outputs: Vec<(phpide_http::report::Kind, PathBuf)> = [
+            (phpide_http::report::Kind::Junit, &reports.junit),
+            (phpide_http::report::Kind::Html, &reports.html),
+            (phpide_http::report::Kind::Json, &reports.json),
+        ]
+        .into_iter()
+        .filter_map(|(kind, path)| Some((kind, absolute(path.as_ref()?, &self.ws.root))))
+        .collect();
+        let last_runs = self.http.last_runs.clone();
+        let config_id = config.id.clone();
         // The collection's jar and "Verify TLS" (kept by the IDE).
         let jar = self.http.jar(&plan.collection);
         let session = self.http.session.clone();
@@ -117,6 +174,8 @@ impl PhpIdeApp {
                 prefs.clone(),
             );
             let asks = asks.clone();
+            let (outputs, last_runs, config_id) =
+                (outputs.clone(), last_runs.clone(), config_id.clone());
             phpide_exec::spawn_task(label.clone(), move |out| {
                 let cancel = CancelToken::new();
                 let stop = cancel.clone();
@@ -130,12 +189,32 @@ impl PhpIdeApp {
                     cancel: &cancel,
                     open_url: &open,
                 };
+                // AWS MFA codes are asked on this thread: the iterations a
+                // parallel run starts on others do not ask (a code asked
+                // before stays cached).
                 let mfa = asks.prompt(cancel.clone());
                 let report = phpide_http::aws::with_mfa_prompt(mfa, || {
                     runner::run(&plan, &shared, &mut |line| out.line(line))
                 });
                 match report {
-                    Ok(report) => i32::from(report.failed() > 0),
+                    Ok(report) => {
+                        // The reports the configuration asks for.
+                        for (kind, path) in &outputs {
+                            match kind.write(&report, path) {
+                                Ok(()) => out.line(format!(
+                                    "Wrote the {} report to {}",
+                                    kind.label(),
+                                    path.display()
+                                )),
+                                Err(e) => out.err_line(e),
+                            }
+                        }
+                        let failed = report.failed() > 0;
+                        if let Ok(mut runs) = last_runs.lock() {
+                            runs.insert(config_id.clone(), report);
+                        }
+                        i32::from(failed)
+                    }
                     Err(e) => {
                         out.err_line(e);
                         2

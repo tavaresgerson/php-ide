@@ -763,6 +763,8 @@ impl PhpIdeApp {
     pub(crate) fn poll_project_services(&mut self, ctx: &egui::Context) {
         let attached = self.settings.attached_to(&self.ws.root);
         self.http.set_attached(&attached);
+        self.http
+            .set_opened(&self.settings.http_collections_of(&self.ws.root));
         self.files.set_attached(&self.jobs, ctx, attached);
         if let Some(index) = self.files.poll(&self.jobs, ctx) {
             self.ws.files = index;

@@ -8,15 +8,14 @@ use std::sync::mpsc;
 
 use eframe::egui;
 use phpide_http::collection::{Collection, File, Format};
-use phpide_http::model::{EnvVar, Environment};
+use phpide_http::model::Environment;
 use phpide_http::{convert, ops, postman};
 use phpide_icons::IconId;
 
-use super::request_view::{name, row_ids, tick, Columns};
+use super::request_view::name;
 use super::tabs::Outcome;
 use crate::design::components::{
-    footer_left, Button, ButtonKind, Confirm, ConfirmKind, Dialog, IconButton, ListRow, Select,
-    TextInput,
+    footer_left, Button, ButtonKind, Confirm, ConfirmKind, Dialog, ListRow, Select, TextInput,
 };
 use crate::design::tokens::{space, typography};
 use crate::services::desktop::{pick_file, PickedFile};
@@ -156,6 +155,12 @@ impl EnvDialog {
         dialog
     }
 
+    /// The selected environment's variables.
+    #[cfg(test)]
+    pub(crate) fn vars(&self) -> &[phpide_http::model::EnvVar] {
+        self.env.as_ref().map_or(&[], |e| &e.vars)
+    }
+
     fn select(&mut self, index: usize, secrets: &phpide_http::secrets::Secrets) {
         let Some((env_name, path)) = self.envs.get(index).cloned() else {
             return;
@@ -254,77 +259,10 @@ fn save_env(app: &mut PhpIdeApp, dialog: &mut EnvDialog) -> Result<(), String> {
     Ok(())
 }
 
+/// The variables as a grid (L-32): selection, copy and paste of rows,
+/// the keyboard; secret values are not copied.
 pub(crate) fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
-    let mut changed = false;
-    let mut remove = None;
-    let columns = Columns::new(ui, 220.0, 0.0, 2);
-    columns.header(ui, "Variable", "", "Value");
-    for (i, var) in env.vars.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            changed |= tick(ui, &mut var.enabled, &format!("Enable variable {}", i + 1));
-            let response = TextInput::new(&mut var.name)
-                .label(format!("Variable {} name", i + 1))
-                .hint("Name")
-                .id(row_ids("http-env", i).0)
-                .width(columns.name)
-                .show(ui);
-            changed |= response.changed();
-            let response = TextInput::new(&mut var.value)
-                .label(format!("Variable {} value", i + 1))
-                .hint(if var.secret {
-                    "Secret value (this machine only)"
-                } else {
-                    "Value"
-                })
-                .password(var.secret)
-                .id(row_ids("http-env", i).1)
-                .width(columns.value)
-                .show(ui);
-            changed |= response.changed();
-            let secret = IconButton::new(IconId::Key, "Secret: the value stays on this machine")
-                .selected(var.secret)
-                .show(ui);
-            name(ui, &secret, format!("Variable {} secret", i + 1));
-            if secret.clicked() {
-                var.secret = !var.secret;
-                changed = true;
-            }
-            if IconButton::new(IconId::Trash, format!("Remove variable {}", i + 1))
-                .show(ui)
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        env.vars.remove(i);
-        changed = true;
-    }
-    let mut new_name = String::new();
-    let mut new_value = String::new();
-    Columns::row(ui, |ui| {
-        Columns::blank_check(ui);
-        let n = TextInput::new(&mut new_name)
-            .label("New variable name")
-            .hint("Add variable")
-            .id(row_ids("http-env", env.vars.len()).0)
-            .width(columns.name)
-            .show(ui);
-        let v = TextInput::new(&mut new_value)
-            .label("New variable value")
-            .hint("Value")
-            .id(row_ids("http-env", env.vars.len()).1)
-            .width(columns.value)
-            .show(ui);
-        if n.changed() || v.changed() {
-            env.vars
-                .push(EnvVar::new(new_name.clone(), new_value.clone()));
-            changed = true;
-            // The row keeps the keyboard: its fields have these ids.
-        }
-    });
-    changed
+    super::kv_grid::env_table(ui, &mut env.vars)
 }
 
 fn environments(app: &mut PhpIdeApp, ctx: &egui::Context) {
@@ -1274,4 +1212,6 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     super::settings::show(app, ctx);
     super::transport::show(app, ctx);
     super::mfa::show(app, ctx);
+    super::runner_dialog::show(app, ctx);
+    super::runner_dialog::poll_export(app, ctx);
 }

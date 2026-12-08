@@ -11,6 +11,8 @@ use std::path::Path;
 /// Where a variable's value came from (shown when hovering it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
+    /// A collection run's row of its data file (L-30).
+    Iteration,
     Runtime,
     Request,
     Folder,
@@ -25,6 +27,7 @@ pub enum Scope {
 impl Scope {
     pub fn label(self) -> &'static str {
         match self {
+            Scope::Iteration => "iteration data",
             Scope::Runtime => "runtime",
             Scope::Request => "request",
             Scope::Folder => "folder",
@@ -55,6 +58,11 @@ impl Vars {
     /// Adds a layer below the ones already there.
     pub fn push(&mut self, scope: Scope, vars: impl IntoIterator<Item = (String, String)>) {
         self.layers.push((scope, vars.into_iter().collect()));
+    }
+
+    /// Adds a layer above the ones already there.
+    pub fn push_front(&mut self, scope: Scope, vars: impl IntoIterator<Item = (String, String)>) {
+        self.layers.insert(0, (scope, vars.into_iter().collect()));
     }
 
     pub fn set_process_env(&mut self, env: HashMap<String, String>) {

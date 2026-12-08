@@ -45,6 +45,8 @@ pub(crate) enum ViewAction {
     ClearCookies,
     ClearRuntime,
     FetchSchema,
+    /// A schema file chosen (Load Schema from File…, L-31).
+    LoadSchema(std::path::PathBuf),
     /// HTTP Client Preferences (proxy, CA, certificates, version).
     Preferences,
 }
@@ -139,7 +141,10 @@ pub(crate) fn code_area(
 ) -> bool {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let colors = super::highlight::Palette::of(ui.ctx(), font);
-    let marks = super::highlight::Marks { vars, found: &[] };
+    let marks = super::highlight::Marks {
+        vars,
+        ..Default::default()
+    };
     let mut layouter = super::highlight::layouter(language, marks, &colors, true);
     let response = ui.add(
         egui::TextEdit::multiline(text)
@@ -339,7 +344,9 @@ impl Columns {
 }
 
 /// Enabled / name / value rows, a delete button each, and an empty row
-/// that adds one. Returns whether anything changed.
+/// that adds one — a grid with selection, copy and paste of rows,
+/// keyboard and Bulk Edit (`kv_grid`, L-32). Returns whether anything
+/// changed.
 pub(crate) fn kv_table(
     ui: &mut egui::Ui,
     id: (u64, &str),
@@ -347,85 +354,7 @@ pub(crate) fn kv_table(
     what: &str,
     fixed_names: bool,
 ) -> bool {
-    let mut changed = false;
-    let mut remove = None;
-    let columns = Columns::new(ui, 320.0, 0.0, usize::from(!fixed_names));
-    let ids = |i| row_ids(("http-kv", id.0, id.1), i);
-    columns.header(ui, "Name", "", "Value");
-    for (i, row) in rows.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            changed |= tick(ui, &mut row.enabled, &format!("Enable {what} {}", i + 1));
-            if fixed_names {
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(
-                        columns.name,
-                        crate::design::current(ui.ctx()).metrics.control,
-                    ),
-                    egui::Sense::hover(),
-                );
-                let p = crate::design::current(ui.ctx()).palette;
-                ui.painter().text(
-                    rect.left_center() + egui::vec2(space::S4, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    &row.name,
-                    egui::FontId::monospace(typography::BODY),
-                    p.text_primary,
-                );
-            } else {
-                let response = TextInput::new(&mut row.name)
-                    .label(format!("{what} {} name", i + 1))
-                    .hint("Name")
-                    .id(ids(i).0)
-                    .width(columns.name)
-                    .show(ui);
-                changed |= response.changed();
-            }
-            let response = TextInput::new(&mut row.value)
-                .label(format!("{what} {} value", i + 1))
-                .hint("Value")
-                .id(ids(i).1)
-                .width(columns.value)
-                .show(ui);
-            changed |= response.changed();
-            if !fixed_names
-                && IconButton::new(IconId::Trash, format!("Remove {what} {}", i + 1))
-                    .show(ui)
-                    .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        rows.remove(i);
-        changed = true;
-    }
-    if !fixed_names {
-        // The empty row: typing in it adds one.
-        let mut name = String::new();
-        let mut value = String::new();
-        Columns::row(ui, |ui| {
-            Columns::blank_check(ui);
-            let n = TextInput::new(&mut name)
-                .label(format!("New {what} name"))
-                .hint(format!("Add {what}"))
-                .id(ids(rows.len()).0)
-                .width(columns.name)
-                .show(ui);
-            let v = TextInput::new(&mut value)
-                .label(format!("New {what} value"))
-                .hint("Value")
-                .id(ids(rows.len()).1)
-                .width(columns.value)
-                .show(ui);
-            if n.changed() || v.changed() {
-                rows.push(KeyValue::new(name.clone(), value.clone()));
-                changed = true;
-                // The row keeps the keyboard: its fields have these ids.
-            }
-        });
-    }
-    changed
+    super::kv_grid::table(ui, id, rows, what, fixed_names)
 }
 
 fn select_by<T: PartialEq + Clone>(
@@ -947,6 +876,7 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
     let p = crate::design::current(ui.ctx()).palette;
     let fetching = tab.schema_job.is_some();
     let schema = tab.schema.clone();
+    let schema_origin = tab.schema_origin.clone();
     let body = &mut tab.file.value.body;
     ui.horizontal(|ui| {
         let unknown = format!("Other ({})", body.mode.bru_name());
@@ -1028,12 +958,26 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
         }
         BodyMode::MultipartForm => multipart(ui, id, &mut body.multipart),
         BodyMode::GraphQl => {
+            // The schema file chosen (Load Schema from File…).
+            match tab.schema_file.poll(ui.ctx()) {
+                Ok(Some(file)) => actions.push(ViewAction::LoadSchema(file)),
+                Ok(None) => {}
+                Err(e) => tab.schema = Some(Err(e)),
+            }
+            let body = &mut tab.file.value.body;
+            let mut browse = false;
             ui.horizontal(|ui| {
                 label(ui, "Query");
                 ui.add_space(space::S4);
+                // Fetch, or refresh a schema there is (L-31).
+                let fetch = if matches!(schema, Some(Ok(_))) {
+                    "Refresh Schema"
+                } else {
+                    "Fetch Schema"
+                };
                 if fetching {
                     let _ = Spinner::show(ui, 14.0);
-                } else if Button::new("Fetch Schema")
+                } else if Button::new(fetch)
                     .icon(IconId::Refresh)
                     .kind(ButtonKind::Ghost)
                     .show(ui)
@@ -1041,11 +985,24 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
                 {
                     actions.push(ViewAction::FetchSchema);
                 }
+                if Button::new("Load Schema from File…")
+                    .icon(IconId::FolderOpen)
+                    .kind(ButtonKind::Ghost)
+                    .show(ui)
+                    .clicked()
+                {
+                    browse = true;
+                }
                 match &schema {
                     Some(Ok(s)) => {
+                        let origin = if schema_origin.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {schema_origin}")
+                        };
                         ui.label(
                             egui::RichText::new(format!(
-                                "Schema: {} types · Ctrl+Space completes",
+                                "Schema: {} types{origin} · Ctrl+Space completes",
                                 s.types.len()
                             ))
                             .size(typography::SMALL)
@@ -1062,26 +1019,34 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
                     None => {}
                 }
             });
+            let schema = schema
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.as_ref());
             super::graphql_editor::show(
                 ui,
                 &mut body.graphql_query,
                 egui::Id::new(("http-gql", id)),
-                schema
-                    .as_ref()
-                    .and_then(|s| s.as_ref().ok())
-                    .map(|s| s.as_ref()),
+                schema,
             );
             ui.add_space(space::S3);
             label(ui, "Variables (JSON)");
-            code_area(
+            let query = body.graphql_query.clone();
+            super::graphql_editor::show_variables(
                 ui,
                 &mut body.graphql_variables,
-                ("http-gql-vars", id),
-                "GraphQL variables",
-                6,
-                Language::Json,
-                Some(vars),
+                egui::Id::new(("http-gql-vars", id)),
+                &query,
+                vars,
+                schema,
             );
+            if browse && !tab.schema_file.busy() {
+                tab.schema_file.start(
+                    "Load GraphQL Schema (.graphql SDL or introspection .json)",
+                    std::path::PathBuf::new(),
+                    false,
+                );
+            }
         }
         BodyMode::File => {
             if body.files.is_empty() {
@@ -1119,85 +1084,7 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
 }
 
 fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
-    let columns = Columns::new(ui, 260.0, 80.0, 1);
-    let mut remove = None;
-    if !fields.is_empty() {
-        columns.header(ui, "Name", "Type", "Value");
-    }
-    for (i, field) in fields.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            tick(ui, &mut field.enabled, &format!("Enable field {}", i + 1));
-            TextInput::new(&mut field.name)
-                .label(format!("Field {} name", i + 1))
-                .hint("Name")
-                .id_salt(("http-mp-name", id, i))
-                .width(columns.name)
-                .show(ui);
-            let mut kind = usize::from(field.is_file);
-            let response = Select::new(("http-mp-kind", id, i), &mut kind, &["Text", "File"])
-                .width(columns.middle)
-                .show(ui);
-            name(ui, &response, format!("Field {} type", i + 1));
-            if response.changed() {
-                field.is_file = kind == 1;
-            }
-            if field.is_file {
-                let mut path = field.files.first().cloned().unwrap_or_default();
-                if TextInput::new(&mut path)
-                    .label(format!("Field {} file", i + 1))
-                    .hint("Path, absolute or from the collection")
-                    .id_salt(("http-mp-file", id, i))
-                    .width(columns.value)
-                    .show(ui)
-                    .changed()
-                {
-                    field.files = vec![path];
-                }
-            } else {
-                TextInput::new(&mut field.value)
-                    .label(format!("Field {} value", i + 1))
-                    .hint("Value")
-                    .id_salt(("http-mp-value", id, i))
-                    .width(columns.value)
-                    .show(ui);
-            }
-            if IconButton::new(IconId::Trash, format!("Remove field {}", i + 1))
-                .show(ui)
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        fields.remove(i);
-    }
-    ui.add_space(space::S2);
-    ui.horizontal(|ui| {
-        if Button::new("Add Text Field")
-            .icon(IconId::Plus)
-            .kind(ButtonKind::Ghost)
-            .show(ui)
-            .clicked()
-        {
-            fields.push(MultipartField {
-                enabled: true,
-                ..MultipartField::default()
-            });
-        }
-        if Button::new("Add File Field")
-            .icon(IconId::Plus)
-            .kind(ButtonKind::Ghost)
-            .show(ui)
-            .clicked()
-        {
-            fields.push(MultipartField {
-                enabled: true,
-                is_file: true,
-                ..MultipartField::default()
-            });
-        }
-    });
+    super::kv_grid::multipart_table(ui, id, fields);
 }
 
 /// Where an auth editor is and what it offers.
@@ -1784,11 +1671,34 @@ pub(crate) fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Varia
         .collect();
     if kv_table(ui, id, &mut rows, what, false) {
         let old = std::mem::take(vars);
+        let mut used = vec![false; old.len()];
         *vars = rows
             .into_iter()
             .enumerate()
             .map(|(i, kv)| {
-                let mut v = old.get(i).cloned().unwrap_or_default();
+                // The variable it was: the same row, else the nearest of
+                // that name (rows pasted or bulk-edited move).
+                let same = old
+                    .get(i)
+                    .filter(|v| !used[i] && v.name == kv.name)
+                    .map(|_| i);
+                let nearest = || {
+                    old.iter()
+                        .enumerate()
+                        .filter(|(j, v)| !used[*j] && v.name == kv.name)
+                        .min_by_key(|(j, _)| j.abs_diff(i))
+                        .map(|(j, _)| j)
+                };
+                let at = same
+                    .or_else(nearest)
+                    .or((i < old.len() && !used[i]).then_some(i));
+                let mut v = match at {
+                    Some(j) => {
+                        used[j] = true;
+                        old[j].clone()
+                    }
+                    None => Variable::default(),
+                };
                 v.name = kv.name;
                 v.value = kv.value;
                 v.enabled = kv.enabled;
@@ -1865,61 +1775,8 @@ fn assertions(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ui,
         "Assertions on the response: res.status, res.body.id, res('items[0].sku'), res.headers['content-type']…",
     );
-    let columns = Columns::new(ui, 340.0, 130.0, 1);
-    let (expr_w, op_w, value_w) = (columns.name, columns.middle, columns.value);
-    let mut remove = None;
     let list = &mut tab.file.value.assertions;
-    if !list.is_empty() {
-        columns.header(ui, "Expression", "Operator", "Value");
-    }
-    for (i, a) in list.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            tick(ui, &mut a.enabled, &format!("Enable assertion {}", i + 1));
-            TextInput::new(&mut a.expression)
-                .label(format!("Assertion {} expression", i + 1))
-                .hint("res.status")
-                .id(row_ids(("http-assert", id), i).0)
-                .width(expr_w)
-                .show(ui);
-            let (op, mut value) = {
-                let (op, value) = a.operator();
-                (op.to_string(), value.unwrap_or_default().to_string())
-            };
-            let mut index = ASSERT_OPERATORS.iter().position(|o| *o == op).unwrap_or(0);
-            let response = Select::new(("http-assert-op", id, i), &mut index, &ASSERT_OPERATORS)
-                .width(op_w)
-                .show(ui);
-            name(ui, &response, format!("Assertion {} operator", i + 1));
-            let mut changed = response.changed();
-            let operator = ASSERT_OPERATORS[index];
-            if UNARY_ASSERT_OPERATORS.contains(&operator) {
-                let height = crate::design::current(ui.ctx()).metrics.control;
-                ui.allocate_exact_size(egui::vec2(value_w, height), egui::Sense::hover());
-            } else {
-                changed |= TextInput::new(&mut value)
-                    .label(format!("Assertion {} value", i + 1))
-                    .hint("200")
-                    .id(row_ids(("http-assert", id), i).1)
-                    .width(value_w)
-                    .show(ui)
-                    .changed();
-            }
-            if changed {
-                a.value = Assertion::compose(operator, Some(&value))
-                    .trim_end()
-                    .to_string();
-            }
-            if IconButton::new(IconId::Trash, format!("Remove assertion {}", i + 1))
-                .show(ui)
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        list.remove(i);
-    }
+    super::kv_grid::assertion_table(ui, id, list);
     ui.add_space(space::S2);
     if Button::new("Add Assertion")
         .icon(IconId::Plus)
@@ -2390,6 +2247,7 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
         }
         ViewAction::GlobalEnvironments => super::open_globals(app),
         ViewAction::FetchSchema => super::fetch_schema(app, index),
+        ViewAction::LoadSchema(file) => super::load_schema_file(app, index, &file),
         ViewAction::Preferences => super::transport::open(app),
         ViewAction::ClearRuntime => {
             let root = app

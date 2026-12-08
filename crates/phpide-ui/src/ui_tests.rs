@@ -87,6 +87,14 @@ fn the_run_header_cuts_the_command_line_before_the_exit_code() {
             delay_ms: 0,
             bail: false,
             requests: vec![],
+            data_file: None,
+            iterations: 0,
+            reports: Default::default(),
+            parallel: false,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            tests_only: false,
+            report_options: Default::default(),
         },
     );
     {

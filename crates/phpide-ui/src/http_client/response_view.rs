@@ -540,6 +540,7 @@ fn body(
             let marks = super::highlight::Marks {
                 vars: None,
                 found: &found,
+                ..Default::default()
             };
             let mut layouter = super::highlight::layouter(language, marks, &colors, false);
             egui::ScrollArea::both()

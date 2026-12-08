@@ -26,8 +26,9 @@
 //!   [`json`] formats responses.
 //! - [`script`] and [`exec`]: Bruno's scripts, assertions and tests in
 //!   QuickJS, a request's whole run (scripts, auth, send, checks) and
-//!   [`runner`]'s collection and folder runs; [`script_node`] resolves
-//!   npm packages and backs the Node shims.
+//!   [`runner`]'s collection and folder runs, with [`run_data`]'s
+//!   iterations and [`report`]'s JUnit, HTML and JSON reports;
+//!   [`script_node`] resolves npm packages and backs the Node shims.
 //! - [`store`] and [`globals`]: what a collection's session keeps between
 //!   runs of the IDE (cookies, tokens, runtime variables) and Bruno's
 //!   global environments.
@@ -63,6 +64,8 @@ pub mod pac;
 pub mod postman;
 pub mod prepare;
 pub mod proxy;
+pub mod report;
+pub mod run_data;
 pub mod runner;
 pub mod script;
 pub mod script_crypto;

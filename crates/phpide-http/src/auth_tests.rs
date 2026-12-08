@@ -290,6 +290,7 @@ impl Bench {
             cancel: &self.cancel,
             open_url: &open,
             runner: false,
+            iteration: None,
         };
         execute(&request, path, &ctx, &setup)
     }

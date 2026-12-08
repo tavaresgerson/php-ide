@@ -58,6 +58,14 @@ const __vars = Object.assign(
   __in.vars || {},
 );
 const __has = (o, k) => o !== null && o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
+// A collection run's iteration (L-30): its row of the data file, which
+// `{{name}}` sees before every other variable, as in Bruno.
+const __iteration = Object.assign({ index: undefined, total: undefined, data: {} }, __in.iteration || {});
+if (__iteration.data === null || typeof __iteration.data !== "object") __iteration.data = {};
+// Milliseconds, finer than Date.now() (tests' and assertions' durations).
+const __clock = typeof __now === "function" ? __now : () => Date.now();
+// Which scripts run now: "script" (pre-request or post-response) or "tests".
+let __stage = "script";
 
 // ---------------------------------------------------------------------------
 // Values and messages
@@ -115,7 +123,7 @@ function __line(e) {
 
 function __lookup(name) {
   if (name.startsWith("process.env.")) return __vars.process[name.slice(12)];
-  for (const layer of [__vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection, __vars.global]) {
+  for (const layer of [__iteration.data, __vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection, __vars.global]) {
     if (__has(layer, name)) return layer[name];
   }
   return undefined;
@@ -148,6 +156,8 @@ const __validName = (key) => /^[\w\-.]+$/.test(key);
 // expect: the common part of Chai's BDD style (and chai-string's
 // startWith/endWith)
 
+// `actual` and `expected` as Chai sets them (Bruno's report shows them
+// for a failed test with `--sandbox developer`).
 class AssertionError extends Error {
   constructor(message, props) {
     super(message);
@@ -466,8 +476,12 @@ expect.fail = (message) => {
 
 const assert = (ok, message) => expect(ok, message).to.be.ok;
 assert.ok = (v, m) => expect(v, m).to.be.ok;
-assert.equal = (a, b, m) => { if (a != b) throw new AssertionError(m || "expected " + __inspect(a) + " to equal " + __inspect(b)); };
-assert.notEqual = (a, b, m) => { if (a == b) throw new AssertionError(m || "expected " + __inspect(a) + " to not equal " + __inspect(b)); };
+assert.equal = (a, b, m) => {
+  if (a != b) throw new AssertionError(m || "expected " + __inspect(a) + " to equal " + __inspect(b), { actual: a, expected: b });
+};
+assert.notEqual = (a, b, m) => {
+  if (a == b) throw new AssertionError(m || "expected " + __inspect(a) + " to not equal " + __inspect(b), { actual: a, expected: b });
+};
 assert.strictEqual = (a, b, m) => expect(a, m).to.equal(b);
 assert.notStrictEqual = (a, b, m) => expect(a, m).to.not.equal(b);
 assert.deepEqual = (a, b, m) => expect(a, m).to.eql(b);
@@ -1021,6 +1035,16 @@ const bru = {
     setNextRequest: (name) => { __out.next = { name: name === null || name === undefined ? null : String(name) }; },
     skipRequest: () => { __out.skip = true; },
     stopExecution: () => { __out.stop = true; },
+    // The data file's row of this iteration; changes last for it only.
+    iterationData: {
+      get: (key) => (key ? __iteration.data[key] : __iteration.data),
+      set: (key, value) => { __iteration.data[key] = value; __out.iterationDataSet = true; },
+      has: (key) => key in __iteration.data,
+      unset: (key) => { if (__iteration.data[key]) { delete __iteration.data[key]; __out.iterationDataSet = true; } },
+      stringify: () => JSON.stringify(__iteration.data),
+    },
+    iterationIndex: __iteration.index,
+    totalIterations: __iteration.total,
   },
   getTestResults: () => __out.tests.slice(),
   getAssertionResults: () => __out.asserts.slice(),
@@ -1160,28 +1184,51 @@ const console = {
   debug: __log("debug"),
 };
 
-// test(): recorded in order; async bodies are awaited before the phase ends.
+// A failed test as Bruno's `test()` records it in its developer sandbox:
+// Chai's `actual` and `expected`, the stack and the error's name.
+function __failed(result, e) {
+  result.status = "fail";
+  result.error = __message(e);
+  const isAssertion = e instanceof AssertionError;
+  if (isAssertion && e.actual !== undefined) result.actual = e.actual;
+  if (isAssertion && e.expected !== undefined) result.expected = e.expected;
+  const name = (e && e.name) || (isAssertion ? "AssertionError" : "Error");
+  if (e && e.stack) result.stack = name + ": " + (e.message || "") + "\n" + String(e.stack).replace(/\n$/, "");
+  result.errorName = name;
+}
+
+// test(): recorded when it settles, as Bruno's `async` test() does — a body
+// that throws at once right away, any other after `await` (a microtask
+// later): `test('a', ok); test('b', fails)` records b, then a. Async
+// bodies are awaited before the phase ends.
 const __pending = [];
 function test(description, fn) {
-  const result = { description: String(description), status: "pass" };
-  __out.tests.push(result);
+  const result = { description: String(description), status: "pass", stage: __stage };
+  const started = __clock();
+  let p;
   try {
-    const p = fn();
-    if (p && typeof p.then === "function") {
-      __pending.push(
-        p.then(
-          () => {},
-          (e) => {
-            result.status = "fail";
-            result.error = __message(e);
-          },
-        ),
-      );
-    }
+    p = fn();
   } catch (e) {
-    result.status = "fail";
-    result.error = __message(e);
+    __failed(result, e);
+    result.ms = __clock() - started;
+    __out.tests.push(result);
+    return;
   }
+  const sync = !(p && typeof p.then === "function");
+  if (sync) result.ms = __clock() - started;
+  __pending.push(
+    Promise.resolve(p).then(
+      () => {
+        if (!sync) result.ms = __clock() - started;
+        __out.tests.push(result);
+      },
+      (e) => {
+        __failed(result, e);
+        result.ms = __clock() - started;
+        __out.tests.push(result);
+      },
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,18 +1438,22 @@ async function __run() {
   await __scripts(__in.scripts);
   for (const a of __in.asserts || []) {
     const result = { lhs: a.lhs, op: a.op, rhs: a.rhs, status: "pass" };
+    const started = __clock();
     try {
       __check(__evaluate(a.lhs), a.op, __rhs(a.op, a.rhs));
     } catch (e) {
       result.status = "fail";
       result.error = __message(e);
     }
+    result.ms = __clock() - started;
     __out.asserts.push(result);
   }
+  __stage = "tests";
   await __scripts(__in.tests);
 }
 
 function __output() {
+  if (__out.iterationDataSet) __out.iterationData = __iteration.data;
   __out.req = __reqIn;
   __out.vars = { runtime: __vars.runtime, env: __vars.env, global: __vars.global };
   return JSON.stringify(__out, (k, v) => (typeof v === "bigint" ? Number(v) : v === undefined ? null : v));

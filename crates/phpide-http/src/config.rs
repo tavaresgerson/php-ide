@@ -206,6 +206,8 @@ pub struct Preferences {
     pub client_certs: Vec<CertEntry>,
     /// NTLMv1 when a server refuses NTLMv2 (weak: off).
     pub allow_ntlm_v1: bool,
+    /// Where collections are looked for in a project (L-28).
+    pub collections: crate::ops::Discovery,
 }
 
 impl Default for Preferences {
@@ -221,6 +223,7 @@ impl Default for Preferences {
             keep_system_roots: true,
             client_certs: Vec::new(),
             allow_ntlm_v1: false,
+            collections: crate::ops::Discovery::default(),
         }
     }
 }
@@ -655,6 +658,22 @@ impl Preferences {
                 .map(|a| a.iter().map(cert_json).collect())
                 .unwrap_or_default(),
             allow_ntlm_v1: v.pointer("/ntlm/allowV1").and_then(Value::as_bool) == Some(true),
+            collections: crate::ops::Discovery {
+                excluded: v
+                    .pointer("/collections/excludedFolders")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or(d.collections.excluded),
+                gitignore: v
+                    .pointer("/collections/gitignore")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            },
         }
     }
 
@@ -691,6 +710,10 @@ impl Preferences {
             },
             "clientCertificates": self.client_certs.iter().map(cert_to_json).collect::<Vec<_>>(),
             "ntlm": { "allowV1": self.allow_ntlm_v1 },
+            "collections": {
+                "excludedFolders": self.collections.excluded,
+                "gitignore": self.collections.gitignore,
+            },
         })
     }
 
@@ -1188,8 +1211,17 @@ mod tests {
                 ..CertEntry::default()
             }],
             allow_ntlm_v1: true,
+            collections: crate::ops::Discovery {
+                excluded: vec!["vendor".into(), "build".into()],
+                gitignore: false,
+            },
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
+        // Without the key, the defaults.
+        assert_eq!(
+            Preferences::from_json(&serde_json::json!({})).collections,
+            crate::ops::Discovery::default()
+        );
         let options = prefs.options(false);
         assert!(options.allow_ntlm_v1);
         assert!(!options.verify_tls);

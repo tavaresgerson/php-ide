@@ -100,11 +100,40 @@ impl Source {
 }
 
 /// A test or an assertion and how it went.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Check {
     pub name: String,
     pub passed: bool,
     pub error: Option<String>,
+    /// How long it took (L-30): the assertion's evaluation, the `test()`
+    /// body (until its promise settled).
+    pub duration: Option<Duration>,
+    /// Where a `test()` was: in a pre-request or post-response script, or
+    /// in the tests (Bruno reports the three apart).
+    pub stage: Stage,
+    /// A failed `test()`'s details, as Bruno's developer sandbox records
+    /// them.
+    pub failure: Option<Failure>,
+}
+
+/// What a failed `test()` threw: Chai's `actual` and `expected` (when it
+/// was an assertion that has them), the stack (QuickJS's, under the
+/// error's name and message as Node writes it) and the error's name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Failure {
+    pub actual: Option<Value>,
+    pub expected: Option<Value>,
+    pub stack: Option<String>,
+    pub name: String,
+}
+
+/// The scripts a `test()` ran in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stage {
+    PreRequest,
+    PostResponse,
+    #[default]
+    Tests,
 }
 
 /// A line written with `console`.
@@ -160,6 +189,8 @@ pub struct Output {
     pub global: Map<String, Value>,
     /// Environment variables set with `{ persist: true }`.
     pub persist: Vec<String>,
+    /// `bru.runner.iterationData` after the scripts, when they changed it.
+    pub iteration_data: Option<Map<String, Value>>,
     /// The scripts ran (the variables above are theirs): false when the
     /// engine could not start.
     pub ran: bool,
@@ -728,6 +759,13 @@ fn engine(
         })
         .map_err(fail)?;
         globals.set("__sleep", sleep).map_err(fail)?;
+        // A clock in milliseconds, finer than `Date.now()`.
+        let started = Instant::now();
+        let now = Function::new(ctx.clone(), move || {
+            started.elapsed().as_secs_f64() * 1000.0
+        })
+        .map_err(fail)?;
+        globals.set("__now", now).map_err(fail)?;
         let native = natives(&ctx, sandbox, tx).map_err(fail)?;
         globals.set("__native", native).map_err(fail)?;
         for (name, source) in [
@@ -840,6 +878,25 @@ fn checks(value: &Value, name: impl Fn(&Value) -> String) -> Vec<Check> {
             name: name(c),
             passed: c.get("status").and_then(Value::as_str) == Some("pass"),
             error: c.get("error").and_then(Value::as_str).map(str::to_string),
+            duration: c
+                .get("ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+            // A pre-request phase says so itself (exec).
+            stage: match c.get("stage").and_then(Value::as_str) {
+                Some("script") => Stage::PostResponse,
+                _ => Stage::Tests,
+            },
+            failure: c
+                .get("errorName")
+                .and_then(Value::as_str)
+                .map(|name| Failure {
+                    actual: c.get("actual").cloned(),
+                    expected: c.get("expected").cloned(),
+                    stack: c.get("stack").and_then(Value::as_str).map(str::to_string),
+                    name: name.to_string(),
+                }),
         })
         .collect()
 }
@@ -908,6 +965,7 @@ fn parse_output(v: &Value) -> Output {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
+        iteration_data: v.get("iterationData").and_then(Value::as_object).cloned(),
         ran: true,
     }
 }
@@ -1061,21 +1119,34 @@ mod tests {
             .iter()
             .map(|t| (t.name.as_str(), t.passed))
             .collect();
+        // In the order they settle, as Bruno's `async` test(): what throws
+        // at once first.
         assert_eq!(
             tests,
             vec![
+                ("fails", false),
                 ("status is 201", true),
                 ("has the id", true),
-                ("fails", false),
                 ("async", true)
             ],
             "{:#?}",
             out.tests
         );
         assert_eq!(
-            out.tests[2].error.as_deref(),
+            out.tests[0].error.as_deref(),
             Some("status: expected 201 to equal 200")
         );
+        // Chai's actual and expected, for the developer sandbox's report.
+        let failure = out.tests[0].failure.as_ref().unwrap();
+        assert_eq!(
+            (&failure.actual, &failure.expected, failure.name.as_str()),
+            (&Some(json!(201)), &Some(json!(200)), "AssertionError")
+        );
+        assert!(failure
+            .stack
+            .as_deref()
+            .is_some_and(|s| s.starts_with("AssertionError: status: expected 201")));
+        assert_eq!(out.tests[1].failure, None);
     }
 
     #[test]
@@ -1490,14 +1561,26 @@ mod tests {
         );
         assert_eq!(out.errors, vec![]);
         let results = passed(&out);
-        let ok: Vec<bool> = results.iter().map(|t| t.1).collect();
+        // In the order they settle, as Bruno's `async` test(): the ones
+        // that throw at once first.
+        let order: Vec<(&str, bool)> = results.iter().map(|t| (t.0.as_str(), t.1)).collect();
         assert_eq!(
-            ok,
-            [true, true, false, true, true, true, false, false, true],
+            order,
+            [
+                ("plugin property", false),
+                ("schema fails", false),
+                ("schema version", false),
+                ("plugin method", true),
+                ("plugin negated", true),
+                ("plugin assert", true),
+                ("same chai", true),
+                ("schema ok", true),
+                ("schema assert", true)
+            ],
             "{results:#?}"
         );
-        assert_eq!(results[2].2.as_deref(), Some("expected 1 to be even"));
-        let schema_error = results[6].2.clone().unwrap();
+        assert_eq!(results[0].2.as_deref(), Some("expected 1 to be even"));
+        let schema_error = results[1].2.clone().unwrap();
         for expected in [
             "to match JSON schema, validation errors:",
             "\"instancePath\":\"/id\"",
@@ -1511,7 +1594,7 @@ mod tests {
                 "{expected}: {schema_error}"
             );
         }
-        assert!(results[7]
+        assert!(results[2]
             .2
             .as_deref()
             .unwrap()

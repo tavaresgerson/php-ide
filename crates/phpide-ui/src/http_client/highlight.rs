@@ -53,6 +53,8 @@ pub(crate) struct Marks<'a> {
     pub vars: Option<&'a Vars>,
     /// Byte ranges to mark (search matches).
     pub found: &'a [(usize, usize)],
+    /// Byte ranges with a problem: underlined.
+    pub errors: &'a [(usize, usize)],
 }
 
 /// Role spans of `text` as byte ranges.
@@ -132,7 +134,7 @@ pub(crate) fn job(text: &str, language: Language, marks: Marks<'_>, colors: &Pal
     for (a, b, _) in &vars {
         cuts.extend([*a, *b]);
     }
-    for (a, b) in marks.found {
+    for (a, b) in marks.found.iter().chain(marks.errors) {
         cuts.extend([*a, *b]);
     }
     cuts.retain(|c| *c <= text.len() && text.is_char_boundary(*c));
@@ -171,6 +173,9 @@ pub(crate) fn job(text: &str, language: Language, marks: Marks<'_>, colors: &Pal
         if marks.found.get(f).is_some_and(|(a, _)| *a <= start) {
             format.background = colors.found;
         }
+        if marks.errors.iter().any(|(a, b)| *a <= start && end <= *b) {
+            format.underline = egui::Stroke::new(1.5, colors.missing);
+        }
         job.append(&text[start..end], 0.0, format);
     }
     job
@@ -189,6 +194,7 @@ pub(crate) fn cached_job(
     text.hash(&mut hasher);
     language.hash(&mut hasher);
     marks.found.hash(&mut hasher);
+    marks.errors.hash(&mut hasher);
     colors.style.colors.hash(&mut hasher);
     colors.font.hash(&mut hasher);
     if let Some(vars) = marks.vars {
@@ -272,7 +278,7 @@ mod tests {
             Language::Json,
             Marks {
                 vars: Some(&vars),
-                found: &[],
+                ..Marks::default()
             },
             &colors,
         );
@@ -302,6 +308,7 @@ mod tests {
             Marks {
                 vars: None,
                 found: &found,
+                ..Marks::default()
             },
             &colors,
         );

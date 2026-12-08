@@ -885,9 +885,15 @@ mod gate_http_client;
 #[cfg(test)]
 mod gate_http_collections;
 #[cfg(test)]
+mod gate_http_graphql;
+#[cfg(test)]
 mod gate_http_runner;
 #[cfg(test)]
+mod gate_http_runs;
+#[cfg(test)]
 mod gate_http_session;
+#[cfg(test)]
+mod gate_http_tables;
 #[cfg(test)]
 mod gate_http_transport;
 

@@ -109,7 +109,71 @@ pub enum RunKind {
         /// Failed runs them; empty = every request.
         #[serde(default)]
         requests: Vec<PathBuf>,
+        /// A CSV or JSON file (relative to the project or absolute): an
+        /// iteration per row, its values as variables (L-30).
+        #[serde(default)]
+        data_file: Option<PathBuf>,
+        /// How many times to run without a data file (0 or 1: once).
+        #[serde(default)]
+        iterations: u32,
+        /// The reports written when the run ends, in Bruno's formats.
+        #[serde(default)]
+        reports: HttpReports,
+        /// The iterations at the same time (`bru run --parallel`).
+        #[serde(default)]
+        parallel: bool,
+        /// Only the requests with one of these tags, their own or a
+        /// folder's (`--tags`); empty = all.
+        #[serde(default)]
+        tags: Vec<String>,
+        /// Not the requests with one of these (`--exclude-tags`).
+        #[serde(default)]
+        exclude_tags: Vec<String>,
+        /// Only the requests with a test or an assertion (`--tests-only`).
+        #[serde(default)]
+        tests_only: bool,
+        /// What the reports leave out and add.
+        #[serde(default)]
+        report_options: HttpReportOptions,
     },
+}
+
+/// What an HTTP Collection run's reports leave out (`bru run
+/// --reporter-skip-*`) and add (the failed tests' details of `--sandbox
+/// developer`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpReportOptions {
+    #[serde(default)]
+    pub skip_all_headers: bool,
+    /// These headers, whatever their case.
+    #[serde(default)]
+    pub skip_headers: Vec<String>,
+    #[serde(default)]
+    pub skip_request_body: bool,
+    #[serde(default)]
+    pub skip_response_body: bool,
+    /// `actual`, `expected`, `stack` and `errorName` of a failed test.
+    #[serde(default)]
+    pub failure_details: bool,
+}
+
+/// Where an HTTP Collection run writes its reports (relative to the
+/// project or absolute; `None` = not written): Bruno's `--reporter-junit`,
+/// `--reporter-html` and `--reporter-json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpReports {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub junit: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<PathBuf>,
+}
+
+impl HttpReports {
+    pub fn is_empty(&self) -> bool {
+        self.junit.is_none() && self.html.is_none() && self.json.is_none()
+    }
 }
 
 /// Escopo de execução de testes (RUN-TST-001-01).
@@ -306,7 +370,10 @@ impl RunConfig {
                 _ => {}
             },
             RunKind::HttpCollection {
-                collection, folder, ..
+                collection,
+                folder,
+                data_file,
+                ..
             } => {
                 let abs = if collection.is_absolute() {
                     collection.clone()
@@ -325,6 +392,19 @@ impl RunConfig {
                         issues.push(ValidationIssue::error(
                             "http_collection.folder",
                             format!("folder not found: {}", abs.join(folder).display()),
+                        ));
+                    }
+                }
+                if let Some(data) = data_file {
+                    let data = if data.is_absolute() {
+                        data.clone()
+                    } else {
+                        root.join(data)
+                    };
+                    if !data.is_file() {
+                        issues.push(ValidationIssue::error(
+                            "http_collection.data_file",
+                            format!("data file not found: {}", data.display()),
                         ));
                     }
                 }
