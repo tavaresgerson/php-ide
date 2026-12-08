@@ -104,6 +104,10 @@ icu_collator = "2"
 ignore = "0.4"
 
 
+# O_NOFOLLOW for the scripts' file writes.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Certificates for the TLS tests (servers asking for a client certificate),
 # HTTP/2 and HTTP/3 servers to talk to.

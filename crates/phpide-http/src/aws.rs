@@ -1051,14 +1051,8 @@ impl Profiles {
                 Ok(renewed) => {
                     token = renewed;
                     let written = rewrite_cache(&text, &token);
-                    phpide_core::fsutil::write_atomic(&file, written.as_bytes())
+                    phpide_core::fsutil::write_atomic_private(&file, written.as_bytes())
                         .map_err(|e| format!("the SSO cache {}: {e}", file.display()))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-                    }
                 }
                 Err(_) if expires > now => {}
                 Err(why) => {

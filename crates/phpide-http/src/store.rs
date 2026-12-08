@@ -175,8 +175,7 @@ impl Store {
         let path = self.file(root);
         std::fs::create_dir_all(&self.dir)?;
         let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
-        phpide_core::fsutil::write_atomic(&path, format!("{text}\n").as_bytes())?;
-        crate::secrets::owner_only(&path)
+        phpide_core::fsutil::write_atomic_private(&path, format!("{text}\n").as_bytes())
     }
 
     /// The key of a collection in the local secrets file (as the secrets').

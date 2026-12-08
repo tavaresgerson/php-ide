@@ -2222,6 +2222,9 @@
     copyFileSync: fsCall((a, b) => native.fsCopy(pathOf(a), pathOf(b))),
     realpathSync: fsCall((p) => native.fsRealpath(pathOf(p))),
     accessSync: fsCall((p) => { if (native.fsStat(pathOf(p), true) === "null") throw new Error("ENOENT: no such file or directory, access '" + pathOf(p) + "'"); }),
+    // Links could point out of the collection: scripts do not make them.
+    symlinkSync: (target, p) => { const e = new Error("EPERM: scripts may not create links, symlink '" + target + "' -> '" + pathOf(p) + "'"); e.code = "EPERM"; e.syscall = "symlink"; throw e; },
+    linkSync: (existing, p) => { const e = new Error("EPERM: scripts may not create links, link '" + existing + "' -> '" + pathOf(p) + "'"); e.code = "EPERM"; e.syscall = "link"; throw e; },
     mkdtempSync: fsCall((prefix) => { const p = prefix + hexEncode(native.random(3)); native.fsMkdir(p, true); return p; }),
   };
   fsSync.realpathSync.native = fsSync.realpathSync;
@@ -3562,7 +3565,9 @@
   }
   Module.builtinModules = Object.keys(builtins).filter((n) => !["chai", "axios", "node-fetch"].includes(n));
   Module.isBuiltin = (n) => Module.builtinModules.includes(String(n).replace(/^node:/, ""));
-  Module.createRequire = (file) => makeRequire(path.dirname(String(file instanceof URL ? urlModule.fileURLToPath(file) : file)), null, false);
+  // Its require is kept to the collection's folders as every other one
+  // (script.rs checks each module it resolves and reads).
+  Module.createRequire = (file) => makeRequire(path.dirname(String(file instanceof URL ? urlModule.fileURLToPath(file) : file)), null);
   Module._cache = moduleCache;
   Module.Module = Module;
   builtins.module = () => Module;
@@ -3574,9 +3579,9 @@
     return err;
   }
 
-  function resolve(request, dir, restricted) {
+  function resolve(request, dir) {
     try {
-      return JSON.parse(native.resolve(String(request), dir, !!restricted));
+      return JSON.parse(native.resolve(String(request), String(dir)));
     } catch (e) {
       throw notFound(e, request);
     }
@@ -3603,7 +3608,7 @@
       } else {
         const fn = native.compile(source.replace(/^#!.*/, ""), r.path);
         const dir = path.dirname(r.path);
-        fn.call(m.exports, m.exports, makeRequire(dir, m, false), m, r.path, dir);
+        fn.call(m.exports, m.exports, makeRequire(dir, m), m, r.path, dir);
       }
       m.loaded = true;
     } catch (e) {
@@ -3613,17 +3618,19 @@
     return m.exports;
   }
 
-  // `require` for a module in `dir`; a script's (`restricted`) may load
-  // files only from the collection's folders, as Bruno's.
-  function makeRequire(dir, parent, restricted) {
+  // `require` for a module in `dir`. Every require — a script's, a
+  // collection file's, a package's — loads only files in the collection's
+  // folders (and scripts.additionalContextRoots): script.rs checks the
+  // real path of each module it resolves, reads or imports.
+  function makeRequire(dir, parent) {
     const req = function require(request) {
       if (typeof request !== "string" || request === "") {
         throw new TypeError("The \"id\" argument must be a non-empty string");
       }
-      return load(resolve(request, dir, restricted), parent);
+      return load(resolve(request, dir), parent);
     };
     req.resolve = (request) => {
-      const r = resolve(request, dir, restricted);
+      const r = resolve(request, dir);
       return r.kind === "builtin" ? (Module.builtinModules.includes(r.path) ? r.path : r.path) : r.path;
     };
     req.resolve.paths = (request) => (Module.isBuiltin(request) ? null : dir.split("/").map((_, i, parts) => parts.slice(0, parts.length - i).join("/") + "/node_modules"));
@@ -3638,7 +3645,9 @@
   // exports.
   const IDENT = /^[A-Za-z_$][\w$]*$/;
   const RESERVED = new Set("break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await".split(" "));
-  define("__ideEsmValue", (kind, p) => load({ kind, path: p }, null));
+  // The loader's helpers stay on globalThis (the source it makes calls
+  // them), but are no way out: `load` reads through the checked natives.
+  define("__ideEsmValue", (kind, p) => load({ kind, path: String(p) }, null));
   define("__ideEsmSource", (kind, p) => {
     const value = load({ kind, path: p }, null);
     const key = JSON.stringify(kind) + ", " + JSON.stringify(p);
@@ -3653,8 +3662,8 @@
     return src;
   });
 
-  define("require", makeRequire(cwd, null, true));
-  define("__ideRequireFrom", (dir) => makeRequire(dir, null, true));
+  define("require", makeRequire(cwd, null));
+  define("__ideRequireFrom", (dir) => makeRequire(dir, null));
   define("__ideHost", __host);
   define("__ideAxios", axios);
 })(__native);
