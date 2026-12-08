@@ -735,7 +735,9 @@ fn exchange(
     let port = url
         .port_or_known_default()
         .unwrap_or(if https { 443 } else { 80 });
-    let proxy = options.proxy.try_for_url(url)?;
+    // The proxies to try in order (a PAC file may give several).
+    let routes = options.proxy.route(url)?;
+    let proxy = routes.first().cloned().flatten();
     let version = options.http_version;
     let headers = common_headers(request, url, options, jar);
     let head_only = request.method == "HEAD";
@@ -784,19 +786,34 @@ fn exchange(
     };
     let prior_knowledge = !https && version == HttpVersion::Http2;
     let mut timings = Timings::default();
-    let conn = open(
-        url,
-        &host,
-        port,
-        https,
-        proxy.as_ref(),
-        prior_knowledge,
-        alpn,
-        options,
-        cancel,
-        deadline,
-        &mut timings,
-    )?;
+    let mut conn = None;
+    for (i, route) in routes.iter().enumerate() {
+        timings = Timings::default();
+        match open(
+            url,
+            &host,
+            port,
+            https,
+            route.as_ref(),
+            prior_knowledge,
+            alpn,
+            options,
+            cancel,
+            deadline,
+            &mut timings,
+        ) {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            // A proxy that does not answer: the next in the PAC's list.
+            Err(
+                Error::Connect(_) | Error::Dns(_) | Error::Proxy(_) | Error::Timeout("connection"),
+            ) if i + 1 < routes.len() && !cancel.is_cancelled() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let conn = conn.ok_or_else(|| Error::Proxy("no proxy to try".into()))?;
     let use_h2 = if https {
         if version == HttpVersion::Http2 {
             // Asked for: HTTP/2 even without ALPN, but not against a

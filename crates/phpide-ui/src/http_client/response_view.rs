@@ -268,10 +268,19 @@ fn body(
     actions: &mut Vec<ViewAction>,
 ) {
     let p = crate::design::current(ui.ctx()).palette;
-    // A page of a body kept in a file, read in a thread.
-    if let Some(page) = exchange.pages.as_mut().and_then(|p| p.poll(ui.ctx())) {
-        exchange.show_page(page.1);
+    // Pages of a body kept in a file (and of its pretty form), read in
+    // threads.
+    if let Some((_, text)) = exchange.pages.as_mut().and_then(|p| p.poll(ui.ctx())) {
+        exchange.show_page(false, text);
     }
+    if let Some((_, text)) = exchange
+        .pretty_pages
+        .as_mut()
+        .and_then(|p| p.poll(ui.ctx()))
+    {
+        exchange.show_page(true, text);
+    }
+    exchange.poll_pretty(ui.ctx());
     // The JSON tree, read in a thread.
     if let Some(rx) = &exchange.json_job {
         match rx.try_recv() {
@@ -305,16 +314,33 @@ fn body(
         *view = BodyView::Pretty;
     }
     let raw = *view == BodyView::Raw;
+    let paged = exchange.pages.is_some();
+    // Pretty JSON of a body in a file: indented into another, in a thread.
+    if paged && *view == BodyView::Pretty && exchange.kind == BodyKind::Json {
+        exchange.start_pretty(ui.ctx());
+    }
+    let pretty_paged = !raw && exchange.pretty_pages.is_some();
     let doc = if raw {
         exchange.raw.clone()
     } else {
         exchange.pretty.clone()
     };
-    let large = doc.text.len() > MAX_TEXT;
+    // Where the text shown starts in its file.
+    let (base, file) = match (pretty_paged, &exchange.pretty_pages, &exchange.pages) {
+        (true, Some(p), _) | (false, _, Some(p)) => (p.base, Some(p.file.clone())),
+        _ => (0, None),
+    };
+    let large = paged || doc.text.len() > MAX_TEXT;
     let text_view = matches!(view, BodyView::Pretty | BodyView::Raw);
     if text_view && large {
-        exchange.search.update(search, raw, &doc, ui.ctx());
+        match &file {
+            // All of the body, not only the page shown.
+            Some(file) => exchange.search.update_file(search, file, ui.ctx()),
+            None => exchange.search.update(search, raw, &doc, ui.ctx()),
+        }
+        exchange.search.landed(&doc, base);
     }
+    let mut goto: Option<usize> = None;
     ui.horizontal(|ui| {
         for (v, label) in &views {
             if ui.selectable_label(view == v, *label).clicked() {
@@ -366,14 +392,14 @@ fn body(
                         .show(ui)
                         .clicked()
                     {
-                        s.step(true, &doc);
+                        goto = s.step(true, &doc, base);
                     }
                     if IconButton::new(IconId::ChevronUp, "Previous match")
                         .enabled(found)
                         .show(ui)
                         .clicked()
                     {
-                        s.step(false, &doc);
+                        goto = s.step(false, &doc, base);
                     }
                 }
                 ui.add_space(space::S3);
@@ -385,14 +411,20 @@ fn body(
                     .width(width)
                     .show(ui);
                 if large && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    exchange.search.step(true, &doc);
+                    goto = exchange.search.step(true, &doc, base);
                 }
             }
         });
     });
-    // A body kept in a file: its pages.
-    if let Some(pages) = &mut exchange.pages {
-        let mut open = None;
+    // A body kept in a file: its pages (or those of its pretty form).
+    let indenting = exchange.pretty_job.is_some() && !raw;
+    let pages = if pretty_paged {
+        exchange.pretty_pages.as_mut()
+    } else {
+        exchange.pages.as_mut()
+    };
+    if let Some(pages) = pages {
+        let mut open = goto.map(|offset| pages.page_of(offset));
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
@@ -422,14 +454,21 @@ fn body(
             {
                 open = Some(pages.page + 1);
             }
-            if pages.loading() {
+            if pages.loading() || indenting {
                 let _ = Spinner::show(ui, 14.0);
+            }
+            if indenting {
+                ui.label(
+                    egui::RichText::new("Indenting the JSON into pages…")
+                        .size(typography::SMALL)
+                        .color(p.text_muted),
+                );
             }
         });
         if let Some(error) = &pages.error {
             ui.colored_label(p.error, error);
         }
-        if let Some(page) = open {
+        if let Some(page) = open.filter(|page| *page != pages.page || goto.is_none()) {
             pages.open(page, ui.ctx());
         }
     }
@@ -451,6 +490,12 @@ fn body(
                 "Searching…".to_string()
             } else if s.matches.is_empty() {
                 String::new()
+            } else if s.whole {
+                format!(
+                    "match {} of {} in the whole body",
+                    s.current + 1,
+                    s.matches.len()
+                )
             } else {
                 format!("match {} of {}", s.current + 1, s.matches.len())
             };
@@ -463,7 +508,7 @@ fn body(
                 .size(typography::SMALL)
                 .color(p.text_muted),
             );
-            super::body_view::text_rows(ui, (id, raw), &doc, language, &mut exchange.search);
+            super::body_view::text_rows(ui, (id, raw), &doc, language, &mut exchange.search, base);
         }
         BodyView::Pretty | BodyView::Raw => {
             let shown = doc.text.as_str();
@@ -517,19 +562,45 @@ fn body(
 
 fn preview(ui: &mut egui::Ui, exchange: &mut Exchange) {
     let p = crate::design::current(ui.ctx()).palette;
-    // Decoded in the request's thread; the texture is made here.
-    if let Some(color) = exchange.decoded.take() {
-        exchange.image = Some(ui.ctx().load_texture(
-            "http-response-image",
+    // Decoded in the request's thread; the textures are made here, a few
+    // frames at a time so a long animation never holds a frame up.
+    let take = exchange.decoded.len().min(8);
+    for (i, (color, delay)) in exchange.decoded.drain(..take).enumerate() {
+        let n = exchange.frames.len() + i;
+        let texture = ui.ctx().load_texture(
+            format!("http-response-image-{n}"),
             color,
             egui::TextureOptions::LINEAR,
-        ));
+        );
+        exchange.frames.push((texture, delay));
     }
-    match &exchange.image {
+    if !exchange.decoded.is_empty() {
+        ui.ctx().request_repaint();
+    }
+    // An animation plays once all its frames are in.
+    let now = ui.input(|i| i.time);
+    let (frame, next) = if exchange.decoded.is_empty() && exchange.frames.len() > 1 {
+        let start = *exchange.animation_start.get_or_insert(now);
+        let delays: Vec<std::time::Duration> = exchange.frames.iter().map(|f| f.1).collect();
+        super::body_view::frame_at(&delays, now - start)
+    } else {
+        (0, f64::INFINITY)
+    };
+    if next.is_finite() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.01)));
+    }
+    match exchange.frames.get(frame).map(|f| &f.0) {
         Some(texture) => {
             let size = texture.size_vec2();
+            let frames = exchange.frames.len() + exchange.decoded.len();
+            let animated = if frames > 1 {
+                format!(" · {frames} frames")
+            } else {
+                String::new()
+            };
             ui.label(
-                egui::RichText::new(format!("{} × {} px", size.x, size.y))
+                egui::RichText::new(format!("{} × {} px{animated}", size.x, size.y))
                     .size(typography::SMALL)
                     .color(p.text_muted),
             );

@@ -18,6 +18,8 @@ use phpide_http::json::Json;
 pub(crate) const LINE_CAP: usize = 2000;
 /// A page of a body kept in a file.
 pub(crate) const PAGE: usize = 4 << 20;
+/// The most matches a search keeps.
+pub(crate) const MAX_MATCHES: usize = 1_000_000;
 
 /// Where each shown line of `text` starts.
 pub(crate) fn line_starts(text: &str) -> Vec<usize> {
@@ -70,9 +72,15 @@ impl TextDoc {
     }
 }
 
-/// The search in a large text, run in a thread when the words change.
+/// The search in a large text — or in all of a body kept in a file —
+/// run in a thread when the words change.
 #[derive(Default)]
 pub(crate) struct Search {
+    /// The matches are offsets in a file (all of the body), not in the
+    /// text shown.
+    pub whole: bool,
+    /// A match on another page: where to go once that page is read.
+    pub pending: Option<usize>,
     /// What was searched (lower case) and in which text (raw or pretty).
     key: Option<(String, bool, usize)>,
     pub matches: Arc<Vec<usize>>,
@@ -99,6 +107,8 @@ impl Search {
         self.current = 0;
         self.job = None;
         self.running = false;
+        self.whole = false;
+        self.pending = None;
         if needle.is_empty() {
             return;
         }
@@ -110,6 +120,42 @@ impl Search {
             .spawn(move || {
                 let lower = text.to_ascii_lowercase();
                 let found: Vec<usize> = lower.match_indices(&needle).map(|(i, _)| i).collect();
+                let _ = tx.send(found);
+                ctx2.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.job = Some(rx);
+            self.running = true;
+        }
+    }
+
+    /// Searches all of the body in `file` for `needle` (any case).
+    pub fn update_file(&mut self, needle: &str, file: &Arc<TempBody>, ctx: &egui::Context) {
+        let needle = needle.trim().to_ascii_lowercase();
+        let key = (needle.clone(), true, Arc::as_ptr(file) as usize);
+        if self.key.as_ref() == Some(&key) {
+            self.poll(ctx);
+            return;
+        }
+        self.key = Some(key);
+        self.matches = Arc::new(Vec::new());
+        self.current = 0;
+        self.job = None;
+        self.running = false;
+        self.whole = true;
+        self.pending = None;
+        if needle.is_empty() {
+            return;
+        }
+        let file = file.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("http-body-search".into())
+            .spawn(move || {
+                // The receiver gone (another search): stop reading.
+                let found = phpide_http::body::find_in_file(&file, &needle, MAX_MATCHES, &|| false)
+                    .unwrap_or_default();
                 let _ = tx.send(found);
                 ctx2.request_repaint();
             });
@@ -141,18 +187,37 @@ impl Search {
         self.key.as_ref().map(|(n, _, _)| n.len()).unwrap_or(0)
     }
 
-    /// Goes to the next (or previous) match.
-    pub fn step(&mut self, forward: bool, doc: &TextDoc) {
+    /// Goes to the next (or previous) match. `doc` is the text shown,
+    /// `base` where it starts in the file; a match on another page is
+    /// returned (its offset), to read that page.
+    pub fn step(&mut self, forward: bool, doc: &TextDoc, base: usize) -> Option<usize> {
         let n = self.matches.len();
         if n == 0 {
-            return;
+            return None;
         }
         self.current = if forward {
             (self.current + 1) % n
         } else {
             (self.current + n - 1) % n
         };
-        self.jump = Some(doc.line_of(self.matches[self.current]));
+        let offset = self.matches[self.current];
+        if (base..base + doc.text.len()).contains(&offset) {
+            self.jump = Some(doc.line_of(offset - base));
+            None
+        } else {
+            self.pending = Some(offset);
+            Some(offset)
+        }
+    }
+
+    /// A page was read: go to the match waiting for it.
+    pub fn landed(&mut self, doc: &TextDoc, base: usize) {
+        if let Some(offset) = self.pending {
+            if (base..base + doc.text.len()).contains(&offset) {
+                self.jump = Some(doc.line_of(offset - base));
+                self.pending = None;
+            }
+        }
     }
 }
 
@@ -164,6 +229,7 @@ pub(crate) fn text_rows(
     doc: &TextDoc,
     language: super::highlight::Language,
     search: &mut Search,
+    base: usize,
 ) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let colors = super::highlight::Palette::of(ui.ctx(), font.clone());
@@ -180,7 +246,7 @@ pub(crate) fn text_rows(
     let matches = search.matches.clone();
     area.show_rows(ui, row_height, doc.lines.len(), |ui, range| {
         for i in range {
-            let start = doc.lines[i];
+            let start = doc.lines[i] + base;
             let text = line(&doc.text, &doc.lines, i);
             let end = start + text.len();
             // The matches on this line, in its own offsets.
@@ -204,12 +270,17 @@ pub(crate) fn text_rows(
     });
 }
 
+/// A page read: where it starts in the file, and its text.
+type PageRead = std::io::Result<(usize, String)>;
+
 /// A body kept in a file, read a page at a time.
 pub(crate) struct Pages {
     pub file: Arc<TempBody>,
     pub page: usize,
     pub count: usize,
-    job: Option<(usize, mpsc::Receiver<std::io::Result<String>>)>,
+    /// Where the page shown starts in the file.
+    pub base: usize,
+    job: Option<(usize, mpsc::Receiver<PageRead>)>,
     pub error: Option<String>,
 }
 
@@ -220,6 +291,7 @@ impl Pages {
             file,
             page: 0,
             count,
+            base: 0,
             job: None,
             error: None,
         }
@@ -246,14 +318,20 @@ impl Pages {
         }
     }
 
-    /// A page read: its number and text.
+    /// The page with the byte at `offset`.
+    pub fn page_of(&self, offset: usize) -> usize {
+        (offset / PAGE).min(self.count - 1)
+    }
+
+    /// A page read: its number and text (from `self.base` in the file).
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<(usize, String)> {
         let (page, rx) = self.job.as_ref()?;
         let page = *page;
         match rx.try_recv() {
-            Ok(Ok(text)) => {
+            Ok(Ok((base, text))) => {
                 self.job = None;
                 self.page = page;
+                self.base = base;
                 self.error = None;
                 Some((page, text))
             }
@@ -275,8 +353,8 @@ impl Pages {
 }
 
 /// Page `page` of a body as text, its edges moved to whole UTF-8
-/// characters.
-pub(crate) fn read_page(file: &TempBody, page: usize) -> std::io::Result<String> {
+/// characters: where it starts in the file, and the text.
+pub(crate) fn read_page(file: &TempBody, page: usize) -> std::io::Result<(usize, String)> {
     let start = (page * PAGE) as u64;
     let mut bytes = file.read_range(start, PAGE + 3)?;
     let continuation = |b: u8| b & 0xC0 == 0x80;
@@ -294,7 +372,10 @@ pub(crate) fn read_page(file: &TempBody, page: usize) -> std::io::Result<String>
         end += 1;
     }
     bytes.truncate(end);
-    Ok(String::from_utf8_lossy(&bytes[skip..]).into_owned())
+    Ok((
+        start as usize + skip,
+        String::from_utf8_lossy(&bytes[skip..]).into_owned(),
+    ))
 }
 
 /// A row of the JSON tree as shown.
@@ -452,6 +533,64 @@ fn svg_fonts() -> Arc<resvg::usvg::fontdb::Database> {
         .clone()
 }
 
+/// The most pixels of all of an animation's frames decoded (RGBA, 4
+/// bytes each): beyond it, its first frame only.
+const MAX_ANIMATION_PIXELS: usize = 64 << 20;
+
+/// An image response's frames for the preview, each with how long it
+/// shows: all of an animated GIF's (browsers show delays under 20 ms as
+/// 100 ms), else the one image.
+pub(crate) fn decode_frames(
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<(egui::ColorImage, std::time::Duration)>, String> {
+    use image::AnimationDecoder;
+    if image::guess_format(body).ok() == Some(image::ImageFormat::Gif) {
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(body))
+            .map_err(|e| e.to_string())?;
+        let mut frames = Vec::new();
+        let mut pixels = 0usize;
+        for frame in decoder.into_frames() {
+            let frame = frame.map_err(|e| e.to_string())?;
+            let (num, den) = frame.delay().numer_denom_ms();
+            let ms = num.checked_div(den).unwrap_or(0);
+            let delay = std::time::Duration::from_millis(if ms < 20 { 100 } else { ms as u64 });
+            let buffer = frame.into_buffer();
+            pixels += buffer.width() as usize * buffer.height() as usize;
+            if pixels > MAX_ANIMATION_PIXELS && !frames.is_empty() {
+                break;
+            }
+            let size = [buffer.width() as usize, buffer.height() as usize];
+            frames.push((
+                egui::ColorImage::from_rgba_unmultiplied(size, buffer.as_raw()),
+                delay,
+            ));
+        }
+        if !frames.is_empty() {
+            return Ok(frames);
+        }
+    }
+    decode_image(content_type, body).map(|img| vec![(img, std::time::Duration::ZERO)])
+}
+
+/// The frame of an animation shown `elapsed` seconds after it started,
+/// and how long until the next one.
+pub(crate) fn frame_at(delays: &[std::time::Duration], elapsed: f64) -> (usize, f64) {
+    let total: f64 = delays.iter().map(|d| d.as_secs_f64()).sum();
+    if delays.len() < 2 || total <= 0.0 {
+        return (0, f64::INFINITY);
+    }
+    let mut t = elapsed.rem_euclid(total);
+    for (i, d) in delays.iter().enumerate() {
+        let d = d.as_secs_f64();
+        if t < d {
+            return (i, d - t);
+        }
+        t -= d;
+    }
+    (delays.len() - 1, 0.0)
+}
+
 /// An image response decoded for the preview (PNG, JPEG, GIF's first
 /// frame, WebP, BMP, ICO, SVG).
 pub(crate) fn decode_image(content_type: &str, body: &[u8]) -> Result<egui::ColorImage, String> {
@@ -510,6 +649,18 @@ mod tests {
         for start in line_starts(&wide) {
             assert!(wide.is_char_boundary(start));
         }
+    }
+
+    #[test]
+    fn animation_frames_follow_the_clock() {
+        let d = |ms| std::time::Duration::from_millis(ms);
+        let delays = [d(100), d(200), d(100)];
+        assert_eq!(frame_at(&delays, 0.05).0, 0);
+        assert_eq!(frame_at(&delays, 0.15).0, 1);
+        assert_eq!(frame_at(&delays, 0.35).0, 2);
+        assert_eq!(frame_at(&delays, 0.45).0, 0);
+        assert!((frame_at(&delays, 0.15).1 - 0.15).abs() < 1e-9);
+        assert_eq!(frame_at(&[d(0)], 1.0).0, 0);
     }
 
     #[test]

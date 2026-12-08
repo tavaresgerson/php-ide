@@ -45,6 +45,7 @@ pub mod json;
 pub mod model;
 pub mod oauth2;
 pub mod ops;
+pub mod pac;
 pub mod postman;
 pub mod prepare;
 pub mod proxy;

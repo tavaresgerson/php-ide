@@ -171,11 +171,19 @@ pub struct CollectionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlobalProxy {
     Off,
-    /// `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`.
+    /// `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`; without them,
+    /// the desktop's (GNOME: manual, a PAC URL or WPAD).
     #[default]
     System,
     Manual,
+    /// A PAC file ([`Preferences::pac_url`]).
+    Pac,
+    /// The PAC file WPAD finds.
+    Detect,
 }
+
+/// Response bodies kept in memory up to this size by default (MiB).
+pub const DEFAULT_MEMORY_MIB: u64 = 64;
 
 /// The IDE's transport preferences.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +193,11 @@ pub struct Preferences {
     pub proxy: ProxySettings,
     /// A proxy set by hand leaves local addresses alone.
     pub bypass_local: bool,
+    /// The PAC file of [`GlobalProxy::Pac`]: `http(s)://`, `file://` or a
+    /// path.
+    pub pac_url: String,
+    /// Response bodies larger than this many MiB go to a temporary file.
+    pub memory_mib: u64,
     /// A PEM file of CA certificates to trust ("" none).
     pub ca_file: String,
     /// Keep trusting the system's CA certificates with it.
@@ -200,6 +213,8 @@ impl Default for Preferences {
             proxy_mode: GlobalProxy::System,
             proxy: ProxySettings::default(),
             bypass_local: true,
+            pac_url: String::new(),
+            memory_mib: DEFAULT_MEMORY_MIB,
             ca_file: String::new(),
             keep_system_roots: true,
             client_certs: Vec::new(),
@@ -608,8 +623,16 @@ impl Preferences {
             proxy_mode: match v.pointer("/proxy/mode").and_then(Value::as_str) {
                 Some("off") => GlobalProxy::Off,
                 Some("manual") => GlobalProxy::Manual,
+                Some("pac") => GlobalProxy::Pac,
+                Some("auto") => GlobalProxy::Detect,
                 _ => GlobalProxy::System,
             },
+            pac_url: str_of(v.pointer("/proxy/pacUrl")),
+            memory_mib: v
+                .get("responseMemoryMiB")
+                .and_then(Value::as_u64)
+                .filter(|m| *m > 0)
+                .unwrap_or(d.memory_mib),
             proxy: v
                 .pointer("/proxy/config")
                 .map(proxy_settings_json)
@@ -635,12 +658,16 @@ impl Preferences {
         let p = &self.proxy;
         serde_json::json!({
             "httpVersion": self.http_version.as_str(),
+            "responseMemoryMiB": self.memory_mib,
             "proxy": {
                 "mode": match self.proxy_mode {
                     GlobalProxy::Off => "off",
                     GlobalProxy::System => "system",
                     GlobalProxy::Manual => "manual",
+                    GlobalProxy::Pac => "pac",
+                    GlobalProxy::Detect => "auto",
                 },
+                "pacUrl": self.pac_url,
                 "config": {
                     "protocol": p.protocol,
                     "hostname": p.hostname,
@@ -666,12 +693,31 @@ impl Preferences {
     pub fn proxy(&self) -> Proxy {
         match self.proxy_mode {
             GlobalProxy::Off => Proxy::none(),
-            GlobalProxy::System => Proxy::from_env(),
+            GlobalProxy::System => {
+                let env = Proxy::from_env();
+                if env.is_set() {
+                    env
+                } else {
+                    crate::pac::desktop_proxy().unwrap_or(env)
+                }
+            }
+            GlobalProxy::Pac if !self.pac_url.trim().is_empty() => {
+                Proxy::pac(self.pac_url.trim(), &self.proxy.bypass, self.bypass_local)
+            }
+            GlobalProxy::Pac => Proxy::none(),
+            GlobalProxy::Detect => {
+                Proxy::pac(crate::pac::AUTO, &self.proxy.bypass, self.bypass_local)
+            }
             GlobalProxy::Manual => match self.proxy.url(&Vars::new()) {
                 Some(url) => Proxy::manual(&url, &self.proxy.bypass, self.bypass_local),
                 None => Proxy::none(),
             },
         }
+    }
+
+    /// Bodies larger than this go to a temporary file (bytes).
+    pub fn spill_after(&self) -> usize {
+        (self.memory_mib.max(1) as usize).saturating_mul(1 << 20)
     }
 
     /// The transport's options for every request (the collection and the
@@ -1125,6 +1171,8 @@ mod tests {
                 ..ProxySettings::default()
             },
             bypass_local: true,
+            pac_url: "file:///etc/proxy.pac".into(),
+            memory_mib: 128,
             ca_file: "/etc/corp-ca.pem".into(),
             keep_system_roots: false,
             client_certs: vec![CertEntry {
@@ -1150,5 +1198,16 @@ mod tests {
         assert!(!options.tls.system_roots);
         assert_eq!(options.tls.client_certs.len(), 1);
         assert_eq!(Preferences::from_json(&Value::Null), Preferences::default());
+        assert_eq!(prefs.spill_after(), 128 << 20);
+        let pac = Preferences {
+            proxy_mode: GlobalProxy::Pac,
+            ..prefs.clone()
+        };
+        assert_eq!(pac.proxy().pac.as_deref(), Some("file:///etc/proxy.pac"));
+        let detect = Preferences {
+            proxy_mode: GlobalProxy::Detect,
+            ..prefs
+        };
+        assert_eq!(detect.proxy().pac.as_deref(), Some(crate::pac::AUTO));
     }
 }

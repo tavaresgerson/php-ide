@@ -25,6 +25,9 @@ pub struct Proxy {
     pub no_proxy: Vec<String>,
     /// Loopback hosts (`localhost`, `127.0.0.1`, `::1`) go direct.
     pub bypass_local: bool,
+    /// A PAC file (`http(s)://`, `file://`, or [`crate::pac::AUTO`] for
+    /// WPAD) decides instead of `http`/`https`.
+    pub pac: Option<String>,
 }
 
 impl Default for Proxy {
@@ -34,6 +37,7 @@ impl Default for Proxy {
             https: None,
             no_proxy: Vec::new(),
             bypass_local: true,
+            pac: None,
         }
     }
 }
@@ -70,6 +74,28 @@ impl Proxy {
                 .map(|v| bypass_list(&v))
                 .unwrap_or_default(),
             bypass_local: true,
+            pac: None,
+        }
+    }
+
+    /// A PAC file decides (`location`: its URL, a path, or
+    /// [`crate::pac::AUTO`]).
+    pub fn pac(location: &str, bypass: &str, bypass_local: bool) -> Proxy {
+        Proxy {
+            no_proxy: bypass_list(bypass),
+            bypass_local,
+            pac: Some(location.to_string()),
+            ..Proxy::default()
+        }
+    }
+
+    /// The proxies to try for `url`, in order (`None`: direct): a PAC
+    /// file's list, or the one proxy set.
+    pub fn route(&self, url: &Url) -> Result<Vec<Option<Url>>, Error> {
+        match &self.pac {
+            Some(pac) if self.applies(url).is_some() => Ok(crate::pac::route(pac, url)),
+            Some(_) => Ok(vec![None]),
+            None => Ok(vec![self.try_for_url(url)?]),
         }
     }
 
@@ -81,12 +107,13 @@ impl Proxy {
             https: Some(url.to_string()),
             no_proxy: bypass_list(bypass),
             bypass_local,
+            pac: None,
         }
     }
 
     /// Whether some address goes through a proxy.
     pub fn is_set(&self) -> bool {
-        self.http.is_some() || self.https.is_some()
+        self.http.is_some() || self.https.is_some() || self.pac.is_some()
     }
 
     /// The proxy for `url`, if one applies (an address that does not read
@@ -98,6 +125,9 @@ impl Proxy {
     /// The proxy for `url`, if one applies; a proxy address that is not
     /// one is an error, so a request never goes direct by mistake.
     pub fn try_for_url(&self, url: &Url) -> Result<Option<Url>, Error> {
+        if self.pac.is_some() {
+            return Ok(self.route(url)?.into_iter().next().flatten());
+        }
         let Some(proxy) = self.applies(url) else {
             return Ok(None);
         };
@@ -135,6 +165,9 @@ impl Proxy {
             .any(|rule| bypassed(rule, &host, ip, port))
         {
             return None;
+        }
+        if let Some(pac) = &self.pac {
+            return Some(pac);
         }
         let proxy = match url.scheme() {
             "https" => self.https.as_ref(),
@@ -488,6 +521,7 @@ mod tests {
                 ".internal, api.example.com;*.corp.test 10.0.0.0/8 web.test:8080",
             ),
             bypass_local: true,
+            pac: None,
         };
         let p = |u: &str| {
             proxy

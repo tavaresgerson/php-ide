@@ -957,3 +957,71 @@ fn h3_races_the_addresses() {
     let body = sink.finish().unwrap();
     assert!(body.head.starts_with(b"HTTP/3 GET /race"));
 }
+
+/// A PAC file — over HTTP, as a `file://` URL or a path — picks the proxy
+/// of each address; a proxy that does not answer gives way to the next
+/// of its list; a PAC file that cannot be had sends the request direct.
+#[test]
+fn pac_files_route_requests_with_fallback() {
+    let origin = TestServer::start(version_echo);
+    let proxy = TestProxy::start(ProxyKind::Http, None);
+    let socks = TestProxy::start(ProxyKind::Socks5, None);
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let pac = format!(
+        "function FindProxyForURL(url, host) {{\n\
+           if (shExpMatch(url, '*/socks*')) return 'SOCKS5 {socks}';\n\
+           if (url.indexOf('/direct') >= 0) return 'DIRECT';\n\
+           return 'PROXY 127.0.0.1:{dead}; PROXY {proxy}; DIRECT';\n\
+         }}",
+        socks = socks.addr,
+        proxy = proxy.addr
+    );
+    let served = pac.clone();
+    let pac_server = TestServer::start(move |_| {
+        Reply::bytes(
+            200,
+            "application/x-ns-proxy-autoconfig",
+            served.clone().into_bytes(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let pac_file = dir.path().join("proxy.pac");
+    std::fs::write(&pac_file, &pac).unwrap();
+    let cancel = CancelToken::new();
+    for location in [
+        pac_server.url("/proxy.pac"),
+        url::Url::from_file_path(&pac_file).unwrap().to_string(),
+        pac_file.display().to_string(),
+    ] {
+        let options = Options {
+            proxy: Proxy::pac(&location, "", false),
+            ..Options::default()
+        };
+        let before = (proxy.seen().len(), socks.seen().len());
+        let r = send(&get(&origin.url("/via")), &options, None, &cancel).unwrap();
+        assert!(r.body.starts_with(b"HTTP/1.1 GET /via"), "{location}");
+        assert_eq!(proxy.seen().len(), before.0 + 1, "{location}");
+        send(&get(&origin.url("/socks")), &options, None, &cancel).unwrap();
+        assert_eq!(socks.seen().len(), before.1 + 1, "{location}");
+        send(&get(&origin.url("/direct")), &options, None, &cancel).unwrap();
+        assert_eq!(proxy.seen().len(), before.0 + 1, "{location}: direct");
+    }
+    // Local addresses go direct unless the PAC file is meant for them.
+    let local = Options {
+        proxy: Proxy::pac(&pac_server.url("/proxy.pac"), "", true),
+        ..Options::default()
+    };
+    let before = proxy.seen().len();
+    send(&get(&origin.url("/via")), &local, None, &cancel).unwrap();
+    assert_eq!(proxy.seen().len(), before);
+    // No PAC file to be had: direct.
+    let missing = Options {
+        proxy: Proxy::pac(&format!("http://127.0.0.1:{dead}/none.pac"), "", false),
+        ..Options::default()
+    };
+    let r = send(&get(&origin.url("/via")), &missing, None, &cancel).unwrap();
+    assert!(r.body.starts_with(b"HTTP/1.1 GET /via"));
+}

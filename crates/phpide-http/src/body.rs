@@ -66,6 +66,105 @@ impl PartialEq for TempBody {
     }
 }
 
+impl TempBody {
+    /// A temporary body written by `write` (for what is made from a body,
+    /// such as its pretty-printed form).
+    pub fn create(
+        write: impl FnOnce(&mut dyn Write) -> io::Result<bool>,
+    ) -> io::Result<Option<Arc<TempBody>>> {
+        let file = tempfile::Builder::new()
+            .prefix("phpide-http-body-")
+            .tempfile()?;
+        let (file, path) = file.into_parts();
+        let mut writer = BufWriter::with_capacity(256 << 10, file);
+        if !write(&mut writer)? {
+            return Ok(None);
+        }
+        writer.flush()?;
+        let len = std::fs::metadata(&path)?.len();
+        Ok(Some(Arc::new(TempBody { path, len })))
+    }
+}
+
+/// A JSON body in a file, indented into another (L-26): `None` when it is
+/// not JSON (or `stop` says to give up).
+pub fn reindent_file(
+    body: &TempBody,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<Arc<TempBody>>> {
+    let mut input = io::BufReader::with_capacity(1 << 20, body.open()?);
+    TempBody::create(|out| {
+        let mut r = crate::json::Reindenter::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut pretty = Vec::with_capacity(2 << 20);
+        loop {
+            if stop() {
+                return Ok(false);
+            }
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            pretty.clear();
+            if !r.push(&buf[..n], &mut pretty) {
+                return Ok(false);
+            }
+            out.write_all(&pretty)?;
+        }
+        pretty.clear();
+        let ok = r.finish(&mut pretty);
+        out.write_all(&pretty)?;
+        Ok(ok)
+    })
+}
+
+/// Where `needle` (ASCII, any case) is in a body's file: byte offsets, at
+/// most `limit` of them (`stop` gives up).
+pub fn find_in_file(
+    body: &TempBody,
+    needle: &str,
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Vec<usize>> {
+    let needle = needle.to_ascii_lowercase().into_bytes();
+    let mut found = Vec::new();
+    if needle.is_empty() {
+        return Ok(found);
+    }
+    let mut file = body.open()?;
+    let chunk = 4 << 20;
+    let mut buf: Vec<u8> = Vec::with_capacity(chunk + needle.len());
+    // Where `buf[0]` is in the file.
+    let mut base = 0usize;
+    let mut piece = vec![0u8; chunk];
+    loop {
+        if stop() {
+            break;
+        }
+        let n = file.read(&mut piece)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend(piece[..n].iter().map(u8::to_ascii_lowercase));
+        let mut i = 0;
+        while i + needle.len() <= buf.len() {
+            if buf[i..i + needle.len()] == needle[..] {
+                found.push(base + i);
+                if found.len() >= limit {
+                    return Ok(found);
+                }
+            }
+            i += 1;
+        }
+        // Keep the end that may start a match across the pieces.
+        let keep = (needle.len() - 1).min(buf.len());
+        let drop = buf.len() - keep;
+        buf.drain(..drop);
+        base += drop;
+    }
+    Ok(found)
+}
+
 /// A body as it was read: `head` holds all of it, or (when it went to a
 /// file) its first bytes.
 #[derive(Debug, Default)]
@@ -282,5 +381,45 @@ mod tests {
         sink.write(b"plain").unwrap();
         let kept = decode(sink.finish().unwrap(), "gzip", None, &CancelToken::new()).unwrap();
         assert_eq!(kept.head, b"plain");
+    }
+
+    fn file_of(bytes: &[u8], spill: usize) -> Arc<TempBody> {
+        let mut sink = Sink::new(Some(spill), None);
+        for chunk in bytes.chunks(7) {
+            sink.write(chunk).unwrap();
+        }
+        sink.finish().unwrap().file.unwrap()
+    }
+
+    #[test]
+    fn a_json_file_is_indented_into_another_and_searched() {
+        let json = format!(
+            "[{}]",
+            (0..20_000)
+                .map(|i| format!(r#"{{"id":{i},"tags":[],"name":"Item-{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let file = file_of(json.as_bytes(), 1000);
+        let pretty = reindent_file(&file, &|| false).unwrap().unwrap();
+        let text = std::fs::read_to_string(pretty.path()).unwrap();
+        assert_eq!(Some(text.clone()), crate::json::pretty_text(&json));
+        assert_eq!(pretty.len(), text.len() as u64);
+        // Not JSON: no file.
+        let plain = file_of(b"hello, world, not json at all", 4);
+        assert!(reindent_file(&plain, &|| false).unwrap().is_none());
+        // Found across the reads' edges, any case; the limit holds.
+        let found = find_in_file(&file, "item-19999", 100, &|| false).unwrap();
+        assert_eq!(found, vec![json.find("Item-19999").unwrap()]);
+        assert_eq!(
+            find_in_file(&file, "\"tags\"", 5, &|| false).unwrap().len(),
+            5
+        );
+        assert_eq!(
+            find_in_file(&file, "\"tags\"", usize::MAX, &|| false)
+                .unwrap()
+                .len(),
+            20_000
+        );
     }
 }

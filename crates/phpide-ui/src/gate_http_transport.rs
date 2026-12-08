@@ -251,6 +251,24 @@ fn image_bytes(format: image::ImageFormat) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Three frames of 4×4, shown 50, 100 and 50 ms.
+fn animated_gif() -> Vec<u8> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut out);
+        encoder.set_repeat(Repeat::Infinite).unwrap();
+        for (i, ms) in [50u32, 100, 50].into_iter().enumerate() {
+            let color = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]][i];
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(color));
+            let frame =
+                image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(ms, 1));
+            encoder.encode_frame(frame).unwrap();
+        }
+    }
+    out
+}
+
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="#3b82f6"/><text x="1" y="3" font-size="3">a</text></svg>"##;
 
 fn big_json() -> String {
@@ -280,6 +298,7 @@ fn media(req: &TestRequest) -> Reply {
         "/a.ico" => image("image/x-icon", F::Ico),
         // An image the server does not say is one.
         "/sniffed" => image("application/octet-stream", F::Png),
+        "/anim.gif" => Reply::bytes(200, "image/gif", animated_gif()),
         "/a.svg" => Reply::bytes(200, "image/svg+xml", SVG.as_bytes().to_vec()),
         _ => Reply::text(404, "no"),
     }
@@ -386,6 +405,51 @@ fn gate_http_large_bodies_images_and_binary_examples() {
     button(&mut h, "Save");
     assert_eq!(std::fs::read(&out).unwrap(), big_text());
 
+    // Beyond memory, JSON: indented into another file in a thread and
+    // shown by pages; the search covers all of the body and goes to the
+    // page of each match.
+    fill(&mut h, "URL", &server.url("/big.json"));
+    send(&mut h);
+    assert!(exchange(&h).pages.is_some(), "the body in a file");
+    click(&mut h, "Pretty");
+    step_until(&mut h, "the indented pages", |h| {
+        exchange(h)
+            .pretty_pages
+            .as_ref()
+            .is_some_and(|p| !p.loading() && p.count >= 2)
+    });
+    h.run_steps(3);
+    assert!(
+        exchange(&h)
+            .pretty
+            .text
+            .starts_with("[\n  {\n    \"id\": 0,"),
+        "{}",
+        &exchange(&h).pretty.text[..80]
+    );
+    fill(&mut h, "Search in the response", "item-59999");
+    step_until(&mut h, "the search of the whole body", |h| {
+        !exchange(h).search.running && !exchange(h).search.matches.is_empty()
+    });
+    h.run_steps(2);
+    assert!(exchange(&h).search.whole);
+    assert!(h
+        .query_by_label_contains("match 1 of 1 in the whole body")
+        .is_some());
+    button(&mut h, "Next match");
+    step_until(&mut h, "the page of the match", |h| {
+        let e = exchange(h);
+        e.pretty_pages.as_ref().is_some_and(|p| !p.loading())
+            && e.pretty.text.contains("\"item-59999\"")
+    });
+    let last = exchange(&h).pretty_pages.as_ref().unwrap();
+    assert_eq!(last.page + 1, last.count, "the last page");
+    // The limit is the preferences' own.
+    assert_eq!(
+        phpide_http::config::Preferences::default().spill_after(),
+        64 << 20
+    );
+
     // Images: every format, decoded off the UI thread.
     h.state_mut().http.spill_after = 64 << 20;
     for (path, size) in [
@@ -407,10 +471,27 @@ fn gate_http_large_bodies_images_and_binary_examples() {
         assert_eq!(e.kind, BodyKind::Image, "{path}");
         assert!(e.image_failed.is_none(), "{path}: {:?}", e.image_failed);
         h.run_steps(2);
-        assert!(exchange_mut(&mut h).image.is_some(), "{path}");
+        assert!(!exchange_mut(&mut h).frames.is_empty(), "{path}");
         assert!(h.query_by_label(size).is_some(), "{path}: {size}");
         assert!(h.query_by_label("Response image").is_some(), "{path}");
     }
+
+    // An animated GIF: all its frames, with their delays.
+    fill(&mut h, "URL", &server.url("/anim.gif"));
+    send(&mut h);
+    step_until(&mut h, "the frames", |h| {
+        let e = exchange(h);
+        e.decoded.is_empty() && e.frames.len() == 3
+    });
+    h.run_steps(2);
+    let delays: Vec<u128> = exchange(&h)
+        .frames
+        .iter()
+        .map(|f| f.1.as_millis())
+        .collect();
+    assert_eq!(delays, [50, 100, 50]);
+    assert!(exchange(&h).animation_start.is_some(), "it plays");
+    assert!(h.query_by_label("4 × 4 px · 3 frames").is_some());
 
     // A binary example keeps the bytes, in base64, as Bruno does.
     fill(&mut h, "URL", &server.url("/a.png"));
@@ -438,4 +519,34 @@ fn gate_http_large_bodies_images_and_binary_examples() {
     click(&mut h, "Examples 1");
     assert!(h.query_by_label("Example response image").is_some());
     assert!(h.query_by_label_contains("Binary body:").is_some());
+}
+
+/// The HTTP Client Preferences: a PAC file decides the proxy.
+#[test]
+fn gate_http_pac_preferences() {
+    let origin = TestServer::start(echo);
+    let proxy = TestProxy::start(ProxyKind::Http, None);
+    let pac = format!(
+        "function FindProxyForURL(url, host) {{ return 'PROXY {}; DIRECT'; }}",
+        proxy.addr
+    );
+    let pac_server = TestServer::start(move |_| Reply::text(200, &pac));
+    let prefs_dir = tempfile::tempdir().unwrap();
+    let prefs = prefs_dir.path().join("http-client.json");
+    let (_dir, _api, _request, mut h) = project(&origin.url("/pac"), &prefs);
+    button(&mut h, "HTTP Client Preferences");
+    click(&mut h, "Proxy");
+    choose(&mut h, "Proxy mode", "Automatic configuration (PAC file)");
+    fill(&mut h, "PAC file URL", &pac_server.url("/proxy.pac"));
+    // The test's addresses are local: through the proxy too.
+    click(&mut h, "Local addresses go direct");
+    no_unnamed_controls(&h, "the PAC preferences");
+    button(&mut h, "Save");
+    assert!(h.state().http.prefs_dialog.is_none());
+    let saved = read(&prefs);
+    assert!(saved.contains("\"mode\": \"pac\""), "{saved}");
+    send(&mut h);
+    assert_eq!(outcome_text(&h).unwrap(), "HTTP/1.1 GET /pac cert=false");
+    let seen = proxy.seen();
+    assert!(seen.iter().any(|s| s.ends_with("/pac")), "{seen:?}");
 }

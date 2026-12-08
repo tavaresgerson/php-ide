@@ -130,14 +130,24 @@ pub(crate) struct Exchange {
     /// The tree's rows, for the open paths' signature.
     pub tree_rows: Option<(u64, Arc<Vec<body_view::FlatRow>>)>,
     /// Decoded for the preview (the texture is made on the UI thread).
-    pub decoded: Option<eframe::egui::ColorImage>,
-    pub image: Option<eframe::egui::TextureHandle>,
+    pub decoded: Vec<(eframe::egui::ColorImage, Duration)>,
+    /// The frames made into textures (an animated GIF has several), each
+    /// with how long it shows.
+    pub frames: Vec<(eframe::egui::TextureHandle, Duration)>,
+    /// When the animation started (the UI's clock).
+    pub animation_start: Option<f64>,
     /// Why the image has no preview.
     pub image_failed: Option<String>,
     /// The search of a large text.
     pub search: body_view::Search,
     /// A body kept in a file: its pages.
     pub pages: Option<body_view::Pages>,
+    /// Its JSON indented into another file (made in a thread when Pretty
+    /// first shows), and its pages.
+    pub pretty_pages: Option<body_view::Pages>,
+    pub pretty_job: Option<mpsc::Receiver<Option<Arc<phpide_http::client::TempBody>>>>,
+    /// The body in a file is not JSON to indent.
+    pub pretty_failed: bool,
 }
 
 impl Exchange {
@@ -148,7 +158,7 @@ impl Exchange {
         // The text: all of the body, or the first page of the file.
         let bytes: std::borrow::Cow<[u8]> = match &pages {
             Some(p) => body_view::read_page(&p.file, 0)
-                .map(|t| std::borrow::Cow::Owned(t.into_bytes()))
+                .map(|(_, t)| std::borrow::Cow::Owned(t.into_bytes()))
                 .unwrap_or(std::borrow::Cow::Borrowed(&response.body)),
             None => std::borrow::Cow::Borrowed(&response.body),
         };
@@ -170,7 +180,9 @@ impl Exchange {
         };
         let kind = if response.body_size() == 0 {
             BodyKind::Empty
-        } else if json.is_some() || large_json.is_some() {
+        } else if json.is_some() || large_json.is_some() || (!complete && looks_json) {
+            // A body in a file that looks like JSON is indented when
+            // Pretty shows it.
             BodyKind::Json
         } else if image {
             BodyKind::Image
@@ -196,18 +208,18 @@ impl Exchange {
         };
         let (decoded, image_failed) = if kind == BodyKind::Image {
             if complete {
-                match body_view::decode_image(&ct, &response.body) {
-                    Ok(img) => (Some(img), None),
-                    Err(e) => (None, Some(e)),
+                match body_view::decode_frames(&ct, &response.body) {
+                    Ok(frames) => (frames, None),
+                    Err(e) => (Vec::new(), Some(e)),
                 }
             } else {
                 (
-                    None,
+                    Vec::new(),
                     Some("the image is too large to preview here".to_string()),
                 )
             }
         } else {
-            (None, None)
+            (Vec::new(), None)
         };
         let json_later = json.is_none() && kind == BodyKind::Json && complete;
         let same = pretty == raw;
@@ -229,17 +241,84 @@ impl Exchange {
             json_error: None,
             tree_rows: None,
             decoded,
-            image: None,
+            frames: Vec::new(),
+            animation_start: None,
             image_failed,
             search: body_view::Search::default(),
             pages,
+            pretty_pages: None,
+            pretty_job: None,
+            pretty_failed: false,
         }
     }
 
-    /// A page of the body in a file was read: it is what the views show.
-    pub fn show_page(&mut self, text: String) {
-        self.raw = TextDoc::new(text);
-        self.pretty = self.raw.clone();
+    /// A page of the body in a file (or of its pretty form) was read: it is
+    /// what the views show.
+    pub fn show_page(&mut self, pretty: bool, text: String) {
+        let doc = TextDoc::new(text);
+        if pretty {
+            self.pretty = doc;
+        } else {
+            if self.pretty_pages.is_none() {
+                self.pretty = doc.clone();
+            }
+            self.raw = doc;
+        }
+    }
+
+    /// A body in a file that reads as JSON: its pretty form, made in a
+    /// thread.
+    pub fn start_pretty(&mut self, ctx: &eframe::egui::Context) {
+        let Some(file) = self.pages.as_ref().map(|p| p.file.clone()) else {
+            return;
+        };
+        if self.pretty_pages.is_some() || self.pretty_job.is_some() || self.pretty_failed {
+            return;
+        }
+        let looks_json = self.raw.text.trim_start().starts_with(['{', '['])
+            || self
+                .response
+                .content_type()
+                .to_ascii_lowercase()
+                .contains("json");
+        if !looks_json {
+            self.pretty_failed = true;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("http-body-pretty".into())
+            .spawn(move || {
+                let made = phpide_http::body::reindent_file(&file, &|| false)
+                    .ok()
+                    .flatten();
+                let _ = tx.send(made);
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.pretty_job = Some(rx);
+        }
+    }
+
+    /// The pretty form made: its first page is read.
+    pub fn poll_pretty(&mut self, ctx: &eframe::egui::Context) {
+        let Some(rx) = &self.pretty_job else { return };
+        match rx.try_recv() {
+            Ok(Some(file)) => {
+                let mut pages = body_view::Pages::new(file);
+                pages.open(0, ctx);
+                self.pretty_pages = Some(pages);
+                self.pretty_job = None;
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.pretty_failed = true;
+                self.pretty_job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
     }
 }
 

@@ -41,11 +41,25 @@ pub(crate) fn preferences_path() -> PathBuf {
 }
 
 pub(crate) fn load_preferences() -> Preferences {
+    let fallback = || {
+        // Tests never take the machine's proxy (environment, desktop).
+        #[cfg(test)]
+        {
+            Preferences {
+                proxy_mode: GlobalProxy::Off,
+                ..Preferences::default()
+            }
+        }
+        #[cfg(not(test))]
+        {
+            Preferences::default()
+        }
+    };
     std::fs::read_to_string(preferences_path())
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .map(|v| Preferences::from_json(&v))
-        .unwrap_or_default()
+        .unwrap_or_else(fallback)
 }
 
 pub(crate) fn save_preferences(prefs: &Preferences) -> Result<(), String> {
@@ -101,6 +115,7 @@ pub(crate) fn version_select(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     Ca,
+    Pac,
     Cert(usize),
     Key(usize),
     Pfx(usize),
@@ -126,6 +141,19 @@ impl Files {
 
     /// A file chosen: written where it was asked for (relative to `base`
     /// when it is inside it, as Bruno writes the collection's paths).
+    pub(crate) fn poll_pac(&mut self, ctx: &egui::Context, pac: &mut String) {
+        if self.target == Some(Target::Pac) {
+            match self.picker.poll(ctx) {
+                Ok(Some(path)) => {
+                    *pac = path.display().to_string();
+                    self.target = None;
+                }
+                Ok(None) => {}
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
     pub(crate) fn poll(
         &mut self,
         ctx: &egui::Context,
@@ -133,6 +161,9 @@ impl Files {
         certs: Option<&mut Vec<CertEntry>>,
         base: Option<&Path>,
     ) {
+        if self.target == Some(Target::Pac) {
+            return;
+        }
         match self.picker.poll(ctx) {
             Ok(Some(path)) => {
                 let shown = match base.and_then(|b| path.strip_prefix(b).ok()) {
@@ -462,6 +493,28 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     "For collections and requests that do not choose one. \
                                      HTTP/3 goes over QUIC (UDP) and not through proxies.",
                                 );
+                                ui.add_space(space::S4);
+                                let mut mib = p.memory_mib.to_string();
+                                field(ui, "Body in memory", |ui| {
+                                    let changed = TextInput::new(&mut mib)
+                                        .label("Response body kept in memory (MiB)")
+                                        .hint("64")
+                                        .id_salt("http-preferences-memory")
+                                        .width(100.0)
+                                        .show(ui)
+                                        .changed();
+                                    ui.label("MiB");
+                                    if changed {
+                                        if let Ok(n) = mib.trim().parse::<u64>() {
+                                            p.memory_mib = n.clamp(1, 1 << 20);
+                                        }
+                                    }
+                                });
+                                note(
+                                    ui,
+                                    "Larger response bodies go to a temporary file: shown, \
+                                     searched and pretty-printed a page at a time.",
+                                );
                             }
                             Section::Proxy => {
                                 field(ui, "Proxy", |ui| {
@@ -469,6 +522,8 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                         (GlobalProxy::Off, "No proxy"),
                                         (GlobalProxy::System, "System proxy (environment)"),
                                         (GlobalProxy::Manual, "Manual"),
+                                        (GlobalProxy::Pac, "Automatic configuration (PAC file)"),
+                                        (GlobalProxy::Detect, "Auto-detect (WPAD)"),
                                     ];
                                     let labels: Vec<&str> = modes.iter().map(|m| m.1).collect();
                                     let current =
@@ -492,7 +547,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                             ui,
                                             &format!(
                                                 "HTTP_PROXY: {} · HTTPS_PROXY: {} · NO_PROXY: {}. \
-                                                 Local addresses go direct.",
+                                                 Without them, the desktop's settings \
+                                                 (GNOME: manual, PAC file or WPAD). Local \
+                                                 addresses go direct.",
                                                 shown(&env.http),
                                                 shown(&env.https),
                                                 if env.no_proxy.is_empty() {
@@ -501,6 +558,54 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                                     env.no_proxy.join(",")
                                                 }
                                             ),
+                                        );
+                                    }
+                                    GlobalProxy::Pac | GlobalProxy::Detect => {
+                                        if p.proxy_mode == GlobalProxy::Pac {
+                                            dialog.files.poll_pac(ui.ctx(), &mut p.pac_url);
+                                            field(ui, "PAC file", |ui| {
+                                                TextInput::new(&mut p.pac_url)
+                                                    .label("PAC file URL")
+                                                    .hint("http://wpad.corp/proxy.pac or a file")
+                                                    .id_salt("http-preferences-pac")
+                                                    .width(280.0)
+                                                    .show(ui);
+                                                if Button::new("Browse…")
+                                                    .kind(ButtonKind::Secondary)
+                                                    .show(ui)
+                                                    .clicked()
+                                                {
+                                                    let current = p.pac_url.clone();
+                                                    dialog.files.browse(
+                                                        Target::Pac,
+                                                        &current,
+                                                        None,
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        text_row(
+                                            ui,
+                                            "Bypass",
+                                            "Proxy bypass list",
+                                            &mut p.proxy.bypass,
+                                            "localhost, *.internal",
+                                            false,
+                                            ("http-pac-bypass", id),
+                                        );
+                                        field(ui, "Local addresses", |ui| {
+                                            tick(
+                                                ui,
+                                                &mut p.bypass_local,
+                                                "Local addresses go direct",
+                                            );
+                                            ui.label("Go direct (localhost, 127.0.0.1, ::1)");
+                                        });
+                                        note(
+                                            ui,
+                                            "FindProxyForURL decides each address (DIRECT, \
+                                             PROXY, HTTPS, SOCKS, SOCKS5, tried in order). \
+                                             WPAD looks for http://wpad.<domain>/wpad.dat.",
                                         );
                                     }
                                     GlobalProxy::Manual => {
@@ -590,12 +695,19 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
             app.http.prefs_dialog = Some(dialog);
             return;
         }
+        if dialog.prefs.proxy_mode == GlobalProxy::Pac && dialog.prefs.pac_url.trim().is_empty() {
+            dialog.error = Some("Enter the PAC file's URL (Proxy), or choose another mode".into());
+            dialog.section = Section::Proxy;
+            app.http.prefs_dialog = Some(dialog);
+            return;
+        }
         if dialog.prefs != dialog.original {
             if let Err(e) = save_preferences(&dialog.prefs) {
                 dialog.error = Some(e);
                 app.http.prefs_dialog = Some(dialog);
                 return;
             }
+            app.http.spill_after = dialog.prefs.spill_after();
             app.http.prefs = dialog.prefs;
             app.http.status = "HTTP Client preferences saved".into();
         }

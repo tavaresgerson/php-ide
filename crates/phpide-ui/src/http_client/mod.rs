@@ -162,6 +162,7 @@ impl HttpState {
             export_dialog: None,
             settings_dialog: None,
         };
+        state.spill_after = state.prefs.spill_after();
         if scan {
             state.start_scan();
         }
