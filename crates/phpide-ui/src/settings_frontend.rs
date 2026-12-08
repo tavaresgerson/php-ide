@@ -194,6 +194,55 @@ pub fn page(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         )
         .changed();
 
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new("Moving files").strong());
+    ui.label(
+        egui::RichText::new(
+            "Moving or renaming a JavaScript/TypeScript file or folder updates the imports that \
+             point to it, with the TypeScript server. The files move at once; the imports follow \
+             when the server answers (one step of Edit › Undo Last Refactoring), with progress \
+             and Cancel in the status bar.",
+        )
+        .weak(),
+    );
+    ui.horizontal(|ui| {
+        let label = ui.label("Files moved outside the IDE (git mv, a terminal, another program):");
+        egui::ComboBox::from_id_salt("js-imports-outside")
+            .selected_text(match app.settings.js_imports_on_outside_move.as_str() {
+                "always" => "Update imports",
+                "never" => "Leave imports",
+                _ => "Ask",
+            })
+            .show_ui(ui, |ui| {
+                for (value, text) in [
+                    ("ask", "Ask"),
+                    ("always", "Update imports"),
+                    ("never", "Leave imports"),
+                ] {
+                    changed |= ui
+                        .selectable_value(
+                            &mut app.settings.js_imports_on_outside_move,
+                            value.to_string(),
+                            text,
+                        )
+                        .changed();
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label("Wait for the server's import updates up to");
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut app.settings.js_imports_timeout_secs)
+                    .range(1..=600)
+                    .suffix(" s"),
+            )
+            .labelled_by(label.id)
+            .changed();
+    });
+
     if changed {
         app.persist_settings();
     }

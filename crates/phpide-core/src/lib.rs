@@ -359,6 +359,24 @@ impl Buffer {
         Some(applied)
     }
 
+    /// Applies an edit that belongs with the last one (see
+    /// [`history::History::amend`]): one undo reverts both.
+    pub fn amend(
+        &mut self,
+        changes: text::ChangeSet,
+        after: history::Carets,
+    ) -> Option<std::sync::Arc<text::AppliedChange>> {
+        if changes.is_empty() {
+            return None;
+        }
+        let inverse = changes.invert(self.document.rope());
+        let applied = self.document.apply(&changes)?;
+        self.history.amend(changes, inverse, after);
+        self.dirty = self.history.state_id() != self.saved_state;
+        self.preview = false;
+        Some(applied)
+    }
+
     pub fn insert(&mut self, at: usize, text: &str) {
         self.edit(
             text::ChangeSet::single(at, at, text),

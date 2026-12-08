@@ -5,8 +5,6 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
 use super::*;
 use crate::app_lsp::{client_of, running_client, ServerRef};
 use crate::design::components::{Dialog, ListRow, TextInput};
@@ -119,119 +117,50 @@ pub struct ActionsState {
     selected: usize,
 }
 
-impl IntelState {
-    /// Tests: how many linked ranges the caret has.
-    #[cfg(test)]
-    pub(crate) fn linked_ranges(&self) -> usize {
-        self.linked.as_ref().map_or(0, |l| l.ranges.len())
-    }
-}
-
-/// Ranges edited together (a JSX tag's opening and closing names).
+/// Linked ranges asked for the caret (linked editing): the view keeps
+/// the ranges once they arrive ([`phpide_editor::LinkedEditing`]).
 pub struct LinkedState {
     path: PathBuf,
     revision: u64,
     caret: usize,
-    ranges: Vec<(usize, usize)>,
     rx: Option<mpsc::Receiver<Value>>,
 }
 
-/// JSX may be in these files.
-fn jsx_file(path: &Path) -> bool {
+/// Files whose tags have linked names: JSX (TypeScript) and HTML.
+fn linked_file(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("tsx" | "jsx" | "js")
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("tsx" | "jsx" | "js" | "html" | "htm")
     )
 }
 
-/// The caret is in a tag name: `<Name` or `</Name`.
-fn in_tag_name(doc: &phpide_core::Document, caret: usize) -> bool {
-    let (word, start) = completion::word_around(doc, caret);
-    if word.is_empty() || start == 0 {
-        return false;
-    }
-    let rope = doc.rope();
-    match rope.char(start - 1) {
-        '<' => true,
-        '/' => start >= 2 && rope.char(start - 2) == '<',
-        _ => false,
+/// The word pattern of tag names when the server sends none.
+fn fallback_pattern(path: &Path) -> &'static str {
+    if fe_servers::FeKind::Html.accepts(path) {
+        phpide_editor::linked::HTML_WORD_PATTERN
+    } else {
+        phpide_editor::linked::JSX_TAG_PATTERN
     }
 }
 
-/// Text edits to apply, and the linked ranges once they are applied.
-type Mirror = (Vec<Value>, Vec<(usize, usize)>);
-
-/// The edits that copy a change made inside one linked range to the
-/// others, and the ranges once they are applied. `None` unless the only
-/// change since the ranges were asked lies inside one of them, at the caret.
-fn mirror_linked(doc: &phpide_core::Document, state: &LinkedState, caret: usize) -> Option<Mirror> {
-    let applied = doc.changes_since(state.revision)?;
-    let [set] = applied.as_slice() else {
-        return None;
-    };
-    let [change] = set.changes.changes() else {
-        return None;
-    };
-    let k = state
-        .ranges
-        .iter()
-        .position(|(a, b)| *a <= change.start && change.end <= *b)?;
-    let (a, b) = state.ranges[k];
-    let delta = change.text.chars().count() as isize - (change.end - change.start) as isize;
-    let new_b = (b as isize + delta).max(a as isize) as usize;
-    if !(a <= caret && caret <= new_b) || new_b > doc.len_chars() {
-        return None;
+/// The caret is in a tag name: `<Name`, `</Name`, or the empty name of a
+/// fragment (`<>`, `</>`).
+fn in_tag_name(doc: &phpide_core::Document, caret: usize) -> bool {
+    let rope = doc.rope();
+    let caret = caret.min(rope.len_chars());
+    let name = |c: char| c.is_alphanumeric() || matches!(c, ':' | '-' | '.' | '_' | '$');
+    let mut start = caret;
+    while start > 0 && name(rope.char(start - 1)) {
+        start -= 1;
     }
-    let text = doc.rope().slice(a..new_b).to_string();
-    if text
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '/'))
-    {
-        return None;
+    match start.checked_sub(1).map(|i| rope.char(i)) {
+        Some('<') => true,
+        Some('/') => start >= 2 && rope.char(start - 2) == '<',
+        _ => false,
     }
-    // The ranges in the text as it is now, the edited one first.
-    let shift = |p: usize| {
-        if p >= b {
-            (p as isize + delta) as usize
-        } else {
-            p
-        }
-    };
-    let mut now: Vec<(usize, usize, bool)> = state
-        .ranges
-        .iter()
-        .enumerate()
-        .map(|(j, (s, e))| {
-            if j == k {
-                (a, new_b, false)
-            } else {
-                (shift(*s), shift(*e), true)
-            }
-        })
-        .collect();
-    now.sort_by_key(|r| r.0);
-    let enc = phpide_core::PositionEncoding::Utf16;
-    let mut edits = Vec::new();
-    let mut after = Vec::new();
-    let mut moved: isize = 0;
-    let len = text.chars().count();
-    for (s, e, copy) in now {
-        let start = (s as isize + moved) as usize;
-        if copy {
-            if doc.rope().slice(s..e) != text.as_str() {
-                edits.push(json!({
-                    "range": phpide_lsp::lsp_range(
-                        doc.line_col_encoded(s, enc),
-                        doc.line_col_encoded(e, enc)
-                    ),
-                    "newText": text
-                }));
-            }
-            moved += len as isize - (e - s) as isize;
-        }
-        after.push((start, start + len));
-    }
-    Some((edits, after))
 }
 
 pub struct StructureState {
@@ -484,73 +413,61 @@ impl PhpIdeApp {
 
     // -------------------------------------------------------- linked editing
 
-    /// JSX tags: asks for the linked ranges of the tag name at the caret,
-    /// and copies an edit made in one to the others.
+    /// Linked editing (the name of a JSX or HTML tag and of its closing
+    /// tag): asks the server for the ranges at the caret and hands them to
+    /// the editor view, which copies an edit made in one to the others in
+    /// the same undo step. Asked again when the caret leaves them.
     fn poll_linked_editing(&mut self) {
-        if let Some(state) = self.intel.linked.as_mut() {
-            if let Some(rx) = &state.rx {
-                match rx.try_recv() {
-                    Ok(value) => {
-                        state.rx = None;
-                        let doc = self
-                            .ws
-                            .buffers
-                            .iter()
-                            .find(|b| b.path.as_ref() == Some(&state.path))
-                            .map(|b| &b.document)
-                            .filter(|d| d.revision() == state.revision);
-                        state.ranges = match doc {
-                            Some(doc) => value["ranges"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|r| crate::lsp_features::char_range(doc, r))
-                                .collect(),
-                            None => Vec::new(),
-                        };
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => state.rx = None,
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
-            }
-        }
-        let Some(buf) = self.ws.active_buffer() else {
-            return;
-        };
-        let Some(path) = buf.path.clone().filter(|p| jsx_file(p)) else {
+        let Some(index) = self.editors.focused_buffer(&self.ws) else {
             self.intel.linked = None;
             return;
         };
-        let revision = buf.document.revision();
-        let caret = self.cursor_char.min(buf.document.len_chars());
-        // An edit in one range: the same text in the others.
-        let mirror = self
-            .intel
-            .linked
-            .as_ref()
-            .filter(|s| {
-                s.path == path && s.rx.is_none() && s.revision != revision && s.ranges.len() > 1
-            })
-            .and_then(|s| mirror_linked(&buf.document, s, caret));
-        if let Some((edits, ranges)) = mirror {
-            if !edits.is_empty() {
-                let edit = json!({ "changes": { phpide_lsp::path_to_uri(&path): edits } });
-                self.apply_workspace_edit(&edit, "Rename tag");
+        let buffer = &self.ws.buffers[index];
+        let Some(path) = buffer.path.clone().filter(|p| linked_file(p)) else {
+            self.intel.linked = None;
+            return;
+        };
+        let revision = buffer.document.revision();
+        let answer = match self.intel.linked.as_mut() {
+            Some(state) if state.rx.is_some() => {
+                match state.rx.as_ref().map(mpsc::Receiver::try_recv) {
+                    Some(Ok(value)) => {
+                        state.rx = None;
+                        (state.path == path && state.revision == revision).then_some(value)
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                        state.rx = None;
+                        None
+                    }
+                    _ => None,
+                }
             }
-            let revision = self
-                .ws
-                .active_buffer()
-                .map(|b| b.document.revision())
-                .unwrap_or(revision);
-            self.intel.linked = Some(LinkedState {
-                path,
-                revision,
-                caret: self.cursor_char,
+            _ => None,
+        };
+        let Some((_, view)) = self.editors.focused_view(&self.ws) else {
+            return;
+        };
+        let doc = &self.ws.buffers[index].document;
+        view.sync(doc);
+        let caret = view.primary_caret();
+        if let Some(value) = answer {
+            let ranges: Vec<(usize, usize)> = value["ranges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| crate::lsp_features::char_range(doc, r))
+                .collect();
+            view.linked = phpide_editor::LinkedEditing::new(
                 ranges,
-                rx: None,
-            });
+                value["wordPattern"].as_str(),
+                fallback_pattern(&path),
+            )
+            .filter(|l| l.contains(caret));
+        }
+        if view.linked.as_ref().is_some_and(|l| l.contains(caret)) {
             return;
         }
+        view.linked = None;
         let asked = self
             .intel
             .linked
@@ -559,13 +476,11 @@ impl PhpIdeApp {
         if asked {
             return;
         }
-        if !in_tag_name(&buf.document, caret) {
+        if !in_tag_name(doc, caret) {
             self.intel.linked = None;
             return;
         }
-        let (line, col) = buf
-            .document
-            .line_col_encoded(caret, phpide_core::PositionEncoding::Utf16);
+        let (line, col) = doc.line_col_encoded(caret, phpide_core::PositionEncoding::Utf16);
         self.sync_documents();
         let Some(lsp) = self
             .running_lsp_for(&path)
@@ -579,9 +494,17 @@ impl PhpIdeApp {
             path,
             revision,
             caret,
-            ranges: Vec::new(),
             rx: Some(rx),
         });
+    }
+
+    /// Tests: how many linked ranges the caret has.
+    #[cfg(test)]
+    pub(crate) fn linked_ranges(&mut self) -> usize {
+        self.editors
+            .focused_view(&self.ws)
+            .and_then(|(_, view)| view.linked.as_ref().map(|l| l.ranges().len()))
+            .unwrap_or(0)
     }
 
     // ---------------------------------------------------------- parameter info

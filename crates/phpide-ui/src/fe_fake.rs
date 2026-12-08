@@ -4,12 +4,15 @@
 //!
 //! Its "formatting" collapses runs of spaces (the whole file, a range, or
 //! the line of an on-type request), after an optional delay; its fix-all
-//! turns `let ` into `const `.
+//! turns `let ` into `const `. It can also update relative imports when
+//! files move (`workspace/willRenameFiles`, computed like TypeScript: from
+//! the files it knows, the open ones and the project's on disk) and link
+//! the names of a tag and its closing tag (`linkedEditingRange`).
 
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::path::Path;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use phpide_lsp::{encode_frame, read_frame, LspClient};
@@ -26,6 +29,12 @@ pub struct Fake {
     pub fix_all: Option<&'static str>,
     /// How long it takes to answer a formatting or fix-all request.
     pub delay: Duration,
+    /// Answers `workspace/willRenameFiles`, after this delay.
+    pub will_rename: Option<Duration>,
+    /// Answers `textDocument/linkedEditingRange`, with this word pattern.
+    pub linked: Option<Option<&'static str>>,
+    /// Every message received: its method and document (or request id).
+    pub log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 fn collapse(text: &str) -> String {
@@ -61,11 +70,158 @@ fn char_range(text: &str, range: &Value) -> (usize, usize) {
         .unwrap_or((0, 0))
 }
 
+/// The file a relative import names, among the files the server knows.
+fn resolve(from: &Path, spec: &str, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let base = normalize(&from.parent()?.join(spec));
+    ["", ".ts", ".tsx", ".js", "/index.ts"]
+        .iter()
+        .map(|ext| PathBuf::from(format!("{}{ext}", base.display())))
+        .find(|p| exists(p) && p.extension().is_some())
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The import of `to` from a file in `dir`: `./x`, `../a/x` (no extension).
+fn relative(dir: &Path, to: &Path) -> String {
+    let to = to.with_extension("");
+    let a: Vec<_> = dir.components().collect();
+    let b: Vec<_> = to.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out = String::new();
+    for _ in common..a.len() {
+        out.push_str("../");
+    }
+    if out.is_empty() {
+        out.push_str("./");
+    }
+    let rest: Vec<String> = b[common..]
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    out.push_str(&rest.join("/"));
+    out
+}
+
+/// The edits that keep relative imports right once `renames` are done:
+/// for every file the server knows, its imports of a moved file, and the
+/// imports of a moved file itself (keyed by its old path, as TypeScript 7
+/// does).
+fn rename_edits(
+    root: &Path,
+    docs: &HashMap<String, String>,
+    renames: &[(PathBuf, PathBuf)],
+) -> Value {
+    let mut files: HashMap<PathBuf, String> = HashMap::new();
+    for path in crate::fe_moves::code_files_under(root, 10_000) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            files.insert(path, text);
+        }
+    }
+    for (uri, text) in docs {
+        if let Some(path) = phpide_lsp::uri_to_path(uri) {
+            files.insert(path, text.clone());
+        }
+    }
+    let exists = |p: &Path| files.contains_key(p);
+    let mut changes = serde_json::Map::new();
+    for (path, text) in &files {
+        let new_path = crate::fe_moves::moved_to(path, renames).unwrap_or_else(|| path.clone());
+        let mut edits = Vec::new();
+        for (line_no, line) in text.lines().enumerate() {
+            let Some(from) = line.find(" from '") else {
+                continue;
+            };
+            let start = from + 7;
+            let Some(len) = line[start..].find('\'') else {
+                continue;
+            };
+            let spec = &line[start..start + len];
+            if !spec.starts_with('.') {
+                continue;
+            }
+            let Some(target) = resolve(path, spec, &exists) else {
+                continue;
+            };
+            let new_target = crate::fe_moves::moved_to(&target, renames).unwrap_or(target);
+            let new_spec = relative(new_path.parent().unwrap_or(root), &new_target);
+            if new_spec != spec {
+                edits.push(json!({
+                    "range": {
+                        "start": { "line": line_no, "character": start },
+                        "end": { "line": line_no, "character": start + len }
+                    },
+                    "newText": new_spec
+                }));
+            }
+        }
+        if !edits.is_empty() {
+            changes.insert(phpide_lsp::path_to_uri(path), Value::Array(edits));
+        }
+    }
+    json!({ "changes": changes })
+}
+
+/// The names of the tag at `at` and of its other half (`<div>`/`</div>`,
+/// `<>`/`</>`), in chars.
+fn tag_names(text: &str, at: usize) -> Option<Vec<(usize, usize)>> {
+    let chars: Vec<char> = text.chars().collect();
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | ':' | '_' | '$');
+    let mut start = at.min(chars.len());
+    while start > 0 && name(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at.min(chars.len());
+    while end < chars.len() && name(chars[end]) {
+        end += 1;
+    }
+    let closing = start >= 2 && chars[start - 1] == '/' && chars[start - 2] == '<';
+    if !closing && (start == 0 || chars[start - 1] != '<') {
+        return None;
+    }
+    let tag: String = chars[start..end].iter().collect();
+    let find = |needle: &str, from: usize| -> Option<usize> {
+        let hay: String = chars[from..].iter().collect();
+        hay.find(needle)
+            .map(|byte| from + hay[..byte].chars().count())
+    };
+    if closing {
+        let open = format!("<{tag}");
+        let hay: String = chars[..start].iter().collect();
+        let byte = hay.rfind(&open)?;
+        let at = hay[..byte].chars().count() + 1;
+        Some(vec![(at, at + tag.chars().count()), (start, end)])
+    } else {
+        let close = format!("</{tag}>");
+        let at = find(&close, end)? + 2;
+        Some(vec![(start, end), (at, at + tag.chars().count())])
+    }
+}
+
+fn position(text: &str, at: usize) -> Value {
+    let before: String = text.chars().take(at).collect();
+    let line = before.matches('\n').count();
+    let col = before.rsplit('\n').next().unwrap_or("").chars().count();
+    json!({ "line": line, "character": col })
+}
+
 /// Starts the fake server for `root` and connects a client to it.
 pub fn start(root: &Path, fake: Fake) -> (LspClient, mpsc::Receiver<Value>) {
     let (server_in, client_out) = std::io::pipe().unwrap();
     let (client_in, server_out) = std::io::pipe().unwrap();
-    std::thread::spawn(move || serve(server_in, server_out, fake));
+    let project = root.to_path_buf();
+    std::thread::spawn(move || serve(server_in, server_out, fake, project));
     LspClient::connect_with(
         Box::new(client_out),
         Box::new(client_in),
@@ -79,7 +235,7 @@ pub fn start(root: &Path, fake: Fake) -> (LspClient, mpsc::Receiver<Value>) {
     )
 }
 
-fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake) {
+fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake, root: PathBuf) {
     let mut reader = BufReader::new(input);
     let mut docs: HashMap<String, String> = HashMap::new();
     let (reply_tx, reply_rx) = mpsc::channel::<Value>();
@@ -103,6 +259,14 @@ fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake
             .as_str()
             .unwrap_or("")
             .to_string();
+        if let Some(log) = &fake.log {
+            let what = match method.as_str() {
+                "$/cancelRequest" => format!("{method} {}", params["id"]),
+                _ if id.is_some() => format!("{method} #{}", id.clone().unwrap_or_default()),
+                _ => format!("{method} {uri}"),
+            };
+            log.lock().unwrap().push(what);
+        }
         let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
         let delayed = |result: Value| {
             let tx = reply_tx.clone();
@@ -120,6 +284,14 @@ fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake
                     "documentRangeFormattingProvider": fake.range_formatting,
                     "codeActionProvider": true,
                 });
+                if fake.will_rename.is_some() {
+                    caps["workspace"] = json!({ "fileOperations": { "willRename": {
+                        "filters": [{ "pattern": { "glob": "**/*.{ts,tsx,js}" } }]
+                    } } });
+                }
+                if fake.linked.is_some() {
+                    caps["linkedEditingRangeProvider"] = json!(true);
+                }
                 if let Some((first, more)) = fake.on_type.split_first() {
                     caps["documentOnTypeFormattingProvider"] = json!({
                         "firstTriggerCharacter": first,
@@ -147,6 +319,53 @@ fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake
                         docs.insert(uri, text.to_string());
                     }
                 }
+            }
+            "textDocument/didClose" => {
+                docs.remove(&uri);
+            }
+            "workspace/willRenameFiles" => {
+                let renames: Vec<(PathBuf, PathBuf)> = params["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| {
+                        Some((
+                            phpide_lsp::uri_to_path(f["oldUri"].as_str()?)?,
+                            phpide_lsp::uri_to_path(f["newUri"].as_str()?)?,
+                        ))
+                    })
+                    .collect();
+                // Computed now, from what the server knows now.
+                let result = rename_edits(&root, &docs, &renames);
+                let tx = reply_tx.clone();
+                let (delay, id) = (fake.will_rename.unwrap_or_default(), id.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    let _ = tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                });
+            }
+            "textDocument/linkedEditingRange" => {
+                let text = docs.get(&uri).cloned().unwrap_or_default();
+                let at = char_range(
+                    &text,
+                    &json!({ "start": params["position"], "end": params["position"] }),
+                )
+                .0;
+                let result = match (tag_names(&text, at), fake.linked) {
+                    (Some(ranges), Some(pattern)) => {
+                        let ranges: Vec<Value> = ranges
+                            .iter()
+                            .map(|(s, e)| json!({ "start": position(&text, *s), "end": position(&text, *e) }))
+                            .collect();
+                        let mut answer = json!({ "ranges": ranges });
+                        if let Some(pattern) = pattern {
+                            answer["wordPattern"] = json!(pattern);
+                        }
+                        answer
+                    }
+                    _ => Value::Null,
+                };
+                let _ = reply_tx.send(reply(result));
             }
             "textDocument/formatting" => {
                 let text = docs.get(&uri).cloned().unwrap_or_default();
@@ -210,6 +429,23 @@ fn serve(input: std::io::PipeReader, mut output: std::io::PipeWriter, fake: Fake
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_and_tag_names_are_found() {
+        assert_eq!(
+            relative(Path::new("/p/src"), Path::new("/p/src/lib/a.ts")),
+            "./lib/a"
+        );
+        assert_eq!(
+            relative(Path::new("/p/src/x/y"), Path::new("/p/src/a.ts")),
+            "../../a"
+        );
+        let text = "<div>hi</div> <></>";
+        assert_eq!(tag_names(text, 2), Some(vec![(1, 4), (9, 12)]));
+        assert_eq!(tag_names(text, 10), Some(vec![(1, 4), (9, 12)]));
+        assert_eq!(tag_names(text, 15), Some(vec![(15, 15), (18, 18)]));
+        assert_eq!(tag_names(text, 6), None);
+    }
 
     #[test]
     fn collapsing_keeps_indentation() {

@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod file_ops;
 pub mod files;
 pub mod git;
+pub mod moves;
 pub mod system_fonts;
 pub mod vcs;
 pub mod windows;

@@ -73,6 +73,7 @@ pub fn status_bar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     None => language_server_widget(app, ui),
                 }
                 save_actions_widget(app, ui);
+                imports_widget(app, ui);
                 fe_install_widget(app, ui);
                 debug_listen_widget(app, ui);
                 readonly_widget(app, ui);
@@ -594,6 +595,76 @@ fn save_actions_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     egui::Popup::menu(&response).show(|ui| {
         if menu_item(ui, Some(IconId::Close), "Cancel (save as is)", "", true).clicked() {
             app.cancel_save_actions();
+            ui.close();
+        }
+    });
+}
+
+/// Imports updated after a move: in progress (with Cancel), or offered
+/// for files moved outside the IDE.
+fn imports_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
+    if let Some((moved, elapsed)) = app.moves.progress() {
+        let tooltip = if moved == 0 {
+            "Reading the moved files — click to cancel".to_string()
+        } else {
+            format!(
+                "{} moved; the language server is computing the imports to update ({} s) — \
+                 click to cancel",
+                crate::fe_moves::count(moved, "item"),
+                elapsed.as_secs()
+            )
+        };
+        let response = StatusItem::new("Updating imports…")
+            .icon(IconId::Loader)
+            .tooltip(tooltip)
+            .show(ui);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        egui::Popup::menu(&response).show(|ui| {
+            if menu_item(
+                ui,
+                Some(IconId::Close),
+                "Cancel (leave the imports)",
+                "",
+                true,
+            )
+            .clicked()
+            {
+                app.cancel_import_updates();
+                ui.close();
+            }
+        });
+        return;
+    }
+    let Some(pending) = &app.moves.pending else {
+        return;
+    };
+    let response = StatusItem::new("Update imports?")
+        .icon(IconId::Info)
+        .tone(Tone::Info)
+        .tooltip(pending.question())
+        .show(ui);
+    egui::Popup::menu(&response).show(|ui| {
+        if menu_item(ui, Some(IconId::Success), "Update Imports", "", true).clicked() {
+            app.answer_moved_outside(true);
+            ui.close();
+        }
+        if menu_item(ui, Some(IconId::Close), "Ignore", "", true).clicked() {
+            app.answer_moved_outside(false);
+            ui.close();
+        }
+        if menu_item(
+            ui,
+            Some(IconId::Settings),
+            "Always Update Imports",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.settings.js_imports_on_outside_move = "always".to_string();
+            app.persist_settings();
+            app.answer_moved_outside(true);
             ui.close();
         }
     });

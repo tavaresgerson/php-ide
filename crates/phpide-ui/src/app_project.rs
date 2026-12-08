@@ -148,6 +148,7 @@ impl PhpIdeApp {
             inspections: lens::InspectionsSummary::default(),
             fe,
             refactor_undo: workspace_edit::UndoStack::default(),
+            moves: Default::default(),
             lens_hover: None,
             terminal: Default::default(),
             recovery: Default::default(),
@@ -307,6 +308,7 @@ impl PhpIdeApp {
             fe_servers::FeServers::empty()
         };
         self.watcher = start_watcher(&root);
+        self.moves = Default::default();
         self.lsp_init = None;
         self.lsp_opened.clear();
         self.lsp_mirrors.clear();
@@ -455,6 +457,7 @@ impl PhpIdeApp {
         self.lsp_mirrors.clear();
         self.lsp_raw_diagnostics.clear();
         self.watcher = None;
+        self.moves = Default::default();
         let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
         self.ws = Workspace::unscanned(home.clone());
         self.files = services::files::ProjectFiles::new(home.clone());
@@ -626,10 +629,32 @@ impl PhpIdeApp {
         if let Some(watcher) = &self.watcher {
             let mut any = false;
             let mut files = Vec::new();
+            let mut seen = Vec::new();
             while let Ok(batch) = watcher.changes.try_recv() {
                 any |= batch.relevant;
+                self.moves.detector.learn(batch.known);
+                seen.extend(batch.renames);
+                for (path, change) in &batch.files {
+                    let sig = || batch.sigs.iter().find(|(p, _)| p == path).map(|(_, s)| *s);
+                    seen.push(match change {
+                        phpide_lsp::FileChange::Created if batch.dirs.contains(path) => {
+                            crate::fe_moves::Seen::CreatedDir(path.clone())
+                        }
+                        phpide_lsp::FileChange::Created => {
+                            crate::fe_moves::Seen::Created(path.clone(), sig())
+                        }
+                        phpide_lsp::FileChange::Changed => {
+                            crate::fe_moves::Seen::Changed(path.clone(), sig())
+                        }
+                        phpide_lsp::FileChange::Deleted => {
+                            crate::fe_moves::Seen::Deleted(path.clone())
+                        }
+                    });
+                }
                 files.extend(batch.files);
             }
+            // Moves made outside the IDE (paired once changes settle).
+            self.moves.detector.observe(seen, Instant::now());
             if !files.is_empty() {
                 // The frontend servers watch their own files (tsconfig,
                 // node_modules, the linters' configuration).
@@ -941,12 +966,21 @@ fn watched_file(path: &Path) -> bool {
 }
 
 /// One batch of changes on disk.
+#[derive(Default)]
 pub(crate) struct WatchBatch {
     /// A change the project view, buffers, Composer or the HTTP Client
     /// care about.
     pub(crate) relevant: bool,
     /// Every changed file, for the frontend servers' watchers.
     pub(crate) files: Vec<(PathBuf, phpide_lsp::FileChange)>,
+    /// Renames the system reported whole (both paths), files and folders.
+    pub(crate) renames: Vec<crate::fe_moves::Seen>,
+    /// Content signatures of the code files created or changed.
+    pub(crate) sigs: Vec<(PathBuf, crate::fe_moves::Sig)>,
+    /// Signatures of the project's code files (the scan at the start).
+    pub(crate) known: Vec<(PathBuf, crate::fe_moves::Sig)>,
+    /// The created paths that are folders.
+    pub(crate) dirs: Vec<PathBuf>,
 }
 
 /// Watches the project for changes made outside the IDE.
@@ -970,6 +1004,19 @@ pub(crate) fn start_watcher(root: &Path) -> Option<ProjectWatcher> {
 
 fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
     let (tx, rx) = mpsc::channel();
+    // The code files' content, so a file deleted later is recognised where
+    // it reappears (a move outside the IDE).
+    {
+        let tx = tx.clone();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let known = crate::fe_moves::scan(&root);
+            let _ = tx.send(WatchBatch {
+                known,
+                ..Default::default()
+            });
+        });
+    }
     let handler = |tx: mpsc::Sender<WatchBatch>| {
         move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
@@ -993,12 +1040,30 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
                 let files: Vec<(PathBuf, FileChange)> = event
                     .paths
                     .iter()
-                    .filter(|p| outside_git(p))
-                    .map(|p| {
+                    .enumerate()
+                    .filter(|(_, p)| outside_git(p))
+                    .map(|(index, p)| {
+                        use notify::event::{ModifyKind, RenameMode};
                         let change = match event.kind {
                             notify::EventKind::Create(_) => FileChange::Created,
                             notify::EventKind::Remove(_) => FileChange::Deleted,
-                            notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                            // The halves of a rename say which they are (the
+                            // file may have moved again by now: no guessing
+                            // from what is on disk).
+                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                                FileChange::Deleted
+                            }
+                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                                FileChange::Created
+                            }
+                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                                if index == 0 {
+                                    FileChange::Deleted
+                                } else {
+                                    FileChange::Created
+                                }
+                            }
+                            notify::EventKind::Modify(ModifyKind::Name(_)) => {
                                 if p.exists() {
                                     FileChange::Created
                                 } else {
@@ -1010,8 +1075,41 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
                         (p.clone(), change)
                     })
                     .collect();
+                // Both halves of a rename (inotify pairs them): a move.
+                let renames = match (&event.kind, event.paths.as_slice()) {
+                    (
+                        notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                            notify::event::RenameMode::Both,
+                        )),
+                        [from, to],
+                    ) if outside_git(from) && outside_git(to) => {
+                        crate::fe_moves::rename_seen(from, to, to.is_dir())
+                            .into_iter()
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let dirs = files
+                    .iter()
+                    .filter(|(path, change)| *change == FileChange::Created && path.is_dir())
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                let sigs = files
+                    .iter()
+                    .filter(|(_, change)| *change != FileChange::Deleted)
+                    .filter_map(|(path, _)| {
+                        crate::fe_moves::signature(path).map(|sig| (path.clone(), sig))
+                    })
+                    .collect();
                 if relevant || !files.is_empty() {
-                    let _ = tx.send(WatchBatch { relevant, files });
+                    let _ = tx.send(WatchBatch {
+                        relevant,
+                        files,
+                        renames,
+                        sigs,
+                        known: Vec::new(),
+                        dirs,
+                    });
                 }
             }
         }
@@ -1052,9 +1150,16 @@ mod watcher_tests {
         let watcher = start_watcher_with(dir.path(), false).expect("a watcher");
         assert!(watcher.polling);
         std::fs::write(dir.path().join("src/New.php"), "<?php\n").unwrap();
-        watcher
-            .changes
-            .recv_timeout(Duration::from_secs(15))
-            .expect("the change, by polling");
+        let started = std::time::Instant::now();
+        loop {
+            let batch = watcher
+                .changes
+                .recv_timeout(Duration::from_secs(15))
+                .expect("the change, by polling");
+            if !batch.files.is_empty() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(15));
+        }
     }
 }

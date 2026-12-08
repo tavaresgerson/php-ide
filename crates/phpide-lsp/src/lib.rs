@@ -1495,6 +1495,14 @@ impl LspClient {
         self.request("workspace/willRenameFiles", file_renames(renames))
     }
 
+    /// [`Self::will_rename_files`] with its request id, to cancel it.
+    pub fn will_rename_files_with_id(
+        &self,
+        renames: &[(PathBuf, PathBuf)],
+    ) -> (i64, mpsc::Receiver<Value>) {
+        self.request_with_id("workspace/willRenameFiles", file_renames(renames))
+    }
+
     /// `workspace/didRenameFiles`.
     pub fn did_rename_files(&self, renames: &[(PathBuf, PathBuf)]) {
         self.notify("workspace/didRenameFiles", file_renames(renames));

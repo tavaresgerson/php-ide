@@ -329,16 +329,33 @@ impl PhpIdeApp {
             (edit.new_text.clone(), Vec::new())
         };
         let start = edit.start_char.min(edit.end_char);
-        buf.edit(
-            phpide_core::ChangeSet::single(start, edit.end_char.max(start), text.clone()),
-            phpide_core::EditKind::Other,
-            Vec::new(),
-            Vec::new(),
-        );
+        let changes = phpide_core::ChangeSet::single(start, edit.end_char.max(start), text.clone());
+        let mut end = start + text.chars().count();
+        // A plain item goes through the editor view, as typing would: a
+        // JSX or HTML tag name completed renames its closing tag too.
+        let through_view = if snippet {
+            None
+        } else {
+            self.editors
+                .apply_to_active(&mut self.ws, changes.clone(), end)
+        };
+        let Some(buf) = self.ws.active_buffer_mut() else {
+            return;
+        };
+        match through_view {
+            Some(caret) => end = caret,
+            None => {
+                buf.edit(
+                    changes,
+                    phpide_core::EditKind::Other,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+        }
         buf.break_undo_group();
         let revision = buf.document.revision();
         let path = buf.path.clone();
-        let end = start + text.chars().count();
         // The stops and the end of the insertion move with the import
         // edits below: track them as one session.
         let mut tracked = SnippetSession {

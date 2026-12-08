@@ -8,6 +8,7 @@
 
 pub mod decorations;
 pub mod edit;
+pub mod linked;
 pub mod markdown;
 pub mod movement;
 pub mod selection;
@@ -17,6 +18,7 @@ pub mod textutil;
 pub mod view;
 
 pub use edit::{Edit, EditConfig};
+pub use linked::LinkedEditing;
 pub use markdown::MarkdownEdit;
 pub use movement::{LineVisibility, Motion};
 pub use selection::{Range, Selection};

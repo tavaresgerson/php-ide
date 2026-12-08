@@ -27,7 +27,7 @@ pub use surfaces::{
     Confirm, ConfirmKind, ConfirmResponse, Dialog, DialogResponse, EmptyState, PanelHeader,
     ProgressBar, Spinner, SplitAxis, StatusItem,
 };
-pub use toast::{toast_card, Toast, Toasts};
+pub use toast::{toast_card, Toast, ToastEvent, Toasts};
 
 use eframe::egui::{self, epaint::PathShape, Color32, FontId, Rect, Response, Stroke};
 use phpide_icons::{paths, IconId};

@@ -1,5 +1,7 @@
 //! Toast notifications: short messages in the bottom-right corner that
-//! expire on their own (errors stay until dismissed).
+//! expire on their own (errors stay until dismissed). A toast with actions
+//! (buttons) stays until one is chosen or it is dismissed; [`Toasts::show`]
+//! reports which.
 
 use eframe::egui::{self, CornerRadius, Stroke};
 use phpide_icons::IconId;
@@ -15,8 +17,21 @@ pub struct Toast {
     pub tone: Tone,
     pub title: String,
     pub body: Option<String>,
+    /// Buttons under the text.
+    pub actions: Vec<String>,
+    /// Names the toast for whoever handles its actions.
+    pub key: Option<String>,
     /// `ctx` time when it was shown; set by [`Toasts::push`].
     created: f64,
+}
+
+/// What the user did with a toast that has a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastEvent {
+    /// The action at this index was chosen.
+    Action(String, usize),
+    /// Closed without choosing.
+    Dismissed(String),
 }
 
 impl Toast {
@@ -25,8 +40,21 @@ impl Toast {
             tone,
             title: title.into(),
             body: None,
+            actions: Vec::new(),
+            key: None,
             created: f64::NAN,
         }
+    }
+
+    /// A button under the text (the toast then stays until it is used).
+    pub fn action(mut self, label: impl Into<String>) -> Self {
+        self.actions.push(label.into());
+        self
+    }
+
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
     }
 
     pub fn body(mut self, body: impl Into<String>) -> Self {
@@ -35,7 +63,7 @@ impl Toast {
     }
 
     fn expires(&self) -> bool {
-        self.tone != Tone::Error
+        self.tone != Tone::Error && self.actions.is_empty()
     }
 }
 
@@ -61,9 +89,20 @@ impl Toasts {
         self.items.is_empty()
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    /// Removes the toasts with this key.
+    pub fn remove(&mut self, key: &str) {
+        self.items.retain(|t| t.key.as_deref() != Some(key));
+    }
+
+    /// The toast with this key, if shown.
+    pub fn get(&self, key: &str) -> Option<&Toast> {
+        self.items.iter().find(|t| t.key.as_deref() == Some(key))
+    }
+
+    /// Draws the toasts; returns what was done to one with a key.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<ToastEvent> {
         if self.items.is_empty() {
-            return;
+            return None;
         }
         let now = ctx.input(|i| i.time);
         for toast in &mut self.items {
@@ -76,29 +115,40 @@ impl Toasts {
         if self.items.iter().any(Toast::expires) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
-        let mut dismissed = None;
+        let mut used = None;
         egui::Area::new(egui::Id::new("phpide-toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-space::S6, -40.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = space::S4;
                 for (index, toast) in self.items.iter().enumerate() {
-                    if toast_card(ui, toast) {
-                        dismissed = Some(index);
+                    if let Some(choice) = toast_card_actions(ui, toast) {
+                        used = Some((index, choice));
                     }
                 }
             });
-        if let Some(index) = dismissed {
-            self.items.remove(index);
-        }
+        let (index, choice) = used?;
+        let toast = self.items.remove(index);
+        let key = toast.key?;
+        Some(match choice {
+            Some(action) => ToastEvent::Action(key, action),
+            None => ToastEvent::Dismissed(key),
+        })
     }
 }
 
 /// Draws one toast; returns true when its close button was clicked.
 pub fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> bool {
+    toast_card_actions(ui, toast) == Some(None)
+}
+
+/// Draws one toast: `Some(None)` when it was closed, `Some(Some(i))` when
+/// its action `i` was chosen.
+fn toast_card_actions(ui: &mut egui::Ui, toast: &Toast) -> Option<Option<usize>> {
     let theme = theme(ui);
     let p = theme.palette;
     let mut closed = false;
+    let mut chosen = None;
     egui::Frame::new()
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0, p.border_subtle))
@@ -135,13 +185,31 @@ pub fn toast_card(ui: &mut egui::Ui, toast: &Toast) -> bool {
                                 .color(p.text_secondary),
                         );
                     }
+                    if !toast.actions.is_empty() {
+                        ui.add_space(space::S2);
+                        ui.horizontal(|ui| {
+                            for (index, label) in toast.actions.iter().enumerate() {
+                                let button = if index == 0 {
+                                    super::Button::primary(label)
+                                } else {
+                                    super::Button::new(label)
+                                };
+                                if button.show(ui).clicked() {
+                                    chosen = Some(index);
+                                }
+                            }
+                        });
+                    }
                 });
                 if IconButton::new(IconId::Close, "Dismiss").show(ui).clicked() {
                     closed = true;
                 }
             });
         });
-    closed
+    if let Some(index) = chosen {
+        return Some(Some(index));
+    }
+    closed.then_some(None)
 }
 
 #[cfg(test)]
@@ -158,13 +226,21 @@ mod tests {
             time: Some(0.0),
             ..Default::default()
         };
-        ctx.run_ui(input.clone(), |ui| toasts.show(ui.ctx()))
-            .drop_without_applying_deltas();
-        assert_eq!(toasts.len(), 2);
+        toasts.push(Toast::new(Tone::Info, "Moved").key("k").action("Update"));
+        ctx.run_ui(input.clone(), |ui| {
+            toasts.show(ui.ctx());
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(toasts.len(), 3);
         input.time = Some(LIFETIME_SECONDS + 1.0);
-        ctx.run_ui(input, |ui| toasts.show(ui.ctx()))
-            .drop_without_applying_deltas();
-        assert_eq!(toasts.len(), 1);
+        ctx.run_ui(input, |ui| {
+            toasts.show(ui.ctx());
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(toasts.len(), 2, "errors and toasts with actions stay");
         assert_eq!(toasts.items[0].tone, Tone::Error);
+        assert!(toasts.get("k").is_some());
+        toasts.remove("k");
+        assert_eq!(toasts.len(), 1);
     }
 }

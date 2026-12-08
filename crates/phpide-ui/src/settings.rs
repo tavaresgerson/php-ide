@@ -221,6 +221,11 @@ pub struct Settings {
     /// Reformat while typing (`}`, `;`, Enter), with the project's
     /// formatter.
     pub js_format_on_type: bool,
+    /// Files moved outside the IDE (`git mv`, a terminal): "ask" offers to
+    /// update their imports, "always" updates them, "never" leaves them.
+    pub js_imports_on_outside_move: String,
+    /// How long a move waits for the servers' import updates, in seconds.
+    pub js_imports_timeout_secs: u64,
     /// Minimap to the right of the text (Settings › Editor › General).
     pub minimap: bool,
     /// "narrow", "normal" or "wide".
@@ -328,6 +333,8 @@ impl Default for Settings {
             js_save_reformat: false,
             js_save_timeout_secs: 30,
             js_format_on_type: false,
+            js_imports_on_outside_move: "ask".to_string(),
+            js_imports_timeout_secs: 15,
             minimap: true,
             minimap_width: "normal".to_string(),
             minimap_render: "characters".to_string(),
@@ -607,6 +614,11 @@ impl Settings {
                 *slot = value;
             }
         }
+        if let Some(value) = v["js_imports_on_outside_move"].as_str() {
+            if matches!(value, "ask" | "always" | "never") {
+                s.js_imports_on_outside_move = value.to_string();
+            }
+        }
         if let Some(value) = v["minimap"].as_bool() {
             s.minimap = value;
         }
@@ -647,6 +659,9 @@ impl Settings {
         }
         if let Some(value) = v["js_save_timeout_secs"].as_u64() {
             s.js_save_timeout_secs = value.clamp(1, 600);
+        }
+        if let Some(value) = v["js_imports_timeout_secs"].as_u64() {
+            s.js_imports_timeout_secs = value.clamp(1, 600);
         }
         (s, report.recovered)
     }
@@ -743,6 +758,8 @@ impl Settings {
         v["js_save_reformat"] = json!(self.js_save_reformat);
         v["js_save_timeout_secs"] = json!(self.js_save_timeout_secs);
         v["js_format_on_type"] = json!(self.js_format_on_type);
+        v["js_imports_on_outside_move"] = json!(self.js_imports_on_outside_move);
+        v["js_imports_timeout_secs"] = json!(self.js_imports_timeout_secs);
         v["minimap"] = json!(self.minimap);
         v["minimap_width"] = json!(self.minimap_width);
         v["minimap_render"] = json!(self.minimap_render);

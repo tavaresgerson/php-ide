@@ -31,6 +31,7 @@ mod exec;
 mod fe_fake;
 mod fe_format;
 mod fe_install;
+mod fe_moves;
 mod fe_servers;
 mod file_templates;
 mod header;
@@ -366,6 +367,8 @@ struct PhpIdeApp {
     fe_install_confirm: Option<fe_install::Install>,
     /// Actions on save in progress (each file saved when its actions end).
     save_actions: save_actions::SaveActions,
+    /// Files moved (in the IDE or outside it) and their imports updated.
+    moves: fe_moves::Moves,
 
     /// Descoberta do projeto Composer (T-PHP-030-01/02).
     composer: Option<phpide_php::composer::ComposerInfo>,
@@ -574,6 +577,7 @@ impl PhpIdeApp {
             }
         }
         self.poll_watcher(ctx);
+        self.poll_moves();
         if !self.welcome_open {
             self.poll_project_services(ctx);
             self.poll_vcs(ctx);
@@ -675,6 +679,7 @@ impl PhpIdeApp {
         if self.intel.on_type_due.is_some()
             || self.intel.on_type.is_some()
             || self.save_actions.busy()
+            || self.moves.busy()
             || self.fe_install.as_ref().is_some_and(|j| j.running())
         {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -683,7 +688,17 @@ impl PhpIdeApp {
         if self.tw.is_visible(ToolWindow::Notifications) {
             self.event_log.mark_read();
         }
-        self.toasts.show(ctx);
+        match self.toasts.show(ctx) {
+            Some(design::components::ToastEvent::Action(key, action))
+                if key == fe_moves::TOAST_KEY =>
+            {
+                self.answer_moved_outside(action == 0);
+            }
+            Some(design::components::ToastEvent::Dismissed(key)) if key == fe_moves::TOAST_KEY => {
+                self.answer_moved_outside(false);
+            }
+            _ => {}
+        }
         self.completion_popup(ctx);
         self.context_actions_popup(ctx);
         self.file_structure_popup(ctx);
@@ -820,6 +835,8 @@ mod gate_db_explorer;
 mod gate_db_nosql;
 #[cfg(test)]
 mod gate_db_transfer;
+#[cfg(test)]
+mod gate_fe_edit;
 #[cfg(test)]
 mod gate_git;
 #[cfg(test)]
