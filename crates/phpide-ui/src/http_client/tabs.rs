@@ -391,6 +391,11 @@ pub(crate) struct RequestTab {
     /// The GraphQL schema read by introspection (or why not).
     pub schema: Option<Result<Arc<phpide_http::graphql::Schema>, String>>,
     pub schema_job: Option<mpsc::Receiver<Result<phpide_http::graphql::Schema, String>>>,
+    /// Where the schema came from: introspection, a file, kept from an
+    /// earlier session (L-31).
+    pub schema_origin: String,
+    /// Load Schema from File…'s chooser.
+    pub schema_file: super::dialogs::Picker,
     /// Save errors and other notes.
     pub status: String,
     /// The example open in the Examples section.
@@ -510,6 +515,8 @@ impl RequestTabs {
             headers_grid: crate::design::components::DataGridState::new(),
             schema: None,
             schema_job: None,
+            schema_origin: String::new(),
+            schema_file: Default::default(),
             status: String::new(),
             example: None,
             confirm_delete_example: None,
@@ -626,6 +633,9 @@ impl RequestTabs {
             if let Some(rx) = &tab.schema_job {
                 match rx.try_recv() {
                     Ok(result) => {
+                        if result.is_ok() {
+                            tab.schema_origin = "introspection, kept for next time".into();
+                        }
                         tab.schema = Some(result.map(Arc::new));
                         tab.schema_job = None;
                     }
@@ -822,6 +832,9 @@ pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
     };
     let (tx, rx) = mpsc::channel();
     let jar = setup.cookies;
+    // Kept for the collection and the endpoint (L-31).
+    let root = setup.collection.root.clone();
+    let url = tab.file.value.url.clone();
     std::thread::spawn(move || {
         let result = client::send(&wire, &options, Some(jar.as_ref()), &CancelToken::new())
             .map_err(|e| e.to_string())
@@ -829,7 +842,10 @@ pub(crate) fn fetch_schema(tab: &mut RequestTab, setup: SendSetup) {
                 if r.status >= 400 {
                     Err(format!("The server answered {} {}", r.status, r.reason))
                 } else {
-                    phpide_http::graphql::Schema::from_introspection(&r.body)
+                    let schema = phpide_http::graphql::Schema::from_introspection(&r.body)?;
+                    let text = String::from_utf8_lossy(&r.body);
+                    let _ = super::graphql_cache::save(&root, &url, &text, "introspection");
+                    Ok(schema)
                 }
             });
         let _ = tx.send(result);

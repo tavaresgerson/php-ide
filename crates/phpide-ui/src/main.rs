@@ -831,6 +831,8 @@ mod gate_http_client;
 #[cfg(test)]
 mod gate_http_collections;
 #[cfg(test)]
+mod gate_http_graphql;
+#[cfg(test)]
 mod gate_http_runner;
 #[cfg(test)]
 mod gate_http_runs;

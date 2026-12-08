@@ -39,6 +39,8 @@ pub(crate) enum ViewAction {
     ClearCookies,
     ClearRuntime,
     FetchSchema,
+    /// A schema file chosen (Load Schema from File…, L-31).
+    LoadSchema(std::path::PathBuf),
     /// HTTP Client Preferences (proxy, CA, certificates, version).
     Preferences,
 }
@@ -806,6 +808,7 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
     let p = crate::design::current(ui.ctx()).palette;
     let fetching = tab.schema_job.is_some();
     let schema = tab.schema.clone();
+    let schema_origin = tab.schema_origin.clone();
     let body = &mut tab.file.value.body;
     ui.horizontal(|ui| {
         let unknown = format!("Other ({})", body.mode.bru_name());
@@ -887,12 +890,26 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
         }
         BodyMode::MultipartForm => multipart(ui, id, &mut body.multipart),
         BodyMode::GraphQl => {
+            // The schema file chosen (Load Schema from File…).
+            match tab.schema_file.poll(ui.ctx()) {
+                Ok(Some(file)) => actions.push(ViewAction::LoadSchema(file)),
+                Ok(None) => {}
+                Err(e) => tab.schema = Some(Err(e)),
+            }
+            let body = &mut tab.file.value.body;
+            let mut browse = false;
             ui.horizontal(|ui| {
                 label(ui, "Query");
                 ui.add_space(space::S4);
+                // Fetch, or refresh a schema there is (L-31).
+                let fetch = if matches!(schema, Some(Ok(_))) {
+                    "Refresh Schema"
+                } else {
+                    "Fetch Schema"
+                };
                 if fetching {
                     let _ = Spinner::show(ui, 14.0);
-                } else if Button::new("Fetch Schema")
+                } else if Button::new(fetch)
                     .icon(IconId::Refresh)
                     .kind(ButtonKind::Ghost)
                     .show(ui)
@@ -900,11 +917,24 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
                 {
                     actions.push(ViewAction::FetchSchema);
                 }
+                if Button::new("Load Schema from File…")
+                    .icon(IconId::FolderOpen)
+                    .kind(ButtonKind::Ghost)
+                    .show(ui)
+                    .clicked()
+                {
+                    browse = true;
+                }
                 match &schema {
                     Some(Ok(s)) => {
+                        let origin = if schema_origin.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {schema_origin}")
+                        };
                         ui.label(
                             egui::RichText::new(format!(
-                                "Schema: {} types · Ctrl+Space completes",
+                                "Schema: {} types{origin} · Ctrl+Space completes",
                                 s.types.len()
                             ))
                             .size(typography::SMALL)
@@ -921,26 +951,33 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
                     None => {}
                 }
             });
+            let schema = schema
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.as_ref());
             super::graphql_editor::show(
                 ui,
                 &mut body.graphql_query,
                 egui::Id::new(("http-gql", id)),
-                schema
-                    .as_ref()
-                    .and_then(|s| s.as_ref().ok())
-                    .map(|s| s.as_ref()),
+                schema,
             );
             ui.add_space(space::S3);
             label(ui, "Variables (JSON)");
-            code_area(
+            let query = body.graphql_query.clone();
+            super::graphql_editor::show_variables(
                 ui,
                 &mut body.graphql_variables,
-                ("http-gql-vars", id),
-                "GraphQL variables",
-                6,
-                Language::Json,
-                Some(vars),
+                egui::Id::new(("http-gql-vars", id)),
+                &query,
+                vars,
             );
+            if browse && !tab.schema_file.busy() {
+                tab.schema_file.start(
+                    "Load GraphQL Schema (.graphql SDL or introspection .json)",
+                    std::path::PathBuf::new(),
+                    false,
+                );
+            }
         }
         BodyMode::File => {
             if body.files.is_empty() {
@@ -1943,6 +1980,7 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
             }
         }
         ViewAction::FetchSchema => super::fetch_schema(app, index),
+        ViewAction::LoadSchema(file) => super::load_schema_file(app, index, &file),
         ViewAction::Preferences => super::transport::open(app),
         ViewAction::ClearRuntime => {
             let root = app

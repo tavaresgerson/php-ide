@@ -8,6 +8,7 @@
 
 pub(crate) mod body_view;
 pub(crate) mod dialogs;
+pub(crate) mod graphql_cache;
 mod graphql_editor;
 pub(crate) mod highlight;
 pub(crate) mod kv_grid;
@@ -581,6 +582,7 @@ pub(crate) fn open_request(app: &mut PhpIdeApp, path: &Path) -> bool {
     };
     match app.http.tabs.open(path, format) {
         Ok(index) => {
+            load_kept_schema(app, index);
             focus_tab(app, index);
             true
         }
@@ -639,6 +641,64 @@ pub(crate) fn send_tab(app: &mut PhpIdeApp, index: usize) {
                 "The request is no longer in a collection".into(),
             ));
         }
+    }
+}
+
+/// A GraphQL tab without a schema takes the one kept for its collection
+/// and endpoint from an earlier session (L-31).
+pub(crate) fn load_kept_schema(app: &mut PhpIdeApp, index: usize) {
+    let Some(tab) = app.http.tabs.tabs.get(index) else {
+        return;
+    };
+    if tab.schema.is_some() || tab.file.value.body.mode != BodyMode::GraphQl {
+        return;
+    }
+    let Some(root) = app.http.collection_of(&tab.path).map(|c| c.root.clone()) else {
+        return;
+    };
+    let url = tab.file.value.url.clone();
+    if let Some((schema, origin)) = graphql_cache::load(&root, &url) {
+        let tab = &mut app.http.tabs.tabs[index];
+        tab.schema = Some(Ok(Arc::new(schema)));
+        tab.schema_origin = origin;
+    }
+}
+
+/// Load Schema from File…: SDL (`.graphql`) or introspection JSON, as
+/// Bruno takes them; kept for the collection and endpoint.
+pub(crate) fn load_schema_file(app: &mut PhpIdeApp, index: usize, file: &Path) {
+    let root = app
+        .http
+        .tabs
+        .tabs
+        .get(index)
+        .and_then(|t| app.http.collection_of(&t.path))
+        .map(|c| c.root.clone());
+    let Some(tab) = app.http.tabs.tabs.get_mut(index) else {
+        return;
+    };
+    let loaded = std::fs::read_to_string(file)
+        .map_err(|e| format!("Could not read {}: {e}", file.display()))
+        .and_then(|text| {
+            phpide_http::graphql::Schema::load(&text)
+                .map(|schema| (schema, text))
+                .map_err(|e| format!("{}: {e}", file.display()))
+        });
+    match loaded {
+        Ok((schema, text)) => {
+            let origin = format!(
+                "file {}",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            );
+            if let Some(root) = root {
+                if let Err(e) = graphql_cache::save(&root, &tab.file.value.url, &text, &origin) {
+                    tab.status = format!("The schema is not kept for next time: {e}");
+                }
+            }
+            tab.schema = Some(Ok(Arc::new(schema)));
+            tab.schema_origin = origin;
+        }
+        Err(e) => tab.schema = Some(Err(e)),
     }
 }
 
