@@ -827,6 +827,8 @@ mod gate_ui_ed;
 mod gate_fe;
 
 #[cfg(test)]
+mod gate_http_auth;
+#[cfg(test)]
 mod gate_http_client;
 #[cfg(test)]
 mod gate_http_collections;

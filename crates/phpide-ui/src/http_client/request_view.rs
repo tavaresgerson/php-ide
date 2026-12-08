@@ -1,7 +1,8 @@
 //! The request tab (19.3): method, URL with its variables highlighted (and
 //! their values on hover), Send/Cancel, the environment, and the sections
 //! — query and path parameters, body, headers, auth (inherited, Basic,
-//! Bearer, API Key, OAuth 2), variables, scripts, assertions, tests,
+//! Bearer, Digest, API Key, OAuth 2, OAuth 1, AWS Signature v4, NTLM,
+//! WSSE, Akamai EdgeGrid), variables, scripts, assertions, tests,
 //! settings and docs. The response is on the right (`response_view`).
 
 use eframe::egui::{self, Modifiers};
@@ -75,7 +76,7 @@ const BODY_MODES: [(&str, BodyMode); 8] = [
     ("File", BodyMode::File),
 ];
 
-const AUTH_MODES: [(&str, AuthMode); 7] = [
+const AUTH_MODES: [(&str, AuthMode); 12] = [
     ("Inherit", AuthMode::Inherit),
     ("No Auth", AuthMode::None),
     ("Basic Auth", AuthMode::Basic),
@@ -83,6 +84,21 @@ const AUTH_MODES: [(&str, AuthMode); 7] = [
     ("Digest Auth", AuthMode::Digest),
     ("API Key", AuthMode::ApiKey),
     ("OAuth 2.0", AuthMode::OAuth2),
+    ("OAuth 1.0", AuthMode::OAuth1),
+    ("AWS Sig v4", AuthMode::AwsV4),
+    ("NTLM Auth", AuthMode::Ntlm),
+    ("WSSE Auth", AuthMode::Wsse),
+    ("Akamai EdgeGrid", AuthMode::EdgeGrid),
+];
+
+const OAUTH1_METHODS: [(&str, &str); 7] = [
+    ("HMAC-SHA1", "HMAC-SHA1"),
+    ("HMAC-SHA256", "HMAC-SHA256"),
+    ("HMAC-SHA512", "HMAC-SHA512"),
+    ("RSA-SHA1", "RSA-SHA1"),
+    ("RSA-SHA256", "RSA-SHA256"),
+    ("RSA-SHA512", "RSA-SHA512"),
+    ("PLAINTEXT", "PLAINTEXT"),
 ];
 
 const GRANTS: [(&str, &str); 3] = [
@@ -1203,6 +1219,21 @@ pub(crate) fn auth_editor(
                         ..OAuth2::default()
                     })
                 }
+                // Bruno's defaults for a new OAuth 1.
+                AuthMode::OAuth1 if auth.oauth1.is_none() => {
+                    auth.oauth1 = Some(OAuth1 {
+                        signature_method: "HMAC-SHA1".into(),
+                        version: "1.0".into(),
+                        placement: "header".into(),
+                        ..OAuth1::default()
+                    })
+                }
+                AuthMode::AwsV4 if auth.awsv4.is_none() => auth.awsv4 = Some(AwsV4::default()),
+                AuthMode::Ntlm if auth.ntlm.is_none() => auth.ntlm = Some(Ntlm::default()),
+                AuthMode::Wsse if auth.wsse.is_none() => auth.wsse = Some(Credentials::default()),
+                AuthMode::EdgeGrid if auth.edgegrid.is_none() => {
+                    auth.edgegrid = Some(EdgeGrid::default())
+                }
                 _ => {}
             }
         }
@@ -1407,13 +1438,277 @@ pub(crate) fn auth_editor(
                 }
             }
         }
+        AuthMode::OAuth1 => oauth1_editor(ui, auth.oauth1.get_or_insert_with(OAuth1::default), id),
+        AuthMode::AwsV4 => {
+            let a = auth.awsv4.get_or_insert_with(AwsV4::default);
+            text_field(
+                ui,
+                "Access Key ID",
+                &mut a.access_key_id,
+                "",
+                (id, "aws-key"),
+            );
+            text_field(
+                ui,
+                "Secret Access Key",
+                &mut a.secret_access_key,
+                "",
+                (id, "aws-secret"),
+            );
+            text_field(
+                ui,
+                "Session Token",
+                &mut a.session_token,
+                "",
+                (id, "aws-token"),
+            );
+            text_field(
+                ui,
+                "Service",
+                &mut a.service,
+                "s3, execute-api…",
+                (id, "aws-service"),
+            );
+            text_field(ui, "Region", &mut a.region, "us-east-1", (id, "aws-region"));
+            text_field(
+                ui,
+                "Profile Name",
+                &mut a.profile_name,
+                "",
+                (id, "aws-profile"),
+            );
+            note(
+                ui,
+                "With a profile, the keys come from ~/.aws/credentials and ~/.aws/config.",
+            );
+        }
+        AuthMode::Ntlm => {
+            let n = auth.ntlm.get_or_insert_with(Ntlm::default);
+            text_field(
+                ui,
+                "Username",
+                &mut n.username,
+                "user or DOMAIN\\user",
+                (id, "ntlm-user"),
+            );
+            text_field(ui, "Password", &mut n.password, "", (id, "ntlm-password"));
+            text_field(ui, "Domain", &mut n.domain, "", (id, "ntlm-domain"));
+            note(
+                ui,
+                "NTLM authenticates the connection: the request goes with HTTP/1.1.",
+            );
+        }
+        AuthMode::Wsse => {
+            let c = auth.wsse.get_or_insert_with(Credentials::default);
+            text_field(ui, "Username", &mut c.username, "", (id, "wsse-user"));
+            text_field(ui, "Password", &mut c.password, "", (id, "wsse-password"));
+        }
+        AuthMode::EdgeGrid => {
+            let g = auth.edgegrid.get_or_insert_with(EdgeGrid::default);
+            text_field(
+                ui,
+                "Access Token",
+                &mut g.access_token,
+                "",
+                (id, "eg-access"),
+            );
+            text_field(
+                ui,
+                "Client Token",
+                &mut g.client_token,
+                "",
+                (id, "eg-client"),
+            );
+            text_field(
+                ui,
+                "Client Secret",
+                &mut g.client_secret,
+                "",
+                (id, "eg-secret"),
+            );
+            text_field(
+                ui,
+                "Base URL",
+                &mut g.base_url,
+                "https://akab-….luna.akamaiapis.net",
+                (id, "eg-base"),
+            );
+            text_field(
+                ui,
+                "Headers to Sign",
+                &mut g.headers_to_sign,
+                "X-Header1, X-Header2",
+                (id, "eg-headers"),
+            );
+            text_field(
+                ui,
+                "Max Body Size",
+                &mut g.max_body_size,
+                "131072",
+                (id, "eg-max"),
+            );
+            text_field(ui, "Nonce", &mut g.nonce, "random", (id, "eg-nonce"));
+            text_field(
+                ui,
+                "Timestamp",
+                &mut g.timestamp,
+                "now",
+                (id, "eg-timestamp"),
+            );
+        }
         AuthMode::Other(_) => {
             ui.label(
-                egui::RichText::new("This auth is kept in the file but not sent by the IDE yet.")
-                    .color(p.warning),
+                egui::RichText::new(
+                    "The IDE does not know this auth: it is kept in the file and the request \
+                     goes without it.",
+                )
+                .color(p.warning),
             );
         }
     }
+}
+
+/// A muted line under a form.
+fn note(ui: &mut egui::Ui, text: &str) {
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.horizontal(|ui| {
+        ui.add_space(150.0);
+        ui.label(
+            egui::RichText::new(text)
+                .size(typography::SMALL)
+                .color(p.text_muted),
+        );
+    });
+}
+
+/// OAuth 1.0's fields, as Bruno has them.
+fn oauth1_editor(ui: &mut egui::Ui, o: &mut OAuth1, id: u64) {
+    text_field(ui, "Consumer Key", &mut o.consumer_key, "", (id, "o1-key"));
+    field(ui, "Signature Method", |ui| {
+        let options: Vec<(&str, String)> = OAUTH1_METHODS
+            .iter()
+            .map(|(l, v)| (*l, v.to_string()))
+            .collect();
+        let mut method = if o.signature_method.is_empty() {
+            "HMAC-SHA1".to_string()
+        } else {
+            o.signature_method.clone()
+        };
+        if select_by(
+            ui,
+            ("http-o1-method", id),
+            &mut method,
+            &options,
+            200.0,
+            "HMAC-SHA1",
+        ) {
+            o.signature_method = method;
+        }
+    });
+    if o.signature_method.starts_with("RSA-") {
+        field(ui, "Private Key", |ui| {
+            let mut file = o.private_key_file;
+            if select_by(
+                ui,
+                ("http-o1-key-type", id),
+                &mut file,
+                &[("Text", false), ("File", true)],
+                120.0,
+                "Text",
+            ) {
+                o.private_key_file = file;
+            }
+        });
+        if o.private_key_file {
+            text_field(
+                ui,
+                "Key File",
+                &mut o.private_key,
+                "keys/private.pem (from the collection)",
+                (id, "o1-key-file"),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(150.0);
+                ui.vertical(|ui| {
+                    code_area(
+                        ui,
+                        &mut o.private_key,
+                        ("http-o1-pem", id),
+                        "Private key (PEM)",
+                        4,
+                        Language::Plain,
+                        None,
+                    );
+                });
+            });
+            ui.add_space(space::S2);
+        }
+    } else {
+        text_field(
+            ui,
+            "Consumer Secret",
+            &mut o.consumer_secret,
+            "",
+            (id, "o1-secret"),
+        );
+    }
+    text_field(
+        ui,
+        "Access Token",
+        &mut o.access_token,
+        "",
+        (id, "o1-token"),
+    );
+    text_field(
+        ui,
+        "Token Secret",
+        &mut o.token_secret,
+        "",
+        (id, "o1-token-secret"),
+    );
+    text_field(
+        ui,
+        "Callback URL",
+        &mut o.callback_url,
+        "",
+        (id, "o1-callback"),
+    );
+    text_field(ui, "Verifier", &mut o.verifier, "", (id, "o1-verifier"));
+    text_field(
+        ui,
+        "Timestamp",
+        &mut o.timestamp,
+        "now",
+        (id, "o1-timestamp"),
+    );
+    text_field(ui, "Nonce", &mut o.nonce, "random", (id, "o1-nonce"));
+    text_field(ui, "Version", &mut o.version, "1.0", (id, "o1-version"));
+    text_field(ui, "Realm", &mut o.realm, "", (id, "o1-realm"));
+    field(ui, "Add params to", |ui| {
+        let mut placement = if o.placement.is_empty() {
+            "header".to_string()
+        } else {
+            o.placement.clone()
+        };
+        if select_by(
+            ui,
+            ("http-o1-place", id),
+            &mut placement,
+            &[
+                ("Header", "header".to_string()),
+                ("Query Params", "query".to_string()),
+                ("Body", "body".to_string()),
+            ],
+            160.0,
+            "Header",
+        ) {
+            o.placement = placement;
+        }
+    });
+    field(ui, "Body hash", |ui| {
+        tick(ui, &mut o.include_body_hash, "Include body hash");
+    });
 }
 
 /// A table of `vars` (name, value, enabled) edited as key/value rows.
