@@ -76,8 +76,14 @@ offline through tree-sitter.
   info, go to declaration/implementation/type/source definition, find
   usages, call hierarchy, rename, quick fixes and refactorings, optimize
   imports (Ctrl+Alt+O), reformat, code lenses, inlay hints, semantic
-  highlighting, folding, extend selection, JSX tags renamed in pairs, and
-  imports updated when a file moves in the Project view.
+  highlighting, folding, extend selection, and the names of a JSX or HTML
+  tag and its closing tag edited together (typing, several carets, paste,
+  fragments; one undo step).
+- Imports updated when a file or folder moves — in the Project view or
+  outside the IDE (`git mv`, a terminal, another program; offered in a
+  notification, or applied at once if Settings say so). The files move at
+  once; the imports follow when the server answers, with progress and
+  Cancel in the status bar, as one step of Undo Last Refactoring.
 - The project's linters and formatter beside the language server, each
   with its own problems and fixes: ESLint, Biome, Oxlint, Oxfmt and dprint
   start when the project configures and installs them; Prettier runs from

@@ -47,6 +47,21 @@ All notable changes to PHP IDE. Dates are UTC.
   servers, dprint, Oxfmt, Prettier); actions on save on every save (Save
   All, before Run/Debug and Git commands, on close) in the background,
   with progress, Cancel and a configurable timeout (L-46).
+- Imports updated when files move outside the IDE too (`git mv`, `mv`, a
+  file manager, a copy and delete): the watcher pairs the moves (folders
+  included), the TypeScript server is asked, and the update is offered in
+  a notification — or applied at once, or never, in Settings ›
+  JavaScript and TypeScript (L-44).
+- Moving files no longer waits for the server (the window used to freeze
+  up to 2 s): the files move at once and their imports follow when the
+  answer comes, with progress and Cancel in the status bar and a
+  configurable timeout; edits computed for a text typed on meanwhile are
+  asked again (L-44).
+- Linked editing of tag names follows the server's ranges and word
+  pattern in JSX and HTML: several carets at once, pastes (the name is
+  copied up to the space or `>` that ends it), fragments (`<>`/`</>`);
+  the copy is in the same undo step as the typing (L-45).
+- Toasts can carry buttons (the offer to update imports).
 - Services tool window (Alt+8) out of the `experimental` feature: the
   language servers (restart, log), runs (show, stop, rerun), the Xdebug
   listener and debug session (stop), commands of the Run panel (stop),

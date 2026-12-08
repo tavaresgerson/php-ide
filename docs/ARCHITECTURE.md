@@ -147,8 +147,20 @@ does not erase TypeScript's errors. The frontend clients are started with
 `InitOptions::frontend`: they also get pulled diagnostics
 (`textDocument/diagnostic`, which TypeScript 7 and ESLint use), file
 watchers registered at run time (fed by the project watcher), file
-operations (`workspace/willRenameFiles`, applied before a move in the
-Project view) and dynamic formatting registration (Biome). The features
+operations (`workspace/willRenameFiles`) and dynamic formatting
+registration (Biome). Moves (`fe_moves.rs`) are asked after the files
+moved, never waited for: the moves the Project view makes and the ones
+the watcher reports (`MoveDetector` gathers renames, deletions and
+creations on the UI thread; `services/moves.rs` pairs them in the
+background — the system's renames, the same content, the same name,
+similar content against Git's index — and reads the moved files). The
+moved files' text is opened in the servers at the old paths for the
+request (TypeScript 7 drops a file the watcher reported deleted), the
+edits to old paths go to the new ones, and the answers become one
+workspace edit, applied when it arrives (offered first for outside
+moves). Linked editing (`phpide_editor::linked`) lives in the editor
+view: the server's ranges and word pattern, and the copy made in the
+same undo step as the edit (`Buffer::amend`). The features
 route by file (`app_lsp::running_client`, `ServerRef`); follow-ups
 (resolve, commands) go back to the server that answered. Actions on save
 live in `save_actions.rs`: a queue of files, each written when its steps
