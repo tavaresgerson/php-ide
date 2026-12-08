@@ -153,7 +153,7 @@ fn relative(report: &Report, path: &Path) -> String {
     path.strip_prefix(&report.collection)
         .unwrap_or(path)
         .to_string_lossy()
-        .replace('\\', "/")
+        .into_owned()
 }
 
 /// `stripExtension`.

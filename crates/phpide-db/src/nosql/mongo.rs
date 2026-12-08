@@ -14,7 +14,7 @@ use mongodb::options::{ClientOptions, ServerAddress, Tls, TlsOptions};
 use mongodb::sync::{Client, Collection};
 use phpide_core::{Component, ErrorKind, IdeError};
 
-use super::tls_bridge::{self, Local, TlsBridge};
+use super::tls_bridge::{self, TlsBridge};
 use super::{nosql_error, open, Endpoint, ExportReport, ImportReport};
 use crate::contracts::DriverKind;
 use crate::datasource::{percent_encode, TlsMode};
@@ -152,13 +152,8 @@ fn client_options(endpoint: &Endpoint) -> Result<(ClientOptions, Option<TlsBridg
     if options.direct_connection == Some(true) || options.load_balanced == Some(true) {
         let bridge = tls_bridge::open(endpoint)?;
         if let Some(bridge) = &bridge {
-            options.hosts = vec![match bridge.local() {
-                #[cfg(unix)]
-                Local::Socket(path) => ServerAddress::Unix { path: path.clone() },
-                Local::Port(port) => ServerAddress::Tcp {
-                    host: "127.0.0.1".into(),
-                    port: Some(*port),
-                },
+            options.hosts = vec![ServerAddress::Unix {
+                path: bridge.socket().to_path_buf(),
             }];
         }
         options.tls = Some(Tls::Disabled);

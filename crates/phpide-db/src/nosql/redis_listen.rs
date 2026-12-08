@@ -10,7 +10,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -46,7 +45,6 @@ pub(crate) struct Address {
 #[derive(Clone)]
 pub(crate) enum Place {
     Tcp(String, u16),
-    #[cfg(unix)]
     Unix(PathBuf),
 }
 
@@ -109,7 +107,6 @@ impl Listener {
                     wait: Box::new(move |wait| control.set_read_timeout(wait)),
                 }
             }
-            #[cfg(unix)]
             Place::Unix(path) => {
                 let stream = std::os::unix::net::UnixStream::connect(path).map_err(unreachable)?;
                 let control = stream.try_clone().map_err(unreachable)?;

@@ -318,8 +318,9 @@ Shortcut changes: Shift+F10 / Shift+F9 run and debug the selected
 configuration (Current File by default, so the old behaviour stays);
 Search Everywhere's double Shift now counts only lone Shift taps.
 
-Left for later: the terminal on Windows (ConPTY) and mouse reporting to
-programs; terminal in its own window (dropped; Phase 13 fixed the tab instead).
+Left for later: mouse reporting to programs; terminal in its own window
+(dropped; Phase 13 fixed the tab instead). The terminal on Windows (ConPTY)
+is not planned: there is no Windows version.
 
 ### Phase 7 — Git (M) — done (2026-11-24)
 
@@ -800,7 +801,7 @@ On top of the 1.x/2.x/3.x list above:
 
 - Editor and intelligence: code font ligatures (the text engine does not
   shape them; off by decision today).
-- Terminal: Windows (ConPTY); mouse reporting to programs; its own window (dropped from 1.x by the maintainer)
+- Terminal: mouse reporting to programs; its own window (dropped from 1.x by the maintainer)
   (1.x).
 - Packaging: Flathub submission (offline cargo sources). (The Flatpak
   runtime moved to 26.08, supported until 2028-09, on 2026-11-29.)

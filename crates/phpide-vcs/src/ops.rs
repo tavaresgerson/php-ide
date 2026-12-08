@@ -72,7 +72,7 @@ pub fn rollback(root: &Path, paths: &[PathBuf]) -> Result<(), IdeError> {
     let mut in_head = Vec::new();
     let mut added = Vec::new();
     for path in paths {
-        let spec = format!("HEAD:{}", path.to_string_lossy().replace('\\', "/"));
+        let spec = format!("HEAD:{}", path.to_string_lossy());
         let known = run_git(root, &["cat-file", "-e", &spec])?.status.success();
         if known {
             in_head.push(path.to_string_lossy().into_owned());

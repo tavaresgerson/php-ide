@@ -1,8 +1,7 @@
 //! Where passwords are kept (D18): in the project's
 //! `.phpide/datasources.local.json`, next to the user name, as plain text —
-//! the same on Linux, Windows and macOS. Protecting the machine (account,
-//! disk, backups) is the user's job; the file stays out of Git and is 0600
-//! on Unix.
+//! the same on Linux and macOS. Protecting the machine (account, disk,
+//! backups) is the user's job; the file stays out of Git and is 0600.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

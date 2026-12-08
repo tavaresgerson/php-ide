@@ -13,8 +13,8 @@
 //! - `authentication`: `sql` (the default, a SQL Server login), the
 //!   Microsoft Entra ID ones (`ActiveDirectoryInteractive`, `…Password`,
 //!   `…ServicePrincipal`, `…AzCli`/`…Default`, `…AccessToken`, see
-//!   [`super::entra`]), and on Windows `windows` (a domain user and
-//!   password, `DOMAIN\user`) and `integrated` (the user logged in).
+//!   [`super::entra`]). Windows logins (`windows`, `ntlm`, `integrated`)
+//!   are not supported: the IDE runs on Linux and macOS only.
 //! - Each statement is a batch of its own; statements that change rows
 //!   (`INSERT`, `UPDATE`, `DELETE`, `MERGE` without `OUTPUT`) go as RPC
 //!   calls, so the server reports the rows affected.
@@ -198,18 +198,9 @@ fn config(
         Some("sql") | Some("sqlpassword") | Some("") | None => {
             config.authentication(AuthMethod::sql_server(&parts.user, &parts.password));
         }
-        #[cfg(windows)]
-        Some("windows" | "ntlm") => {
-            config.authentication(AuthMethod::windows(&parts.user, &parts.password));
-        }
-        #[cfg(windows)]
-        Some("integrated" | "activedirectoryintegrated") => {
-            config.authentication(AuthMethod::Integrated);
-        }
-        #[cfg(not(windows))]
         Some(other @ ("windows" | "ntlm" | "integrated" | "activedirectoryintegrated")) => {
             return Err(config_error(
-                format!("authentication={other} (a Windows login) works in the IDE on Windows"),
+                format!("authentication={other} (a Windows login) is not supported"),
                 "use a SQL Server login or Microsoft Entra ID (ActiveDirectoryInteractive, …Password, …AzCli)",
             ))
         }
@@ -1183,11 +1174,13 @@ mod tests {
             ),
             ("ana@contoso.com", "pw", "contoso.com")
         );
-        #[cfg(not(windows))]
-        assert!(config("sqlserver://d%5Cu:pw@db/app?authentication=windows")
-            .unwrap_err()
-            .message
-            .contains("on Windows"));
+        for login in ["windows", "NTLM", "integrated", "ActiveDirectoryIntegrated"] {
+            let error = config(&format!(
+                "sqlserver://d%5Cu:pw@db/app?authentication={login}"
+            ))
+            .unwrap_err();
+            assert!(error.message.contains("is not supported"), "{login}");
+        }
     }
 
     fn server(variable: &str, what: &str) -> Option<String> {

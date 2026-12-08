@@ -300,7 +300,6 @@ pub fn typescript_version(root: &Path) -> Option<(u32, String)> {
 fn typescript_native(root: &Path) -> Option<PathBuf> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
-        "windows" => "win32",
         other => other,
     };
     let arch = match std::env::consts::ARCH {
@@ -308,12 +307,10 @@ fn typescript_native(root: &Path) -> Option<PathBuf> {
         "aarch64" => "arm64",
         other => other,
     };
-    let exe = if cfg!(windows) { "tsc.exe" } else { "tsc" };
     let native = root
         .join("node_modules/@typescript")
         .join(format!("typescript-{os}-{arch}"))
-        .join("lib")
-        .join(exe);
+        .join("lib/tsc");
     if native.is_file() {
         return Some(native);
     }
@@ -343,15 +340,9 @@ fn server_bin(root: &Path, name: &str, env: &FeEnv) -> Option<String> {
         .map(|found| found.to_string_lossy().into_owned())
 }
 
-/// Whether a program is run by Node (a script, or a Windows shim).
+/// Whether a program is run by Node (a script).
 fn runs_on_node(program: &str) -> bool {
     let path = Path::new(program);
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
-    {
-        return true;
-    }
     let mut head = [0u8; 128];
     let read = std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
@@ -365,7 +356,6 @@ fn runs_on_node(program: &str) -> bool {
 fn biome_native(root: &Path) -> Option<String> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
-        "windows" => "win32",
         other => other,
     };
     let arch = match std::env::consts::ARCH {
@@ -373,10 +363,9 @@ fn biome_native(root: &Path) -> Option<String> {
         "aarch64" => "arm64",
         other => other,
     };
-    let exe = if cfg!(windows) { "biome.exe" } else { "biome" };
     [format!("cli-{os}-{arch}"), format!("cli-{os}-{arch}-musl")]
         .iter()
-        .map(|dir| root.join("node_modules/@biomejs").join(dir).join(exe))
+        .map(|dir| root.join("node_modules/@biomejs").join(dir).join("biome"))
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -1199,7 +1188,6 @@ mod tests {
     fn typescript_7_runs_its_own_server() {
         let os = match std::env::consts::OS {
             "macos" => "darwin",
-            "windows" => "win32",
             other => other,
         };
         let arch = match std::env::consts::ARCH {
@@ -1330,11 +1318,7 @@ mod tests {
             1
         );
         // With the IDE's Node they start, with it in their PATH.
-        let node = if cfg!(windows) {
-            env.ide_node_dir().unwrap().join("node.exe")
-        } else {
-            env.ide_node_dir().unwrap().join("bin/node")
-        };
+        let node = env.ide_node_dir().unwrap().join("bin/node");
         write(&node, "");
         let plan = detect_with(dir.path(), &env);
         let kinds = kinds(&plan);
@@ -1368,10 +1352,7 @@ mod tests {
         assert!(plan.prettier.is_none());
         assert!(plan.installs().contains(&Install::Node));
         // With Node: Prettier 3.3.3 formats.
-        let node = tools
-            .path()
-            .join("bin")
-            .join(if cfg!(windows) { "node.exe" } else { "node" });
+        let node = tools.path().join("bin").join("node");
         write(&node, "");
         let plan = detect_with(dir.path(), &env);
         assert_eq!(plan.prettier.as_deref(), Some("3.3.3"));

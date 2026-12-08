@@ -136,11 +136,7 @@ pub fn send(wire: &WireRequest) -> Result<Response, client::Error> {
 /// Opens `url` in the default web browser.
 pub fn open_browser(url: &str) -> Result<(), String> {
     let mut tries: Vec<Command> = Vec::new();
-    if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        tries.push(cmd);
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
         let mut cmd = Command::new("open");
         cmd.arg(url);
         tries.push(cmd);
@@ -278,8 +274,7 @@ fn fetch(
 
 /// The Azure CLI's token (`az login` first).
 fn az_cli(login: &Login) -> Result<Token, IdeError> {
-    let program = if cfg!(windows) { "az.cmd" } else { "az" };
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new("az");
     cmd.args([
         "account",
         "get-access-token",

@@ -83,7 +83,7 @@ impl RemoteInfo {
     /// Link to `path` (and a line, 1-based) on the hosting site.
     pub fn file_url(&self, path: &std::path::Path, line: Option<usize>) -> Option<String> {
         let relative = path.strip_prefix(&self.toplevel).ok()?;
-        let relative = relative.to_string_lossy().replace('\\', "/");
+        let relative = relative.to_string_lossy();
         let blob = if self.web.contains("gitlab") {
             "-/blob"
         } else {

@@ -708,7 +708,6 @@ fn phase_input(
         "node": { "roots": roots },
         "platform": match std::env::consts::OS {
             "macos" => "darwin",
-            "windows" => "win32",
             other => other,
         },
         "req": view,

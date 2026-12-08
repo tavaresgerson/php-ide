@@ -11,7 +11,7 @@ use phpide_core::{Component, ErrorKind, IdeError};
 use redis::Value as Reply;
 
 use super::redis_listen::{Address, Listener, Place};
-use super::tls_bridge::{self, Local, TlsBridge};
+use super::tls_bridge::{self, TlsBridge};
 use super::{bytes_text, nosql_error, open, Endpoint, ExportReport, ImportReport};
 use crate::contracts::DriverKind;
 use crate::tunnel::SshTunnel;
@@ -98,11 +98,9 @@ fn reads(command: &str, args: &[String]) -> bool {
 /// Where connections go: the server (or the SSH tunnel's end), or the TLS
 /// bridge in front of it.
 fn address(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Address {
-    let place = match bridge.map(TlsBridge::local) {
+    let place = match bridge {
         None => Place::Tcp(endpoint.host.clone(), endpoint.port),
-        #[cfg(unix)]
-        Some(Local::Socket(path)) => Place::Unix(path.clone()),
-        Some(Local::Port(port)) => Place::Tcp("127.0.0.1".into(), *port),
+        Some(bridge) => Place::Unix(bridge.socket().to_path_buf()),
     };
     Address {
         place,
@@ -116,7 +114,6 @@ fn client(endpoint: &Endpoint, bridge: Option<&TlsBridge>) -> Result<redis::Clie
     use redis::IntoConnectionInfo;
     let address = match address(endpoint, bridge).place {
         Place::Tcp(host, port) => redis::ConnectionAddr::Tcp(host, port),
-        #[cfg(unix)]
         Place::Unix(path) => redis::ConnectionAddr::Unix(path),
     };
     let db = endpoint.database.trim().parse::<i64>().unwrap_or(0);

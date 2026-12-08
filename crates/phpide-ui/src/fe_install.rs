@@ -4,7 +4,7 @@
 //! The language servers a project does not list (typescript-language-server
 //! for TypeScript 6 and older, and the HTML, CSS and ESLint servers of
 //! vscode-langservers-extracted) can also come from the IDE's own folder
-//! (`~/.local/share/phpide/frontend`, `%LOCALAPPDATA%\phpide\frontend`),
+//! (`~/.local/share/phpide/frontend`),
 //! where the IDE installs them with npm, at versions it pins (and updates
 //! when asked). The project's own tools (ESLint, Biome, Oxlint, Oxfmt,
 //! dprint, Prettier, TypeScript) are added to its `devDependencies` with the
@@ -139,19 +139,12 @@ impl Default for FeEnv {
     }
 }
 
-/// `~/.local/share/phpide/frontend` (`$XDG_DATA_HOME`), or
-/// `%LOCALAPPDATA%\phpide\frontend`.
+/// `~/.local/share/phpide/frontend` (`$XDG_DATA_HOME`).
 pub fn data_dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-    };
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     base.map(|base| base.join("phpide").join("frontend"))
 }
 
@@ -165,20 +158,11 @@ impl FeEnv {
         }
     }
 
-    /// A program of the `PATH` (`.exe`/`.cmd` on Windows).
+    /// A program of the `PATH`.
     pub fn which(&self, name: &str) -> Option<PathBuf> {
         let path = self.path.as_ref()?;
-        let names: Vec<String> = if cfg!(windows) {
-            vec![
-                format!("{name}.exe"),
-                format!("{name}.cmd"),
-                name.to_string(),
-            ]
-        } else {
-            vec![name.to_string()]
-        };
         std::env::split_paths(path)
-            .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+            .map(|dir| dir.join(name))
             .find(|candidate| candidate.is_file())
     }
 
@@ -204,12 +188,7 @@ impl FeEnv {
 
     /// The `node` the IDE downloaded, when it did.
     pub fn ide_node(&self) -> Option<PathBuf> {
-        let dir = self.ide_node_dir()?;
-        let exe = if cfg!(windows) {
-            dir.join("node.exe")
-        } else {
-            dir.join("bin").join("node")
-        };
+        let exe = self.ide_node_dir()?.join("bin").join("node");
         exe.is_file().then_some(exe)
     }
 
@@ -240,18 +219,10 @@ impl FeEnv {
     }
 }
 
-/// A program of a `node_modules` (`.bin`, `.cmd` on Windows).
+/// A program of a `node_modules` (`.bin`).
 pub fn bin_in(modules: &Path, name: &str) -> Option<PathBuf> {
-    let bin = modules.join(".bin");
-    let candidates = if cfg!(windows) {
-        vec![
-            bin.join(format!("{name}.cmd")),
-            bin.join(format!("{name}.exe")),
-        ]
-    } else {
-        vec![bin.join(name)]
-    };
-    candidates.into_iter().find(|c| c.is_file())
+    let program = modules.join(".bin").join(name);
+    program.is_file().then_some(program)
 }
 
 /// The `version` of the package in `dir`.
@@ -349,11 +320,7 @@ pub fn npm(env: &FeEnv) -> Option<Program> {
     }
     let node = env.ide_node()?;
     let dir = env.ide_node_dir()?;
-    let cli = if cfg!(windows) {
-        dir.join("node_modules/npm/bin/npm-cli.js")
-    } else {
-        dir.join("lib/node_modules/npm/bin/npm-cli.js")
-    };
+    let cli = dir.join("lib/node_modules/npm/bin/npm-cli.js");
     cli.is_file().then(|| Program {
         program: node,
         args: vec![cli.to_string_lossy().into_owned()],
@@ -395,8 +362,6 @@ pub fn node_platform() -> Option<(&'static str, &'static str)> {
         ("linux", "aarch64") => ("linux-arm64", "linux-arm64.tar.gz"),
         ("macos", "x86_64") => ("osx-x64-tar", "darwin-x64.tar.gz"),
         ("macos", "aarch64") => ("osx-arm64-tar", "darwin-arm64.tar.gz"),
-        ("windows", "x86_64") => ("win-x64-zip", "win-x64.zip"),
-        ("windows", "aarch64") => ("win-arm64-zip", "win-arm64.zip"),
         _ => return None,
     })
 }
@@ -496,20 +461,13 @@ pub fn download_node(
     let staging = data.join(format!(".node-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let unpacked = if suffix.ends_with(".zip") {
-        zip::ZipArchive::new(std::io::Cursor::new(&archive))
-            .and_then(|mut zip| zip.extract(&staging))
-            .map_err(|e| e.to_string())
-    } else {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]));
-        tar.set_preserve_permissions(true);
-        tar.unpack(&staging).map_err(|e| e.to_string())
-    };
-    if let Err(error) = unpacked {
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]));
+    tar.set_preserve_permissions(true);
+    if let Err(error) = tar.unpack(&staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{name} could not be unpacked: {error}"));
     }
-    let top = staging.join(name.trim_end_matches(".tar.gz").trim_end_matches(".zip"));
+    let top = staging.join(name.trim_end_matches(".tar.gz"));
     let target = data.join("node");
     let _ = std::fs::remove_dir_all(&target);
     let moved = std::fs::rename(&top, &target);
@@ -645,21 +603,10 @@ impl InstallJob {
 
 /// Stops a process and the ones it started.
 fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        // SAFETY: a plain signal to the process group the child leads
-        // (spawned with `process_group(0)`).
-        unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    // SAFETY: a plain signal to the process group the child leads
+    // (spawned with `process_group(0)`).
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
     }
     let _ = child.kill();
 }
@@ -770,7 +717,6 @@ impl Runner<'_> {
             .stderr(Stdio::piped());
         let mut command = phpide_core::host::on_host(command);
         // Its own process group: Cancel stops npm and what it started.
-        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command
             .spawn()
@@ -970,7 +916,7 @@ mod tests {
     #[test]
     fn the_newest_lts_with_a_build_and_its_checksum() {
         let index = serde_json::json!([
-            { "version": "v26.1.0", "lts": false, "files": ["linux-x64", "win-x64-zip"] },
+            { "version": "v26.1.0", "lts": false, "files": ["linux-x64", "osx-x64-tar"] },
             { "version": "v24.12.0", "lts": "Krypton", "files": ["linux-arm64"] },
             { "version": "v24.11.1", "lts": "Krypton", "files": ["linux-x64", "osx-arm64-tar"] },
         ]);
@@ -979,14 +925,14 @@ mod tests {
             newest_lts(&index, "linux-arm64").as_deref(),
             Some("v24.12.0")
         );
-        assert_eq!(newest_lts(&index, "win-x64-zip"), None);
+        assert_eq!(newest_lts(&index, "osx-x64-tar"), None);
         let sums =
             "abc123  node-v24.11.1-linux-x64.tar.gz\ndef456  node-v24.11.1-linux-x64.tar.xz\n";
         assert_eq!(
             shasum_of(sums, "node-v24.11.1-linux-x64.tar.gz"),
             Some("abc123")
         );
-        assert_eq!(shasum_of(sums, "node-v24.11.1-win-x64.zip"), None);
+        assert_eq!(shasum_of(sums, "node-v24.11.1-darwin-arm64.tar.gz"), None);
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -1003,17 +949,8 @@ mod tests {
         assert!(env.tool_env().is_empty());
         // The IDE's Node, with its npm.
         let node_dir = env.ide_node_dir().unwrap();
-        let (exe, cli) = if cfg!(windows) {
-            (
-                node_dir.join("node.exe"),
-                node_dir.join("node_modules/npm/bin/npm-cli.js"),
-            )
-        } else {
-            (
-                node_dir.join("bin/node"),
-                node_dir.join("lib/node_modules/npm/bin/npm-cli.js"),
-            )
-        };
+        let exe = node_dir.join("bin/node");
+        let cli = node_dir.join("lib/node_modules/npm/bin/npm-cli.js");
         for file in [&exe, &cli] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "").unwrap();

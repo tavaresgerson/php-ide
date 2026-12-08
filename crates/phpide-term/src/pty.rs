@@ -58,16 +58,9 @@ pub fn sandbox_host_spawn() -> Option<std::path::PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 impl Command {
@@ -191,7 +184,6 @@ impl Pty {
 
     /// Like [`Pty::spawn`]; `waker` runs on the reader thread after each
     /// chunk of output (the UI asks for a repaint there).
-    #[cfg(unix)]
     pub fn spawn_with_waker(
         command: &Command,
         cols: u16,
@@ -339,19 +331,6 @@ impl Pty {
             events,
             exited: false,
         })
-    }
-
-    #[cfg(not(unix))]
-    pub fn spawn_with_waker(
-        _command: &Command,
-        _cols: u16,
-        _rows: u16,
-        _waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    ) -> io::Result<Pty> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "terminals need a Unix system",
-        ))
     }
 
     /// Output read since the last call, and whether the program exited.

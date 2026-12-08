@@ -1,8 +1,7 @@
 //! Oracle Instant Client for the Oracle driver (L-38): the IDE does not
 //! ship it (Oracle's license), but downloads Basic Light from Oracle's
 //! permanent links when the user asks, into the IDE's data folder
-//! (`~/.local/share/phpide/oracle`, `%LOCALAPPDATA%\phpide\oracle`), where
-//! the driver looks for it.
+//! (`~/.local/share/phpide/oracle`), where the driver looks for it.
 //!
 //! On Linux the client's libraries need each other (`libnnz`,
 //! `libclntshcore`), which the system finds only with `LD_LIBRARY_PATH` or
@@ -33,18 +32,11 @@ fn client_error(message: impl Into<String>, action: &str) -> IdeError {
 
 /// Where the IDE keeps the Instant Client it downloaded.
 pub fn install_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("phpide").join("oracle"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-            .map(|base| base.join("phpide").join("oracle"))
-    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|base| base.join("phpide").join("oracle"))
 }
 
 /// Oracle's permanent link to the newest Basic Light for this system.
@@ -56,18 +48,13 @@ pub fn download_url() -> Option<&'static str> {
         ("linux", "aarch64") => Some(
             "https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linux-arm64.zip",
         ),
-        ("windows", "x86_64") => Some(
-            "https://download.oracle.com/otn_software/nt/instantclient/instantclient-basiclite-windows.zip",
-        ),
         _ => None,
     }
 }
 
 /// The library file the client folder must have.
 pub fn library_name() -> &'static str {
-    if cfg!(windows) {
-        "oci.dll"
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
         "libclntsh.dylib"
     } else {
         "libclntsh.so"

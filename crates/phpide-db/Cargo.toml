@@ -31,11 +31,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Phase 21: SQL Server (TDS), asynchronous, on a runtime of the session's
 # thread (D9); rustls for its TLS.
-# Windows logins on Windows (L-33): the current user's, or a user and
-# password (winauth, SSPI). Elsewhere tiberius needs sspi-rs (it pins a
-# crypto-common release candidate that conflicts with MongoDB's) or GSSAPI
-# (C headers at build time).
-tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "time", "sql-browser-tokio", "winauth"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "time", "sql-browser-tokio"] }
 # Microsoft Entra ID tokens (L-33): the HTTP Client's transport and OAuth 2.
 phpide-http = { path = "../phpide-http" }
 url = "2"

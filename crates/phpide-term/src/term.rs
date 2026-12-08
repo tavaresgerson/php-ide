@@ -1013,15 +1013,8 @@ fn osc7_path(value: &str) -> Option<std::path::PathBuf> {
             }
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(std::ffi::OsString::from_vec(bytes).into())
-    }
-    #[cfg(not(unix))]
-    {
-        Some(String::from_utf8_lossy(&bytes).into_owned().into())
-    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
 #[cfg(test)]

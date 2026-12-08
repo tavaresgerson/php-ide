@@ -108,7 +108,7 @@ Guiada pelo documento de requisitos de referência do PhpStorm; todos os itens M
 - **Gate** `gate_run.rs`: configurações, árvore de testes, Rerun Failed, cobertura, execução no cursor, links da saída e sessão de debug pela UI. Sem PHPUnit nem Xdebug no ambiente do agente, o gate usa um script PHP que fala o formato TeamCity e grava Clover, e um par DBGp que responde como o Xdebug.
 - **Correções no caminho**: filtro de classe do PHPUnit agora escapado como regex e ancorado em `::` (namespaces com `\U`, como `App\Tests\Unit`, quebravam); Shift Shift conta só toques isolados de Shift (dois Ctrl+Shift rápidos abriam a busca); textos de status restantes em português passaram para inglês.
 - **Atalhos alterados**: Shift+F10 / Shift+F9 executam a configuração selecionada (Current File por padrão, então o comportamento antigo continua).
-- **Fica para depois**: terminal no Windows (ConPTY) e repasse de mouse para programas no terminal; terminal em janela própria (item 1.x).
+- **Fica para depois**: repasse de mouse para programas no terminal; terminal em janela própria (item 1.x). Terminal no Windows (ConPTY): não planejado, o PHP IDE não terá versão para Windows.
 
 ### Fase 7 — Git (M) — concluída em 2026-11-24
 
@@ -264,7 +264,7 @@ Além da lista 1.x/2.x da seção 3, que já tem versão.
 - [ ] Ligaduras na fonte de código: o motor de texto não faz shaping. Hoje a decisão 6 é não usá-las; fica registrado caso se queira oferecer como opção.
 
 **Run, debug, terminal (Fase 6)**
-- [ ] Terminal no Windows (ConPTY); hoje o PTY é só Unix.
+- Terminal no Windows (ConPTY): não planejado — não há versão para Windows; o PTY é só Unix (Linux e macOS).
 - [ ] Repassar mouse para programas no terminal (o emulador já reconhece o pedido do programa; a interface não envia os cliques).
 - [ ] Terminal em janela própria — já é o item 1.x.
 

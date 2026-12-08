@@ -112,7 +112,7 @@ fn oracle_client(ui: &mut egui::Ui, dialog: &mut SourceDialog) {
 }
 
 /// SQL Server logins (L-33): the `authentication` value of each, and
-/// its label. Windows logins only in the IDE on Windows.
+/// its label.
 const SQLSERVER_LOGINS: &[(&str, &str)] = &[
     ("", "SQL Server login"),
     ("ActiveDirectoryInteractive", "Microsoft Entra ID (browser)"),
@@ -126,10 +126,6 @@ const SQLSERVER_LOGINS: &[(&str, &str)] = &[
         "ActiveDirectoryAccessToken",
         "Microsoft Entra ID (access token)",
     ),
-    #[cfg(windows)]
-    ("integrated", "Windows (the user logged in)"),
-    #[cfg(windows)]
-    ("windows", "Windows (DOMAIN\\user and password)"),
 ];
 
 /// The SQL Server login: how, and the Entra ID tenant.

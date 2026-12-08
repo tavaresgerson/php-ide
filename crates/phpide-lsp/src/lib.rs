@@ -1036,7 +1036,7 @@ fn register_capabilities(shared: &Shared, params: &Value) {
                                 .as_str()
                                 .or_else(|| relative["baseUri"]["uri"].as_str())
                                 .and_then(uri_to_path)
-                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .map(|p| p.to_string_lossy().into_owned())
                                 .unwrap_or_default();
                             let pattern = relative["pattern"].as_str().unwrap_or("**/*");
                             format!("{}/{pattern}", base.trim_end_matches('/'))
@@ -1518,7 +1518,7 @@ impl LspClient {
         let events: Vec<Value> = changes
             .iter()
             .filter(|(path, change)| {
-                let text = path.to_string_lossy().replace('\\', "/");
+                let text = path.to_string_lossy();
                 let bit = match change {
                     FileChange::Created => 1,
                     FileChange::Changed => 2,

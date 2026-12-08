@@ -78,7 +78,7 @@ release too).
 - TLS: `verify-full` for MySQL through SSH tunnels, passphrase-protected
   client keys, `verify-ca` for SQL Server; Microsoft Entra ID sign-in for
   SQL Server (interactive, password, service principal, Azure CLI, access
-  token) and Windows login when the IDE runs on Windows.
+  token).
 - Oracle: the IDE downloads and sets up the Instant Client itself.
 - Dump and restore built into the IDE for SQL Server, Oracle and
   ClickHouse; ClickHouse rows edited and deleted in the data editor, and
@@ -88,6 +88,18 @@ release too).
   collections, and a MongoDB console that runs mongosh JavaScript.
 - SQL consoles: Fetch More reads on from the result left open on the
   server instead of running the query again (L-17).
+
+### Removed — Windows-only code
+
+- PHP IDE runs on Linux and macOS only; there is no Windows version. Gone:
+  the Windows CI job, SQL Server Windows logins (`authentication=windows`,
+  `ntlm`, `integrated` now say they are not supported; tiberius without
+  `winauth`), the `127.0.0.1` port end of the Redis/MongoDB TLS bridge
+  (the Unix socket is the only one), the Windows Node.js and Oracle
+  Instant Client downloads (`win-x64.zip`, `%LOCALAPPDATA%`, `.exe`/`.cmd`
+  programs, `taskkill`), `cmd /C start` and `az.cmd` for Entra ID, the
+  non-Unix fallbacks of the terminal, the LSP and the host checks, and the
+  backslash-to-slash rewriting of the host's paths.
 
 ## [Unreleased] — frontend and Services (2026-12-01)
 

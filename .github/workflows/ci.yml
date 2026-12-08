@@ -155,23 +155,8 @@ jobs:
             exit 1
           fi
 
-  # The TLS bridge of Redis and MongoDB listens on a 127.0.0.1 port on
-  # Windows instead of a Unix socket (L-05): its tests run there for real
-  # (the Linux suite runs the same port path, next to the socket).
-  windows:
-    runs-on: windows-2025
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: TLS bridge on Windows
-        shell: bash
-        run: |
-          cargo test -p phpide-db --locked --lib nosql::tls_bridge 2>&1 | tee windows.log \
-            || { bash scripts/ci-test-failures.sh windows.log; exit 1; }
-
   package:
-    needs: [lint, test, database, windows]
+    needs: [lint, test, database]
     runs-on: ubuntu-22.04 # oldest supported glibc for the binary
     outputs:
       version: ${{ steps.version.outputs.version }}

@@ -80,9 +80,9 @@ pub fn file_at(root: &Path, side: &Side, path: &Path) -> Result<Option<Vec<u8>>,
     Err(git_error("file_at", &out))
 }
 
-/// Git wants forward slashes in `rev:path`.
+/// The path in `rev:path`.
 fn git_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    path.to_string_lossy().into_owned()
 }
 
 /// Hunks between two sides of `path` (and `old_path` for a rename).

@@ -105,7 +105,7 @@ mod tests {
                     .strip_prefix(&src)
                     .unwrap()
                     .to_string_lossy()
-                    .replace('\\', "/");
+                    .into_owned();
                 if path.extension().is_none_or(|e| e != "rs") || relative == "design/tokens.rs" {
                     continue;
                 }

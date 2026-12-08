@@ -13,7 +13,7 @@
 //!
 //! The local end is a Unix socket in a folder only the user can open (0700),
 //! so no other local user can borrow the connection or its client
-//! certificate; elsewhere (Windows) a `127.0.0.1` port, as the SSH tunnels.
+//! certificate.
 //!
 //! Before the first connection to a server, one handshake finds out whether
 //! it speaks TLS (`prefer`) and reports what is wrong (a certificate for
@@ -27,7 +27,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,16 +48,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// With TLS 1.3 the server judges the client certificate after the client
 /// has finished its handshake: its refusal comes as an alert right after.
 const LATE_ALERT: Duration = Duration::from_millis(300);
-
-/// Where the client library connects instead of the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Local {
-    /// A Unix socket (in a folder of mode 0700).
-    #[cfg(unix)]
-    Socket(PathBuf),
-    /// A port on 127.0.0.1.
-    Port(u16),
-}
 
 /// The server end: where to connect and what to expect.
 struct Target {
@@ -92,24 +82,27 @@ impl Target {
 
 /// A running bridge; it stops (and its socket goes) when dropped.
 pub struct TlsBridge {
-    local: Local,
+    /// Where the client library connects instead of the server: a Unix
+    /// socket in `folder` (of mode 0700).
+    socket: PathBuf,
     target: Arc<Target>,
     task: AbortHandle,
-    folder: Option<PathBuf>,
+    folder: PathBuf,
 }
 
 impl std::fmt::Debug for TlsBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsBridge")
-            .field("local", &self.local)
+            .field("socket", &self.socket)
             .field("server", &self.target.shown())
             .finish()
     }
 }
 
 impl TlsBridge {
-    pub fn local(&self) -> &Local {
-        &self.local
+    /// The Unix socket the client library connects to.
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
 
     /// Why the last bridged connection failed (a refused client
@@ -123,9 +116,7 @@ impl TlsBridge {
 impl Drop for TlsBridge {
     fn drop(&mut self) {
         self.task.abort();
-        if let Some(folder) = &self.folder {
-            let _ = std::fs::remove_dir_all(folder);
-        }
+        let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
 
@@ -503,38 +494,7 @@ fn runtime() -> Result<&'static Runtime, IdeError> {
         })
 }
 
-/// Where the bridge listens for the client library.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalKind {
-    /// A Unix socket in a private folder: the default on Unix.
-    #[cfg(unix)]
-    Socket,
-    /// A port on 127.0.0.1: the default elsewhere (Windows). Built and
-    /// tested on every system, so the path Windows takes runs in the Linux
-    /// suite too.
-    #[cfg_attr(unix, allow(dead_code))]
-    Port,
-}
-
-impl LocalKind {
-    /// This system's local end.
-    fn default_here() -> LocalKind {
-        #[cfg(unix)]
-        {
-            LocalKind::Socket
-        }
-        #[cfg(not(unix))]
-        {
-            LocalKind::Port
-        }
-    }
-}
-
 fn start(target: Arc<Target>) -> Result<TlsBridge, IdeError> {
-    start_on(target, LocalKind::default_here())
-}
-
-fn start_on(target: Arc<Target>, kind: LocalKind) -> Result<TlsBridge, IdeError> {
     let runtime = runtime()?;
     let _context = runtime.enter();
     let local_error = |detail: String| {
@@ -546,77 +506,37 @@ fn start_on(target: Arc<Target>, kind: LocalKind) -> Result<TlsBridge, IdeError>
         )
         .with_detail(detail)
     };
-    match kind {
-        #[cfg(unix)]
-        LocalKind::Socket => {
-            let folder = private_folder().map_err(|error| local_error(error.to_string()))?;
-            let path = folder.join("s");
-            let listener = match tokio::net::UnixListener::bind(&path) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&folder);
-                    return Err(local_error(error.to_string()));
-                }
-            };
-            let server = target.clone();
-            let task = runtime.spawn(async move {
-                let mut connections = JoinSet::new();
-                loop {
-                    while connections.try_join_next().is_some() {}
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            connections.spawn(relay(stream, server.clone()));
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                    }
-                }
-            });
-            Ok(TlsBridge {
-                local: Local::Socket(path),
-                target,
-                task: task.abort_handle(),
-                folder: Some(folder),
-            })
+    let folder = private_folder().map_err(|error| local_error(error.to_string()))?;
+    let socket = folder.join("s");
+    let listener = match tokio::net::UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(local_error(error.to_string()));
         }
-        LocalKind::Port => {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .and_then(|listener| {
-                    listener.set_nonblocking(true)?;
-                    Ok(listener)
-                })
-                .map_err(|error| local_error(error.to_string()))?;
-            let port = listener
-                .local_addr()
-                .map_err(|error| local_error(error.to_string()))?
-                .port();
-            let listener = tokio::net::TcpListener::from_std(listener)
-                .map_err(|error| local_error(error.to_string()))?;
-            let server = target.clone();
-            let task = runtime.spawn(async move {
-                let mut connections = JoinSet::new();
-                loop {
-                    while connections.try_join_next().is_some() {}
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            let _ = stream.set_nodelay(true);
-                            connections.spawn(relay(stream, server.clone()));
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                    }
+    };
+    let server = target.clone();
+    let task = runtime.spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            while connections.try_join_next().is_some() {}
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    connections.spawn(relay(stream, server.clone()));
                 }
-            });
-            Ok(TlsBridge {
-                local: Local::Port(port),
-                target,
-                task: task.abort_handle(),
-                folder: None,
-            })
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
         }
-    }
+    });
+    Ok(TlsBridge {
+        socket,
+        target,
+        task: task.abort_handle(),
+        folder,
+    })
 }
 
 /// A folder only this user can open, for the bridge's socket.
-#[cfg(unix)]
 fn private_folder() -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -755,33 +675,22 @@ mod tests {
         })
     }
 
-    trait Stream: Read + Write {}
-    impl<T: Read + Write> Stream for T {}
-
-    /// What the client library does: connect to the bridge's local end.
-    fn connect_local(local: &Local) -> Box<dyn Stream> {
-        let timeout = Some(Duration::from_secs(10));
-        match local {
-            #[cfg(unix)]
-            Local::Socket(path) => {
-                let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
-                stream.set_read_timeout(timeout).unwrap();
-                Box::new(stream)
-            }
-            Local::Port(port) => {
-                let stream = TcpStream::connect(("127.0.0.1", *port)).unwrap();
-                stream.set_read_timeout(timeout).unwrap();
-                Box::new(stream)
-            }
-        }
+    /// What the client library does: connect to the bridge's socket.
+    fn connect_local(bridge: &TlsBridge) -> std::os::unix::net::UnixStream {
+        let stream = std::os::unix::net::UnixStream::connect(bridge.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
     }
 
     /// Bytes go through the bridge, in TLS to the server and back; when
-    /// the bridge goes, so does its local end.
-    fn round_trip(kind: LocalKind) {
+    /// the bridge goes, so does its socket.
+    #[test]
+    fn a_private_socket_carries_the_connection() {
         let (port, server) = tls_echo_server();
-        let bridge = start_on(target_at(port), kind).unwrap();
-        let mut client = connect_local(bridge.local());
+        let bridge = start(target_at(port)).unwrap();
+        let mut client = connect_local(&bridge);
         client.write_all(b"PING\r\n").unwrap();
         let mut answer = [0u8; 6];
         client.read_exact(&mut answer).unwrap();
@@ -795,45 +704,12 @@ mod tests {
         drop(client);
         server.join().unwrap();
 
-        let local = bridge.local().clone();
+        let path = bridge.socket().to_path_buf();
         drop(bridge);
-        match local {
-            #[cfg(unix)]
-            Local::Socket(path) => assert!(!path.exists(), "{}", path.display()),
-            Local::Port(port) => {
-                // The listener closes on the bridge's runtime, just after.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "port {port} still open after the bridge went"
-                    );
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-    }
-
-    /// The local end Windows uses (L-05), run on every system.
-    #[test]
-    fn a_port_on_127_0_0_1_carries_the_connection() {
-        round_trip(LocalKind::Port);
+        assert!(!path.exists(), "{}", path.display());
     }
 
     #[test]
-    #[cfg(unix)]
-    fn a_private_socket_carries_the_connection() {
-        round_trip(LocalKind::Socket);
-    }
-
-    /// This system's own local end, as `open` starts it.
-    #[test]
-    fn the_default_local_end_carries_the_connection() {
-        round_trip(LocalKind::default_here());
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn the_socket_folder_is_private_and_goes_with_the_bridge() {
         use std::os::unix::fs::PermissionsExt;
         let folder = private_folder().unwrap();
@@ -843,39 +719,27 @@ mod tests {
     }
 
     /// The server is not there: the client sees the connection close, the
-    /// bridge knows why.
-    fn reports_what_failed(kind: LocalKind) {
+    /// bridge knows why; the socket and its folder go with the bridge.
+    #[test]
+    fn the_bridge_reports_what_failed_and_goes_away() {
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let bridge = start_on(target_at(port), kind).unwrap();
-        let mut client = connect_local(bridge.local());
+        let bridge = start(target_at(port)).unwrap();
+        let mut client = connect_local(&bridge);
         let mut buffer = [0u8; 1];
         assert_eq!(client.read(&mut buffer).unwrap(), 0);
         let failure = bridge.failure().expect("the bridge noted the failure");
         assert!(failure.message.contains("cannot connect"), "{failure:?}");
-    }
 
-    #[test]
-    #[cfg(unix)]
-    fn the_bridge_reports_what_failed_and_goes_away() {
-        reports_what_failed(LocalKind::Socket);
-        // The socket and its folder go with the bridge.
-        let bridge = start_on(target_at(1), LocalKind::Socket).unwrap();
-        let Local::Socket(path) = bridge.local().clone() else {
-            panic!("a socket on unix");
-        };
+        let bridge = start(target_at(1)).unwrap();
+        let path = bridge.socket().to_path_buf();
         let folder = path.parent().unwrap().to_path_buf();
         drop(bridge);
         assert!(!folder.exists());
         assert!(std::os::unix::net::UnixStream::connect(&path).is_err());
-    }
-
-    #[test]
-    fn the_bridge_on_a_port_reports_what_failed() {
-        reports_what_failed(LocalKind::Port);
     }
 
     /// A server that does not ask for a client certificate cannot refuse
@@ -908,7 +772,7 @@ mod tests {
         server.join().unwrap();
         assert!(speaks_tls(&endpoint).unwrap(), "remembered");
         let bridge = open(&endpoint).unwrap().expect("TLS");
-        let mut client = connect_local(bridge.local());
+        let mut client = connect_local(&bridge);
         let mut buffer = [0u8; 1];
         assert_eq!(client.read(&mut buffer).unwrap(), 0);
         assert!(bridge.failure().is_some());
