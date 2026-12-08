@@ -318,7 +318,9 @@ impl Columns {
 }
 
 /// Enabled / name / value rows, a delete button each, and an empty row
-/// that adds one. Returns whether anything changed.
+/// that adds one — a grid with selection, copy and paste of rows,
+/// keyboard and Bulk Edit (`kv_grid`, L-32). Returns whether anything
+/// changed.
 pub(crate) fn kv_table(
     ui: &mut egui::Ui,
     id: (u64, &str),
@@ -326,85 +328,7 @@ pub(crate) fn kv_table(
     what: &str,
     fixed_names: bool,
 ) -> bool {
-    let mut changed = false;
-    let mut remove = None;
-    let columns = Columns::new(ui, 320.0, 0.0, usize::from(!fixed_names));
-    let ids = |i| row_ids(("http-kv", id.0, id.1), i);
-    columns.header(ui, "Name", "", "Value");
-    for (i, row) in rows.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            changed |= tick(ui, &mut row.enabled, &format!("Enable {what} {}", i + 1));
-            if fixed_names {
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(
-                        columns.name,
-                        crate::design::current(ui.ctx()).metrics.control,
-                    ),
-                    egui::Sense::hover(),
-                );
-                let p = crate::design::current(ui.ctx()).palette;
-                ui.painter().text(
-                    rect.left_center() + egui::vec2(space::S4, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    &row.name,
-                    egui::FontId::monospace(typography::BODY),
-                    p.text_primary,
-                );
-            } else {
-                let response = TextInput::new(&mut row.name)
-                    .label(format!("{what} {} name", i + 1))
-                    .hint("Name")
-                    .id(ids(i).0)
-                    .width(columns.name)
-                    .show(ui);
-                changed |= response.changed();
-            }
-            let response = TextInput::new(&mut row.value)
-                .label(format!("{what} {} value", i + 1))
-                .hint("Value")
-                .id(ids(i).1)
-                .width(columns.value)
-                .show(ui);
-            changed |= response.changed();
-            if !fixed_names
-                && IconButton::new(IconId::Trash, format!("Remove {what} {}", i + 1))
-                    .show(ui)
-                    .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        rows.remove(i);
-        changed = true;
-    }
-    if !fixed_names {
-        // The empty row: typing in it adds one.
-        let mut name = String::new();
-        let mut value = String::new();
-        Columns::row(ui, |ui| {
-            Columns::blank_check(ui);
-            let n = TextInput::new(&mut name)
-                .label(format!("New {what} name"))
-                .hint(format!("Add {what}"))
-                .id(ids(rows.len()).0)
-                .width(columns.name)
-                .show(ui);
-            let v = TextInput::new(&mut value)
-                .label(format!("New {what} value"))
-                .hint("Value")
-                .id(ids(rows.len()).1)
-                .width(columns.value)
-                .show(ui);
-            if n.changed() || v.changed() {
-                rows.push(KeyValue::new(name.clone(), value.clone()));
-                changed = true;
-                // The row keeps the keyboard: its fields have these ids.
-            }
-        });
-    }
-    changed
+    super::kv_grid::table(ui, id, rows, what, fixed_names)
 }
 
 fn select_by<T: PartialEq + Clone>(
@@ -1429,11 +1353,34 @@ pub(crate) fn var_table(ui: &mut egui::Ui, id: (u64, &str), vars: &mut Vec<Varia
         .collect();
     if kv_table(ui, id, &mut rows, what, false) {
         let old = std::mem::take(vars);
+        let mut used = vec![false; old.len()];
         *vars = rows
             .into_iter()
             .enumerate()
             .map(|(i, kv)| {
-                let mut v = old.get(i).cloned().unwrap_or_default();
+                // The variable it was: the same row, else the nearest of
+                // that name (rows pasted or bulk-edited move).
+                let same = old
+                    .get(i)
+                    .filter(|v| !used[i] && v.name == kv.name)
+                    .map(|_| i);
+                let nearest = || {
+                    old.iter()
+                        .enumerate()
+                        .filter(|(j, v)| !used[*j] && v.name == kv.name)
+                        .min_by_key(|(j, _)| j.abs_diff(i))
+                        .map(|(j, _)| j)
+                };
+                let at = same
+                    .or_else(nearest)
+                    .or((i < old.len() && !used[i]).then_some(i));
+                let mut v = match at {
+                    Some(j) => {
+                        used[j] = true;
+                        old[j].clone()
+                    }
+                    None => Variable::default(),
+                };
                 v.name = kv.name;
                 v.value = kv.value;
                 v.enabled = kv.enabled;

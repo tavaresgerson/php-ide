@@ -835,6 +835,8 @@ mod gate_http_runner;
 #[cfg(test)]
 mod gate_http_runs;
 #[cfg(test)]
+mod gate_http_tables;
+#[cfg(test)]
 mod gate_http_transport;
 
 #[cfg(test)]

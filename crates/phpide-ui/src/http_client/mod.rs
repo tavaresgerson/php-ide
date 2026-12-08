@@ -10,6 +10,7 @@ pub(crate) mod body_view;
 pub(crate) mod dialogs;
 mod graphql_editor;
 pub(crate) mod highlight;
+pub(crate) mod kv_grid;
 mod panel;
 pub(crate) mod request_view;
 mod response_view;
