@@ -46,6 +46,7 @@ pub mod postman;
 pub mod prepare;
 pub mod runner;
 pub mod script;
+pub mod script_crypto;
 pub mod script_node;
 pub mod secrets;
 pub mod store;

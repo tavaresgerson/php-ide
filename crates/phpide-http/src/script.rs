@@ -534,6 +534,16 @@ fn natives<'js>(
             },
         )?,
     )?;
+    // Keys, signatures, ciphers, KDFs, zlib (script_crypto.rs).
+    o.set(
+        "crypto",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, op: String, arg: String| {
+            let arg: Value = serde_json::from_str(&arg).unwrap_or(Value::Null);
+            crate::script_crypto::call(&op, &arg)
+                .map(|v| v.to_string())
+                .map_err(|e| throw(&ctx, &e))
+        })?,
+    )?;
     o.set(
         "random",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, n: u32| {
@@ -1308,8 +1318,10 @@ mod tests {
                   expect(await crypto.subtle.verify('HMAC', key, mac, new TextEncoder().encode('what do ya want for nothing?'))).to.be.true;
                   expect(key).to.be.instanceOf(CryptoKey);
                   let rejected;
-                  try { await crypto.subtle.encrypt({ name: 'AES-GCM' }, key, new Uint8Array(1)); } catch (e) { rejected = e.name; }
+                  try { await crypto.subtle.encrypt({ name: 'AES-KW' }, key, new Uint8Array(1)); } catch (e) { rejected = e.name; }
                   expect(rejected).to.equal('NotSupportedError');
+                  try { await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, new Uint8Array(1)); } catch (e) { rejected = e.name; }
+                  expect(rejected).to.equal('InvalidAccessError');
                 });
                 test('Buffer', () => {
                   const b = Buffer.from('olá mundo');
@@ -1714,5 +1726,129 @@ mod tests {
         );
         assert_eq!(out.persist, ["token"]);
         assert_eq!(out.env["token"], json!("abc"));
+    }
+    #[test]
+    fn node_crypto_and_zlib_interoperate_with_real_node() {
+        // Made by Node 26 (tests/data/node-crypto.json): keys, signatures,
+        // ciphertexts, compressed data and JWTs to read here.
+        let node = include_str!("../tests/data/node-crypto.json");
+        let mut input = base();
+        input["scripts"] = json!([script(
+            "S",
+            &(format!("const N = {node};\n")
+                + r#"
+const crypto = require('crypto');
+const zlib = require('zlib');
+const { promisify } = require('util');
+const b = (s) => Buffer.from(s, 'base64');
+const msg = b(N.msg);
+test('keys export as Node wrote them', () => {
+  expect(crypto.createPrivateKey(N.rsa.pkcs8).export({ type: 'pkcs1', format: 'pem' })).to.equal(N.rsa.pkcs1);
+  expect(crypto.createPrivateKey(N.rsa.pkcs1).export({ type: 'pkcs8', format: 'pem' })).to.equal(N.rsa.pkcs8);
+  expect(crypto.createPublicKey(N.rsa.pkcs8).export({ type: 'spki', format: 'pem' })).to.equal(N.rsa.spki);
+  expect(crypto.createPrivateKey(N.ec.sec1).export({ type: 'pkcs8', format: 'pem' })).to.equal(N.ec.pkcs8);
+  expect(crypto.createPrivateKey(N.ec.pkcs8).export({ type: 'sec1', format: 'pem' })).to.equal(N.ec.sec1);
+  expect(crypto.createPrivateKey(N.ec.pkcs8).export({ format: 'jwk' })).to.deep.equal(N.ec.jwk);
+  expect(crypto.createPublicKey(N.ed.pkcs8).export({ type: 'spki', format: 'pem' })).to.equal(N.ed.spki);
+  const k = crypto.createPrivateKey(N.rsa.pkcs8);
+  expect([k.type, k.asymmetricKeyType, k.asymmetricKeyDetails.modulusLength]).to.deep.equal(['private', 'rsa', 2048]);
+});
+test("Node's signatures verify", () => {
+  expect(crypto.verify('sha256', msg, N.rsa.spki, b(N.sig.rsa))).to.be.true;
+  expect(crypto.verify('sha256', msg, { key: N.rsa.spki, padding: crypto.constants.RSA_PKCS1_PSS_PADDING }, b(N.sig.pss))).to.be.true;
+  expect(crypto.createVerify('sha256').update(msg).verify(N.ec.spki, b(N.sig.ec))).to.be.true;
+  expect(crypto.verify(null, msg, N.ed.spki, b(N.sig.ed))).to.be.true;
+  expect(crypto.verify('sha256', Buffer.from('other'), N.rsa.spki, b(N.sig.rsa))).to.be.false;
+});
+test("Node's JWTs verify", () => {
+  const check = (token, key, opts) => {
+    const [h, p, s] = token.split('.');
+    return crypto.verify('sha256', Buffer.from(h + '.' + p), Object.assign({ key }, opts), Buffer.from(s, 'base64url'));
+  };
+  expect(check(N.jwt.rs256, N.rsa.spki)).to.be.true;
+  expect(check(N.jwt.es256, N.ec.spki, { dsaEncoding: 'ieee-p1363' })).to.be.true;
+});
+test("Node's ciphertexts decrypt", () => {
+  expect(crypto.privateDecrypt(N.rsa.pkcs8, b(N.oaep)).equals(msg)).to.be.true;
+  const d = crypto.createDecipheriv('aes-256-gcm', b(N.aes.key), b(N.aes.iv));
+  d.setAAD(Buffer.from('aad'));
+  d.setAuthTag(b(N.aes.tag));
+  expect(Buffer.concat([d.update(b(N.aes.gcm)), d.final()]).equals(msg)).to.be.true;
+  const c = crypto.createDecipheriv('aes-256-cbc', b(N.aes.key), b(N.aes.iv16));
+  expect(c.update(b(N.aes.cbc), undefined, 'utf8') + c.final('utf8')).to.equal(msg.toString());
+  const e = crypto.createCipheriv('aes-256-cbc', b(N.aes.key), b(N.aes.iv16));
+  expect(e.update(msg, null, 'base64') + e.final('base64')).to.equal(N.aes.cbc);
+  const bad = crypto.createDecipheriv('aes-256-gcm', b(N.aes.key), b(N.aes.iv));
+  bad.setAuthTag(Buffer.alloc(16));
+  bad.update(b(N.aes.gcm));
+  expect(() => bad.final()).to.throw(/authenticate/);
+});
+test("Node's zlib data inflates", async () => {
+  const text = b(N.zlib.text);
+  expect(zlib.gunzipSync(b(N.zlib.gzip)).equals(text)).to.be.true;
+  expect(zlib.inflateSync(b(N.zlib.deflate)).equals(text)).to.be.true;
+  expect(zlib.brotliDecompressSync(b(N.zlib.brotli)).equals(text)).to.be.true;
+  expect((await promisify(zlib.unzip)(b(N.zlib.gzip))).equals(text)).to.be.true;
+  const back = await new Promise((resolve, reject) => zlib.gzip('round', (e, z) => (e ? reject(e) : zlib.gunzip(z, (e2, r) => (e2 ? reject(e2) : resolve(r.toString()))))));
+  expect(back).to.equal('round');
+  const chunks = [];
+  const g = zlib.createGunzip();
+  g.on('data', (c) => chunks.push(c));
+  const done = new Promise((r) => g.on('end', r));
+  zlib.createGzip().pipe(g);
+  const z = zlib.createGzip();
+  z.pipe(g);
+  z.write('stre'); z.end('amed');
+  await done;
+  expect(Buffer.concat(chunks).toString()).to.equal('streamed');
+  try { zlib.inflateSync(Buffer.from('nope')); expect.fail('inflated'); } catch (e) { expect(e.code).to.equal('Z_DATA_ERROR'); }
+});
+test('scrypt matches Node', () => expect(crypto.scryptSync('pw', 'salt', 16, { N: 1024 }).toString('base64')).to.equal(N.scrypt));
+test('keys made here work here', async () => {
+  for (const [type, opts, hash] of [['rsa', { modulusLength: 1024 }, 'sha256'], ['rsa-pss', { modulusLength: 1024 }, 'sha256'], ['ec', { namedCurve: 'secp521r1' }, 'sha512'], ['ed25519', {}, null]]) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync(type, opts);
+    const sig = crypto.sign(hash, msg, privateKey);
+    expect(crypto.verify(hash, msg, publicKey, sig), type).to.be.true;
+  }
+  const locked = crypto.createPrivateKey(N.ec.pkcs8).export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'pw' });
+  expect(locked).to.match(/ENCRYPTED PRIVATE KEY/);
+  expect(crypto.createPrivateKey({ key: locked, passphrase: 'pw' }).export({ type: 'pkcs8', format: 'pem' })).to.equal(N.ec.pkcs8);
+  expect(() => crypto.createPrivateKey({ key: locked, passphrase: 'wrong' })).to.throw();
+  const sub = crypto.subtle;
+  const ec = await sub.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const s = await sub.sign({ name: 'ECDSA', hash: 'SHA-256' }, ec.privateKey, msg);
+  expect(s.byteLength).to.equal(64);
+  expect(await sub.verify({ name: 'ECDSA', hash: 'SHA-256' }, ec.publicKey, s, msg)).to.be.true;
+  const a = await sub.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveBits']);
+  const c = await sub.generateKey({ name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveBits']);
+  const ab = Buffer.from(await sub.deriveBits({ name: 'ECDH', public: c.publicKey }, a.privateKey, 384));
+  const ba = Buffer.from(await sub.deriveBits({ name: 'ECDH', public: a.publicKey }, c.privateKey, 384));
+  expect(ab.equals(ba)).to.be.true;
+  const aes = await sub.generateKey({ name: 'AES-CBC', length: 128 }, true, ['encrypt', 'decrypt']);
+  const iv = crypto.randomBytes(16);
+  const ct = await sub.encrypt({ name: 'AES-CBC', iv }, aes, msg);
+  expect(Buffer.from(await sub.decrypt({ name: 'AES-CBC', iv }, aes, ct)).equals(msg)).to.be.true;
+  const hk = await sub.importKey('raw', Buffer.from('ikm'), 'HKDF', false, ['deriveBits']);
+  const bits = await sub.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: Buffer.from('salt'), info: Buffer.from('info') }, hk, 336);
+  expect(Buffer.from(bits).equals(Buffer.from(crypto.hkdfSync('sha256', 'ikm', 'salt', 'info', 42)))).to.be.true;
+  const jwk = await sub.exportKey('jwk', ec.privateKey);
+  expect(jwk).to.include({ kty: 'EC', crv: 'P-256' });
+});
+test('the v flag in new RegExp', () => {
+  expect(new RegExp('^(-?\\d+)$', 'v').test('-12')).to.be.true;
+  expect(RegExp('[\\p{L}--[a-z]]', 'v').test('A')).to.be.true;
+  expect(/x/ instanceof RegExp).to.be.true;
+});
+test('processes and servers say they are not available', () => {
+  expect(() => require('child_process').execSync('ls')).to.throw(/child_process\.execSync is not available in the IDE's scripts/);
+  expect(() => require('http').createServer()).to.throw(/http\.createServer is not available in scripts/);
+});
+"#),
+        )]);
+        let out = run(&input, TIMEOUT);
+        assert_eq!(out.errors, vec![], "{:#?}", out.logs);
+        let failed: Vec<_> = out.tests.iter().filter(|t| !t.passed).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(out.tests.len(), 9);
     }
 }

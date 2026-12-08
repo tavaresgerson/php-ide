@@ -6,6 +6,39 @@
 // script_node.js, evaluated after this file.
 "use strict";
 
+// QuickJS rejects a "-" outside a class under the `v` flag: a pattern with
+// `v` but none of its own syntax (class set operations, nested classes,
+// \q{}) means the same with `u`. Literals are rewritten before they run
+// (script_node.rs); `new RegExp(src, "v")` goes through here.
+(function () {
+  const Native = RegExp;
+  const vSyntax = (src) => {
+    let inClass = false;
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      if (c === "\\") {
+        if (inClass && src[i + 1] === "q") return true;
+        i++;
+      } else if (c === "[") {
+        if (inClass) return true;
+        inClass = true;
+      } else if (c === "]") inClass = false;
+      else if (inClass && (c === "-" || c === "&") && src[i + 1] === c) return true;
+    }
+    return false;
+  };
+  const fix = (args) => {
+    const flags = args[1];
+    if (typeof flags !== "string" || !flags.includes("v") || flags.includes("u")) return args;
+    const src = args[0] instanceof Native ? args[0].source : String(args[0] === undefined ? "" : args[0]);
+    return vSyntax(src) ? args : [args[0], flags.replace("v", "u")];
+  };
+  globalThis.RegExp = new Proxy(Native, {
+    construct: (target, args, newTarget) => Reflect.construct(target, fix(args), newTarget === globalThis.RegExp ? target : newTarget),
+    apply: (target, self, args) => Reflect.apply(target, self, fix(args)),
+  });
+})();
+
 const __in = JSON.parse(__input);
 const __out = {
   logs: [],
