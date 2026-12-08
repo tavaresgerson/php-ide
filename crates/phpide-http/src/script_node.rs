@@ -664,26 +664,83 @@ pub fn bytes(binary: &str) -> Vec<u8> {
     binary.chars().map(|c| c as u32 as u8).collect()
 }
 
-/// The digest of `data` with Node's algorithm name.
-pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(
-        match algorithm.to_ascii_lowercase().replace('-', "").as_str() {
-            "md5" => md5::Md5::digest(data).to_vec(),
-            "sha1" => sha1::Sha1::digest(data).to_vec(),
-            "sha224" => sha2::Sha224::digest(data).to_vec(),
-            "sha256" => sha2::Sha256::digest(data).to_vec(),
-            "sha384" => sha2::Sha384::digest(data).to_vec(),
-            "sha512" => sha2::Sha512::digest(data).to_vec(),
-            "sha512224" => sha2::Sha512_224::digest(data).to_vec(),
-            "sha512256" => sha2::Sha512_256::digest(data).to_vec(),
-            _ => return Err(format!("Digest method not supported: {algorithm}")),
-        },
-    )
+/// Node's digest names without their spellings: `SHA-256`, `sha2-256`,
+/// `RSA-SHA256`, `sha512/224`, `ripemd` → `sha256`, `sha512224`,
+/// `ripemd160`.
+pub fn hash_name(algorithm: &str) -> String {
+    let lower = algorithm.to_ascii_lowercase();
+    let lower = lower
+        .strip_prefix("rsa-")
+        .or_else(|| lower.strip_prefix("ssl3-"))
+        .unwrap_or(&lower);
+    let lower = lower.strip_suffix("withrsaencryption").unwrap_or(lower);
+    let lower = lower
+        .strip_prefix("sha2-")
+        .map_or(lower.to_string(), |r| format!("sha{r}"));
+    let name: String = lower.chars().filter(|c| *c != '-' && *c != '/').collect();
+    match name.as_str() {
+        "ripemd" | "rmd160" => "ripemd160".into(),
+        _ => name,
+    }
 }
 
+/// The digest of `data` with Node's algorithm name; SHAKE takes its
+/// output length after a colon (`shake256:64`; 16 and 32 bytes by default).
+pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let (name, xof_len) = match algorithm.split_once(':') {
+        Some((n, len)) => (n, len.parse::<usize>().ok()),
+        None => (algorithm, None),
+    };
+    macro_rules! xof {
+        ($h:ty, $default:expr) => {{
+            let mut out = vec![0; xof_len.unwrap_or($default)];
+            let mut h = <$h>::default();
+            h.update(data);
+            h.finalize_xof().read(&mut out);
+            out
+        }};
+    }
+    Ok(match hash_name(name).as_str() {
+        "md5" => md5::Md5::digest(data).to_vec(),
+        "sha1" => sha1::Sha1::digest(data).to_vec(),
+        "sha224" => sha2::Sha224::digest(data).to_vec(),
+        "sha256" => sha2::Sha256::digest(data).to_vec(),
+        "sha384" => sha2::Sha384::digest(data).to_vec(),
+        "sha512" => sha2::Sha512::digest(data).to_vec(),
+        "sha512224" => sha2::Sha512_224::digest(data).to_vec(),
+        "sha512256" => sha2::Sha512_256::digest(data).to_vec(),
+        "sha3224" => sha3::Sha3_224::digest(data).to_vec(),
+        "sha3256" => sha3::Sha3_256::digest(data).to_vec(),
+        "sha3384" => sha3::Sha3_384::digest(data).to_vec(),
+        "sha3512" => sha3::Sha3_512::digest(data).to_vec(),
+        "keccak224" => sha3::Keccak224::digest(data).to_vec(),
+        "keccak256" => sha3::Keccak256::digest(data).to_vec(),
+        "keccak384" => sha3::Keccak384::digest(data).to_vec(),
+        "keccak512" => sha3::Keccak512::digest(data).to_vec(),
+        "shake128" => xof!(sha3::Shake128, 16),
+        "shake256" => xof!(sha3::Shake256, 32),
+        "blake2b512" => blake2::Blake2b512::digest(data).to_vec(),
+        "blake2s256" => blake2::Blake2s256::digest(data).to_vec(),
+        "ripemd160" => ripemd::Ripemd160::digest(data).to_vec(),
+        "sm3" => sm3::Sm3::digest(data).to_vec(),
+        "md5sha1" => [
+            md5::Md5::digest(data).to_vec(),
+            sha1::Sha1::digest(data).to_vec(),
+        ]
+        .concat(),
+        _ => return Err(format!("Digest method not supported: {algorithm}")),
+    })
+}
+
+/// The HMAC block size of a digest.
 fn block_size(algorithm: &str) -> usize {
-    match algorithm.to_ascii_lowercase().replace('-', "").as_str() {
-        "sha384" | "sha512" | "sha512224" | "sha512256" => 128,
+    match hash_name(algorithm).as_str() {
+        "sha384" | "sha512" | "sha512224" | "sha512256" | "blake2b512" => 128,
+        "sha3224" | "keccak224" => 144,
+        "sha3256" | "keccak256" => 136,
+        "sha3384" | "keccak384" => 104,
+        "sha3512" | "keccak512" => 72,
         _ => 64,
     }
 }

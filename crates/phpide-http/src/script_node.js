@@ -980,18 +980,24 @@
     for (const c of chunks) { out.set(c, at); at += c.length; }
     return out;
   };
-  const HASHES = ["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512-224", "sha512-256"];
+  // The digests (script_node.rs `hash`), by Node's names.
+  const HASHES = ["md5", "md5-sha1", "sha1", "sha224", "sha256", "sha384", "sha512", "sha512-224", "sha512-256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "shake128", "shake256", "keccak-224", "keccak-256", "keccak-384", "keccak-512", "blake2b512", "blake2s256", "ripemd", "ripemd160", "rmd160", "sm3"];
+  const hashName = (name) => {
+    const a = String(name).toLowerCase().replace(/^(rsa|ssl3)-/, "").replace(/withrsaencryption$/, "").replace(/^sha2-/, "sha").replace(/[-/]/g, "");
+    return a === "ripemd" || a === "rmd160" ? "ripemd160" : a;
+  };
+  const KNOWN_HASHES = new Set(HASHES.map(hashName));
   const algo = (name) => {
-    const a = String(name).toLowerCase().replace(/^rsa-/, "");
-    if (!HASHES.includes(a) && !HASHES.includes(a.replace("-", ""))) {
-      throw new Error("Digest method not supported");
-    }
+    const a = hashName(name);
+    if (!KNOWN_HASHES.has(a)) throw new Error("Digest method not supported");
     return a;
   };
 
   class Hash {
-    constructor(alg, key) {
+    constructor(alg, key, options) {
       this._alg = algo(alg);
+      // SHAKE's output length (script_node.rs reads `shake256:64`).
+      if (options && options.outputLength !== undefined && /^shake/.test(this._alg)) this._alg += ":" + (options.outputLength >>> 0);
       this._key = key;
       this._chunks = [];
       this._done = false;
@@ -1010,8 +1016,8 @@
         : native.hmac(this._alg, toBinary(this._key), data);
       return output(bytes, enc);
     }
-    copy() {
-      const h = new Hash(this._alg, this._key);
+    copy(options) {
+      const h = new Hash(this._alg.split(":")[0], this._key, options || (this._alg.includes(":") ? { outputLength: Number(this._alg.split(":")[1]) } : undefined));
       h._chunks = this._chunks.slice();
       return h;
     }
@@ -1076,12 +1082,30 @@
   }
   // Public-key cryptography, ciphers and KDFs: script_crypto.rs, through
   // `native.crypto(op, json)` (bytes as base64).
+  // Node's error codes for script_crypto.rs's messages.
+  const CRYPTO_ERRORS = [
+    [/^Passphrase required/, "ERR_MISSING_PASSPHRASE", TypeError],
+    [/unable to authenticate data/, null, Error],
+    [/^Invalid key length/, "ERR_CRYPTO_INVALID_KEYLEN", RangeError],
+    [/^Invalid initialization vector/, "ERR_CRYPTO_INVALID_IV", TypeError],
+    [/^Supplied key is too (small|large)/, "ERR_CRYPTO_INVALID_KEYLEN", RangeError],
+    [/^Unknown DH group/, "ERR_CRYPTO_UNKNOWN_DH_GROUP", Error],
+    [/^bad generator/, "ERR_OSSL_DH_BAD_GENERATOR", Error],
+    [/^Incompatible key types/, "ERR_CRYPTO_INCOMPATIBLE_KEY", Error],
+    [/^Unsupported JWK Key Type/, "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE", Error],
+    [/^operation not supported for this keytype/, "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE", Error],
+    [/^Unknown cipher/, "ERR_CRYPTO_UNKNOWN_CIPHER", Error],
+    [/^bad decrypt|^Bad decrypt/, "ERR_OSSL_BAD_DECRYPT", Error],
+  ];
   const cryptoCall = (op, arg) => {
     try {
       return JSON.parse(native.crypto(op, JSON.stringify(arg)));
     } catch (e) {
-      const err = new Error(String((e && e.message) || e));
-      err.code = /passphrase/i.test(err.message) ? "ERR_MISSING_PASSPHRASE" : /authenticate/.test(err.message) ? "ERR_CRYPTO_INVALID_AUTH_TAG" : "ERR_OSSL_UNSUPPORTED";
+      const message = String((e && e.message) || e);
+      const known = CRYPTO_ERRORS.find(([re]) => re.test(message));
+      const err = new (known ? known[2] : Error)(message);
+      const code = known ? known[1] : "ERR_OSSL_UNSUPPORTED";
+      if (code) err.code = code;
       throw err;
     }
   };
@@ -1115,10 +1139,13 @@
         return b;
       }
       const format = options.format || "pem";
-      // Encrypted PKCS#8 (any cipher asked: PBES2 with scrypt and AES-256-CBC).
-      const passphrase = options.cipher && options.passphrase !== undefined ? b64Of(options.passphrase) : undefined;
-      if (passphrase !== undefined && options.type !== "pkcs8") throw new Error("Only PKCS#8 keys export encrypted in the IDE's scripts");
-      const r = cryptoCall("export", { key: this._json, format, type: options.type, passphrase });
+      // Encrypted with the cipher asked: PKCS#8 (PBES2), or PKCS#1 / SEC1
+      // in the traditional PEM format.
+      const encrypt = options.cipher !== undefined && options.passphrase !== undefined;
+      const r = cryptoCall("export", {
+        key: this._json, format, type: options.type,
+        passphrase: encrypt ? b64Of(options.passphrase) : undefined, cipher: encrypt ? String(options.cipher) : undefined,
+      });
       if (format === "jwk") return r.jwk;
       if (format === "der") return fromB64(r.data);
       return r.pem;
@@ -1175,6 +1202,7 @@
       padding: PADDING[o.padding] || "pkcs1",
       saltLength: o.saltLength,
       dsaEncoding: o.dsaEncoding || "der",
+      context: o.context ? b64Of(o.context) : null,
     });
     return fromB64(r.data);
   }
@@ -1188,6 +1216,7 @@
       padding: PADDING[o.padding] || "pkcs1",
       saltLength: o.saltLength,
       dsaEncoding: o.dsaEncoding || "der",
+      context: o.context ? b64Of(o.context) : null,
     }).ok;
   }
 
@@ -1229,8 +1258,12 @@
   // Key pairs: KeyObjects, or exported as the encodings ask.
   function keyPairSync(type, options = {}) {
     const t = String(type).toLowerCase();
-    if (t === "dsa" || t === "dh" || t === "x25519" || t === "x448" || t === "ed448") throw new Error("Key type " + type + " is not available in the IDE's scripts (rsa, rsa-pss, ec and ed25519 are)");
-    const r = cryptoCall("generate", { type: t, modulusLength: options.modulusLength, publicExponent: options.publicExponent, namedCurve: options.namedCurve });
+    const r = cryptoCall("generate", {
+      type: t, modulusLength: options.modulusLength, publicExponent: options.publicExponent, namedCurve: options.namedCurve,
+      divisorLength: options.divisorLength, group: options.group, primeLength: options.primeLength,
+      prime: options.prime === undefined ? undefined : b64Of(options.prime),
+      generator: options.generator === undefined ? undefined : b64Encode(generatorBytes(options.generator), false),
+    });
     const pub = new KeyObject("public", r.public);
     const priv = new KeyObject("private", r.private);
     return {
@@ -1239,9 +1272,11 @@
     };
   }
 
-  // Ciphers: update gives what can be given (CTR all, CBC/ECB whole
-  // blocks), final the rest; AES-GCM and ChaCha20-Poly1305 give all at
-  // final, with the tag.
+  // Ciphers: update gives what can be given (stream ciphers and AEAD all,
+  // CBC/ECB whole blocks), final the rest. AES-GCM and ChaCha20-Poly1305
+  // encrypt and decrypt in update (the keystream at the offset reached);
+  // final computes the tag and, deciphering, checks it. Key wrap works
+  // per update, as OpenSSL's.
   const cipherInfo = (name) => {
     const alg = String(name).toLowerCase();
     if (!CIPHERS.includes(alg)) {
@@ -1249,7 +1284,24 @@
       e.code = "ERR_CRYPTO_UNKNOWN_CIPHER";
       throw e;
     }
-    return { alg, aead: /gcm|poly1305/.test(alg), stream: /ctr/.test(alg) };
+    return {
+      alg,
+      aead: /gcm|poly1305/.test(alg),
+      wrap: /wrap/.test(alg),
+      stream: /ctr|^chacha20$/.test(alg),
+      block: /^des/.test(alg) ? 8 : 16,
+    };
+  };
+  const tagLengthOk = (alg, n) => (alg === "chacha20-poly1305" ? n >= 1 && n <= 16 : n === 4 || n === 8 || (n >= 12 && n <= 16));
+  const invalidTag = (n) => {
+    const e = new TypeError("Invalid authentication tag length: " + n);
+    e.code = "ERR_CRYPTO_INVALID_AUTH_TAG";
+    return e;
+  };
+  const invalidIv = () => {
+    const e = new TypeError("Invalid initialization vector");
+    e.code = "ERR_CRYPTO_INVALID_IV";
+    return e;
   };
   class Cipheriv extends Transform {
     constructor(alg, key, iv, options, decrypt) {
@@ -1261,25 +1313,40 @@
       this._chunks = [];
       this._given = 0;
       this._padding = true;
-      this._aad = null;
+      this._aad = [];
       this._tag = null;
-      this._tagLength = (options && options.authTagLength) || 16;
+      this._tagLength = options && options.authTagLength !== undefined ? options.authTagLength : null;
       this._done = false;
+      const info = this._info;
+      if (info.aead) {
+        if (this._tagLength !== null && !tagLengthOk(info.alg, this._tagLength)) throw invalidTag(this._tagLength);
+        // Checks the key and the IV now, as Node does.
+        cryptoCall("aeadXor", { alg: info.alg, key: this._key, iv: this._iv, offset: 0, data: "" });
+      } else if (info.wrap) {
+        if (fromB64(this._iv).length !== (/pad/.test(info.alg) ? 4 : 8)) throw invalidIv();
+      }
     }
     _run(data, padding) {
       return cryptoCall("cipher", {
-        alg: this._info.alg, key: this._key, iv: this._iv, decrypt: this._decrypt, padding,
-        data: b64Encode(data, false), aad: this._aad, tag: this._tag,
+        alg: this._info.alg, key: this._key, iv: this._iv, decrypt: this._decrypt, padding, data: b64Encode(data, false),
       });
     }
     update(data, inEnc, outEnc) {
       if (this._done) throw new Error("Unsupported state");
-      this._chunks.push(toBytes(data, inEnc));
+      const bytes = toBytes(data, inEnc);
+      const info = this._info;
       let out = new Uint8Array(0);
-      if (!this._info.aead) {
+      if (info.aead) {
+        out = fromB64(cryptoCall("aeadXor", { alg: info.alg, key: this._key, iv: this._iv, offset: this._given, data: b64Encode(bytes, false) }).data);
+        this._given += bytes.length;
+        this._chunks.push(this._decrypt ? Uint8Array.from(bytes) : out);
+      } else if (info.wrap) {
+        out = fromB64(this._run(bytes, false).data);
+      } else {
+        this._chunks.push(bytes);
         const all = concatBytes(this._chunks);
-        let ready = this._info.stream ? all.length : all.length - (all.length % 16);
-        if (!this._info.stream && this._decrypt && this._padding && ready === all.length) ready -= 16;
+        let ready = info.stream ? all.length : all.length - (all.length % info.block);
+        if (!info.stream && this._decrypt && this._padding && ready === all.length) ready -= info.block;
         if (ready > this._given) {
           const r = fromB64(this._run(all.subarray(0, ready), false).data);
           out = r.subarray(this._given);
@@ -1298,17 +1365,39 @@
     final(outEnc) {
       if (this._done) throw new Error("Unsupported state");
       this._done = true;
+      const info = this._info;
+      if (info.wrap) return this._out(new Uint8Array(0), outEnc, true);
+      if (info.aead) {
+        const tag = fromB64(cryptoCall("aeadTag", {
+          alg: info.alg, key: this._key, iv: this._iv, aad: b64Encode(concatBytes(this._aad), false), data: b64Encode(concatBytes(this._chunks), false),
+        }).tag);
+        if (this._decrypt) {
+          const want = this._tag;
+          if (!want || !timingSafeEqual(tag.subarray(0, want.length), want)) throw new Error("Unsupported state or unable to authenticate data");
+        } else {
+          this._authTag = tag.subarray(0, this._tagLength || 16);
+        }
+        return this._out(new Uint8Array(0), outEnc, true);
+      }
       const all = concatBytes(this._chunks);
-      if (this._info.aead && this._decrypt && !this._tag) throw new Error("Unsupported state or unable to authenticate data");
-      const r = this._run(all, this._padding);
-      if (r.tag) this._authTag = fromB64(r.tag).subarray(0, this._tagLength);
-      const bytes = fromB64(r.data);
-      const given = this._info.stream ? this._given : Math.min(this._given, bytes.length);
+      const bytes = fromB64(this._run(all, this._padding).data);
+      const given = info.stream ? this._given : Math.min(this._given, bytes.length);
       return this._out(bytes.subarray(given), outEnc, true);
     }
     setAutoPadding(on = true) { this._padding = !!on; return this; }
-    setAAD(aad) { this._aad = b64Of(aad); return this; }
-    setAuthTag(tag) { this._tag = b64Of(tag); return this; }
+    setAAD(aad) {
+      if (this._given > 0 || this._done) throw new Error("Invalid state for operation setAAD");
+      this._aad.push(Uint8Array.from(toBytes(aad)));
+      return this;
+    }
+    setAuthTag(tag) {
+      const bytes = Uint8Array.from(toBytes(tag));
+      if (!this._decrypt || this._done) throw new Error("Invalid state for operation setAuthTag");
+      const fixed = this._tagLength !== null ? this._tagLength : this._info.alg === "chacha20-poly1305" ? 16 : null;
+      if (!tagLengthOk(this._info.alg, bytes.length) || (fixed !== null && bytes.length !== fixed)) throw invalidTag(bytes.length);
+      this._tag = bytes;
+      return this;
+    }
     getAuthTag() {
       if (!this._authTag) throw new Error("Invalid state for operation getAuthTag");
       return Buffer.from(this._authTag);
@@ -1316,7 +1405,8 @@
     _transform(chunk, enc, cb) { cb(null, this.update(chunk)); }
     _flush(cb) { try { cb(null, this.final()); } catch (e) { cb(e); } }
   }
-  const CIPHERS = ["aes-128-cbc", "aes-192-cbc", "aes-256-cbc", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ecb", "aes-192-ecb", "aes-256-ecb", "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-poly1305", "id-aes128-gcm", "id-aes192-gcm", "id-aes256-gcm"];
+  const WRAP_CIPHERS = [128, 192, 256].flatMap((b) => ["id-aes" + b + "-wrap", "id-aes" + b + "-wrap-pad", "aes" + b + "-wrap", "aes" + b + "-wrap-pad", "aes-" + b + "-wrap", "aes-" + b + "-wrap-pad"]);
+  const CIPHERS = ["aes-128-cbc", "aes-192-cbc", "aes-256-cbc", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ecb", "aes-192-ecb", "aes-256-ecb", "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-poly1305", "chacha20", "id-aes128-gcm", "id-aes192-gcm", "id-aes256-gcm", "des-ede3-cbc", "des3", "des-ede3", "des-ede3-ecb"].concat(WRAP_CIPHERS).sort();
 
   function scryptSync(password, salt, keylen, options = {}) {
     const r = cryptoCall("scrypt", {
@@ -1334,8 +1424,9 @@
 
   class ECDH {
     constructor(curve) { this._curve = curve; this._keys = null; }
-    static convertKey() {
-      throw new Error("ECDH.convertKey is not available in the IDE's scripts");
+    static convertKey(key, curve, inEnc, outEnc, format) {
+      const r = cryptoCall("ecPoint", { curve, point: b64Of(key, inEnc), compressed: format === "compressed" });
+      return output(fromB64(r.data), outEnc);
     }
     generateKeys(enc, format) { this._keys = cryptoCall("ecdhRaw", { curve: this._curve }); return this.getPublicKey(enc, format); }
     setPrivateKey(key, enc) { this._keys = cryptoCall("ecdhRaw", { curve: this._curve, private: b64Of(key, enc) }); return this; }
@@ -1346,6 +1437,330 @@
       const r = cryptoCall("ecdhRaw", { curve: this._curve, private: this._keys.private, other: b64Of(other, inEnc) });
       return output(fromB64(r.secret), outEnc);
     }
+  }
+
+  // Finite-field Diffie-Hellman (script_crypto/ff.rs): the keys as bytes.
+  const generatorBytes = (g, enc) => {
+    if (typeof g === "number") {
+      const out = [];
+      for (let v = g; v > 0; v = Math.floor(v / 256)) out.unshift(v % 256);
+      return Uint8Array.from(out.length ? out : [0]);
+    }
+    return toBytes(g, enc);
+  };
+  class DiffieHellmanGroup {
+    constructor(prime, generator) {
+      Object.defineProperty(this, "_p", { value: prime });
+      Object.defineProperty(this, "_g", { value: generator });
+      Object.defineProperty(this, "_keys", { value: { private: null, public: null }, writable: true });
+      this.verifyError = 0;
+    }
+    generateKeys(enc) {
+      if (!this._keys.private || !this._keys.public) {
+        this._keys = cryptoCall("dhKeys", { prime: this._p, generator: this._g, private: this._keys.private });
+      }
+      return this.getPublicKey(enc);
+    }
+    computeSecret(other, inEnc, outEnc) {
+      const r = cryptoCall("dhSecret", { prime: this._p, private: this._keys.private || "AA==", other: b64Of(other, inEnc) });
+      if (!this._keys.private) throw new Error("Invalid key pair");
+      return output(fromB64(r.secret), outEnc);
+    }
+    getPrime(enc) { return output(fromB64(this._p), enc); }
+    getGenerator(enc) { return output(fromB64(this._g), enc); }
+    getPublicKey(enc) {
+      if (!this._keys.public) throw new Error("No public key - did you forget to generate one?");
+      return output(fromB64(this._keys.public), enc);
+    }
+    getPrivateKey(enc) {
+      if (!this._keys.private) throw new Error("No private key - did you forget to generate one?");
+      return output(fromB64(this._keys.private), enc);
+    }
+  }
+  class DiffieHellman extends DiffieHellmanGroup {
+    constructor(prime, generator) {
+      super(prime, generator);
+      this.verifyError = cryptoCall("dhCheck", { prime, generator }).verifyError;
+    }
+    setPublicKey(key, enc) { this._keys = { private: this._keys.private, public: b64Of(key, enc) }; return this; }
+    setPrivateKey(key, enc) { this._keys = { private: b64Of(key, enc), public: null }; return this; }
+  }
+  function createDiffieHellman(prime, primeEncoding, generator, generatorEncoding) {
+    if (typeof prime === "number") {
+      const g = primeEncoding === undefined ? 2 : primeEncoding;
+      const r = cryptoCall("dhGenerate", { bits: prime, generator: b64Encode(generatorBytes(g, generator), false) });
+      return new DiffieHellman(r.prime, r.generator);
+    }
+    if (typeof primeEncoding !== "string") {
+      generatorEncoding = generator;
+      generator = primeEncoding;
+      primeEncoding = undefined;
+    }
+    const g = generator === undefined ? 2 : generator;
+    return new DiffieHellman(b64Of(prime, primeEncoding), b64Encode(generatorBytes(g, generatorEncoding), false));
+  }
+  function getDiffieHellman(name) {
+    const r = cryptoCall("dhGroup", { group: String(name) });
+    return new DiffieHellmanGroup(r.prime, r.generator);
+  }
+
+  // Node's constructors (`new crypto.Hmac(...)`, `instanceof Decipheriv`).
+  class Hmac extends Hash {
+    constructor(alg, key, options) { super(alg, Uint8Array.from(toBytes(key instanceof KeyObject ? key._key : key)), options); }
+  }
+  class Decipheriv extends Cipheriv {
+    constructor(alg, key, iv, options) { super(alg, key, iv, options, true); }
+  }
+
+  // getCipherInfo: OpenSSL's names, NIDs and sizes (as Node 26 reports them).
+  const CIPHER_INFO = {
+    "aes-128-cbc": ["aes-128-cbc", 419, "cbc", 16, 16, 16], "aes-192-cbc": ["aes-192-cbc", 423, "cbc", 24, 16, 16], "aes-256-cbc": ["aes-256-cbc", 427, "cbc", 32, 16, 16],
+    "aes-128-ctr": ["aes-128-ctr", 904, "ctr", 16, 16, 1], "aes-192-ctr": ["aes-192-ctr", 905, "ctr", 24, 16, 1], "aes-256-ctr": ["aes-256-ctr", 906, "ctr", 32, 16, 1],
+    "aes-128-ecb": ["aes-128-ecb", 418, "ecb", 16, 0, 16], "aes-192-ecb": ["aes-192-ecb", 422, "ecb", 24, 0, 16], "aes-256-ecb": ["aes-256-ecb", 426, "ecb", 32, 0, 16],
+    "id-aes128-gcm": ["id-aes128-gcm", 895, "gcm", 16, 12, 1], "id-aes192-gcm": ["id-aes192-gcm", 898, "gcm", 24, 12, 1], "id-aes256-gcm": ["id-aes256-gcm", 901, "gcm", 32, 12, 1],
+    "chacha20-poly1305": ["chacha20-poly1305", 1018, "stream", 32, 12, 0], chacha20: ["chacha20", 1019, "stream", 32, 16, 0],
+    "des-ede3-cbc": ["des-ede3-cbc", 44, "cbc", 24, 8, 8], "des-ede3": ["des-ede3", 33, "ecb", 24, 0, 8],
+    "id-aes128-wrap": ["id-aes128-wrap", 788, "wrap", 16, 8, 8], "id-aes192-wrap": ["id-aes192-wrap", 789, "wrap", 24, 8, 8], "id-aes256-wrap": ["id-aes256-wrap", 790, "wrap", 32, 8, 8],
+    "id-aes128-wrap-pad": ["id-aes128-wrap-pad", 897, "wrap", 16, 4, 8], "id-aes192-wrap-pad": ["id-aes192-wrap-pad", 900, "wrap", 24, 4, 8], "id-aes256-wrap-pad": ["id-aes256-wrap-pad", 903, "wrap", 32, 4, 8],
+  };
+  const cipherInfoName = (name) => {
+    const n = String(name).toLowerCase();
+    if (CIPHER_INFO[n]) return n;
+    if (n === "des3" || n === "des-ede3-ecb") return n === "des3" ? "des-ede3-cbc" : "des-ede3";
+    const m = /^(?:id-)?aes-?(128|192|256)-(gcm|wrap|wrap-pad)$/.exec(n);
+    return m ? "id-aes" + m[1] + "-" + m[2] : null;
+  };
+  function getCipherInfo(nameOrNid, options = {}) {
+    const key = typeof nameOrNid === "number" ? Object.keys(CIPHER_INFO).find((k) => CIPHER_INFO[k][1] === nameOrNid) : cipherInfoName(nameOrNid);
+    const row = key && CIPHER_INFO[key];
+    if (!row) return undefined;
+    const [name, nid, mode, keyLength, ivLength, blockSize] = row;
+    if (options.keyLength !== undefined && options.keyLength !== keyLength) return undefined;
+    if (options.ivLength !== undefined && options.ivLength !== ivLength && !(mode === "gcm" && options.ivLength > 0)) return undefined;
+    const info = { mode, name, nid, keyLength };
+    if (blockSize) info.blockSize = blockSize;
+    if (ivLength) info.ivLength = mode === "gcm" && options.ivLength ? options.ivLength : ivLength;
+    return info;
+  }
+
+  // Primes (script_crypto/ff.rs).
+  const bigintBytes = (n) => {
+    let hex = BigInt(n).toString(16);
+    if (hex.length % 2) hex = "0" + hex;
+    return Buffer.from(hex, "hex");
+  };
+  const primeError = (message, code) => {
+    const e = new (code === "ERR_OUT_OF_RANGE" ? RangeError : Error)(message);
+    e.code = code;
+    return e;
+  };
+  function checkPrimeSync(candidate) {
+    const bytes = typeof candidate === "bigint" ? bigintBytes(candidate) : toBytes(candidate);
+    return cryptoCall("checkPrime", { candidate: b64Encode(bytes, false) }).prime;
+  }
+  function generatePrimeSync(size, options = {}) {
+    let r;
+    try {
+      r = cryptoCall("generatePrime", {
+        bits: size, safe: !!options.safe,
+        add: options.add === undefined ? null : b64Encode(typeof options.add === "bigint" ? bigintBytes(options.add) : toBytes(options.add), false),
+        rem: options.rem === undefined ? null : b64Encode(typeof options.rem === "bigint" ? bigintBytes(options.rem) : toBytes(options.rem), false),
+      });
+    } catch (e) {
+      if (/bits too small/.test(e.message)) throw primeError("error:01800076:bignum routines::bits too small", "ERR_OSSL_BN_BITS_TOO_SMALL");
+      if (/options\.add/.test(e.message)) throw primeError("invalid options.add", "ERR_OUT_OF_RANGE");
+      throw e;
+    }
+    const bytes = fromB64(r.prime);
+    return options.bigint ? BigInt("0x" + bytes.toString("hex")) : arrayBuffer(bytes);
+  }
+
+  // UUID v7: a millisecond timestamp, then random bits (RFC 9562).
+  function randomUUIDv7() {
+    const b = native.random(16);
+    let ms = Date.now();
+    for (let i = 5; i >= 0; i--) { b[i] = ms % 256; ms = Math.floor(ms / 256); }
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Buffer.from(b).toString("hex");
+    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+  }
+
+  // Netscape SPKAC (`crypto.Certificate`).
+  const spkacOf = (spkac, enc) => cryptoCall("spkac", { data: b64Encode(toBytes(spkac, enc), false) });
+  class Certificate {
+    static verifySpkac(spkac, enc) { try { return spkacOf(spkac, enc).valid; } catch (e) { return false; } }
+    static exportPublicKey(spkac, enc) { try { return Buffer.from(spkacOf(spkac, enc).publicKey); } catch (e) { return Buffer.alloc(0); } }
+    static exportChallenge(spkac, enc) { try { return fromB64(spkacOf(spkac, enc).challenge); } catch (e) { return Buffer.alloc(0); } }
+    verifySpkac(spkac, enc) { return Certificate.verifySpkac(spkac, enc); }
+    exportPublicKey(spkac, enc) { return Certificate.exportPublicKey(spkac, enc); }
+    exportChallenge(spkac, enc) { return Certificate.exportChallenge(spkac, enc); }
+  }
+
+  // X.509 certificates (script_crypto/x509.rs reads them; the checks are
+  // OpenSSL's X509_check_host / _email / _ip rules).
+  const hostLabelOk = (c, multi) => /[0-9A-Za-z-]/.test(c) || (multi && c === ".");
+  function hostMatch(pattern, host, o) {
+    const p = pattern.toLowerCase();
+    const h = host.toLowerCase();
+    const star = p.indexOf("*");
+    if (star < 0 || !o.wildcards) return p === h;
+    // One star, in the first label, with two dots after it.
+    const firstDot = p.indexOf(".");
+    if (p.indexOf("*", star + 1) >= 0 || (firstDot >= 0 && star > firstDot) || p.slice(star).split(".").length < 3) return p === h;
+    const prefix = p.slice(0, star);
+    const suffix = p.slice(star + 1);
+    const label = p.slice(0, firstDot);
+    if (label !== "*" && (!o.partial || label.startsWith("xn--"))) return p === h;
+    if (h.length < prefix.length + suffix.length || !h.startsWith(prefix) || !h.endsWith(suffix)) return false;
+    const middle = h.slice(prefix.length, h.length - suffix.length);
+    const whole = prefix === "" && suffix.startsWith(".");
+    if (whole && middle === "") return false;
+    if (!whole && h.startsWith("xn--")) return false;
+    if (middle === "*") return true;
+    return [...middle].every((c) => hostLabelOk(c, whole && o.multi));
+  }
+  function ipBytes(ip) {
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+    if (v4) {
+      const b = v4.slice(1).map(Number);
+      return b.every((x) => x <= 255) ? b : null;
+    }
+    if (!/^[0-9a-fA-F:.]+$/.test(ip) || ip.split("::").length > 2) return null;
+    const [head, tail] = ip.includes("::") ? ip.split("::") : [ip, null];
+    const groups = (part) => {
+      if (!part) return [];
+      const out = [];
+      for (const g of part.split(":")) {
+        if (g.includes(".")) {
+          const b = ipBytes(g);
+          if (!b || b.length !== 4) return null;
+          out.push((b[0] << 8) | b[1], (b[2] << 8) | b[3]);
+        } else if (/^[0-9a-fA-F]{1,4}$/.test(g)) out.push(parseInt(g, 16));
+        else return null;
+      }
+      return out;
+    };
+    const a = groups(head);
+    const b = tail === null ? [] : groups(tail);
+    if (!a || !b) return null;
+    const fill = 8 - a.length - b.length;
+    if ((tail === null && fill !== 0) || (tail !== null && fill < 1)) return null;
+    return a.concat(new Array(tail === null ? 0 : fill).fill(0), b).flatMap((g) => [g >> 8, g & 255]);
+  }
+  const sameEmail = (a, b) => {
+    if (a.length !== b.length) return false;
+    const at = Math.max(a.lastIndexOf("@"), b.lastIndexOf("@"));
+    if (at < 0) return a === b;
+    return a.slice(0, at) === b.slice(0, at) && a.slice(at).toLowerCase() === b.slice(at).toLowerCase();
+  };
+  class X509Certificate {
+    constructor(buffer) {
+      const bytes = typeof buffer === "string" ? utf8Encode(buffer) : toBytes(buffer);
+      const text = Buffer.from(bytes).toString("latin1");
+      const info = text.includes("-----BEGIN") ? cryptoCall("x509", { pem: text }) : cryptoCall("x509", { data: b64Encode(bytes, false) });
+      Object.defineProperty(this, "_info", { value: info });
+    }
+    get subject() { return this._info.subject; }
+    get issuer() { return this._info.issuer; }
+    get subjectAltName() { return this._info.subjectAltName === null ? undefined : this._info.subjectAltName; }
+    get infoAccess() { return this._info.infoAccess === null ? undefined : this._info.infoAccess; }
+    get validFrom() { return this._info.validFrom; }
+    get validTo() { return this._info.validTo; }
+    get validFromDate() { return new Date(this._info.validFromDate); }
+    get validToDate() { return new Date(this._info.validToDate); }
+    get fingerprint() { return this._info.fingerprint; }
+    get fingerprint256() { return this._info.fingerprint256; }
+    get fingerprint512() { return this._info.fingerprint512; }
+    get serialNumber() { return this._info.serialNumber; }
+    get ca() { return this._info.ca; }
+    get keyUsage() { return this._info.keyUsage === null ? undefined : this._info.keyUsage.slice(); }
+    get signatureAlgorithm() { return this._info.signatureAlgorithm === null ? undefined : this._info.signatureAlgorithm; }
+    get signatureAlgorithmOid() { return this._info.signatureAlgorithmOid; }
+    get issuerCertificate() { return undefined; }
+    get raw() { return fromB64(this._info.raw); }
+    get publicKey() {
+      if (!this._info.publicKey) throw new Error("Unsupported certificate public key");
+      return new KeyObject("public", this._info.publicKey);
+    }
+    checkHost(name, options = {}) {
+      const o = { wildcards: options.wildcards !== false, partial: options.partialWildcards !== false, multi: !!options.multiLabelWildcards, subject: options.subject || "default" };
+      const info = this._info;
+      const patterns = info.dns.slice();
+      if (o.subject === "always" || (o.subject === "default" && info.dns.length === 0)) patterns.push(...info.subjectCN);
+      return patterns.find((p) => hostMatch(p, String(name), o));
+    }
+    checkEmail(email, options = {}) {
+      const info = this._info;
+      const subject = options.subject || "default";
+      const candidates = info.emails.slice();
+      if (subject === "always" || (subject === "default" && info.emails.length === 0)) candidates.push(...info.subjectEmail);
+      return candidates.some((c) => sameEmail(c, String(email))) ? email : undefined;
+    }
+    checkIP(ip) {
+      const want = ipBytes(String(ip));
+      if (!want) {
+        const e = new TypeError("The argument 'ip' is invalid. Received '" + ip + "'");
+        e.code = "ERR_INVALID_ARG_VALUE";
+        throw e;
+      }
+      return this._info.ips.some((b) => {
+        const have = fromB64(b);
+        return have.length === want.length && want.every((x, i) => have[i] === x);
+      }) ? ip : undefined;
+    }
+    checkIssued(other) {
+      if (!(other instanceof X509Certificate)) throw new TypeError("The \"otherCert\" argument must be an instance of X509Certificate");
+      return this._info.issuerDer === other._info.subjectDer;
+    }
+    checkPrivateKey(privateKey) {
+      if (!(privateKey instanceof KeyObject) || privateKey.type !== "private") throw new TypeError("The \"privateKey\" argument must be a private KeyObject");
+      if (!this._info.publicKey) return false;
+      return keyJson(privateKey, "public").der === this._info.publicKey.der;
+    }
+    verify(publicKey) {
+      if (!(publicKey instanceof KeyObject) || publicKey.type !== "public") throw new TypeError("The \"publicKey\" argument must be a public KeyObject");
+      const v = this._info.verify;
+      try {
+        return cryptoCall("verify", {
+          key: publicKey._json, hash: v.hash, data: this._info.tbs, signature: this._info.signature,
+          padding: v.padding, saltLength: v.saltLength === null ? undefined : v.saltLength, dsaEncoding: "der",
+        }).ok;
+      } catch (e) {
+        return false;
+      }
+    }
+    toString() { return this._info.pem; }
+    toJSON() { return this._info.pem; }
+    toLegacyObject() {
+      const info = this._info;
+      const k = info.legacyKey || {};
+      const out = {
+        subject: Object.assign({}, info.subjectObject),
+        issuer: Object.assign({}, info.issuerObject),
+        subjectaltname: this.subjectAltName,
+        infoAccess: info.infoAccessObject || undefined,
+        ca: info.ca,
+        modulus: k.modulus,
+        exponent: k.exponent,
+        pubkey: k.pubkey ? fromB64(k.pubkey) : undefined,
+        bits: k.bits,
+        valid_from: info.validFrom,
+        valid_to: info.validTo,
+        fingerprint: info.fingerprint,
+        fingerprint256: info.fingerprint256,
+        fingerprint512: info.fingerprint512,
+        ext_key_usage: this.keyUsage,
+        serialNumber: info.serialNumber,
+        raw: this.raw,
+      };
+      if (k.asn1Curve) {
+        out.asn1Curve = k.asn1Curve;
+        out.nistCurve = k.nistCurve;
+      }
+      return out;
+    }
+    get [Symbol.toStringTag]() { return "X509Certificate"; }
   }
 
   // WebCrypto: the algorithms above as CryptoKeys.
@@ -1366,8 +1781,10 @@
     if (!SUBTLE_HASHES[name]) throw notSupported("Unrecognized hash " + name);
     return { name, alg: SUBTLE_HASHES[name] };
   };
-  const ALGORITHMS = ["HMAC", "PBKDF2", "HKDF", "RSASSA-PKCS1-V1_5", "RSA-PSS", "RSA-OAEP", "ECDSA", "ECDH", "ED25519", "AES-GCM", "AES-CBC", "AES-CTR"];
-  const CANONICAL = { "RSASSA-PKCS1-V1_5": "RSASSA-PKCS1-v1_5", ED25519: "Ed25519" };
+  const ALGORITHMS = ["HMAC", "PBKDF2", "HKDF", "RSASSA-PKCS1-V1_5", "RSA-PSS", "RSA-OAEP", "ECDSA", "ECDH", "ED25519", "ED448", "X25519", "X448", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW"];
+  const CANONICAL = { "RSASSA-PKCS1-V1_5": "RSASSA-PKCS1-v1_5", ED25519: "Ed25519", ED448: "Ed448" };
+  // The RFC 8032 / RFC 7748 algorithms: one key type each.
+  const OKP = ["ED25519", "ED448", "X25519", "X448"];
   const algName = (a) => {
     const n = String((a && a.name) || a || "").toUpperCase();
     if (!ALGORITHMS.includes(n)) throw notSupported("Unrecognized algorithm name " + ((a && a.name) || a));
@@ -1390,8 +1807,8 @@
   // The algorithm of an asymmetric CryptoKey, from the key and the asked one.
   function asymmetricAlgorithm(name, json, algorithm) {
     const canonical = CANONICAL[name] || name;
-    if (name === "ED25519") {
-      if (json.type !== "ed25519") throw invalidAccess("The key is not an Ed25519 key");
+    if (OKP.includes(name)) {
+      if (json.type !== name.toLowerCase()) throw invalidAccess("The key is not an " + canonical + " key");
       return { name: canonical };
     }
     if (name === "ECDSA" || name === "ECDH") {
@@ -1421,6 +1838,19 @@
     }
   };
 
+  // AES-KW (RFC 3394) with the default IV.
+  function keyWrap(key, bytes, unwrap) {
+    forAlgorithm("AES-KW", key);
+    try {
+      return arrayBuffer(fromB64(cryptoCall("cipher", {
+        alg: "id-aes" + key.algorithm.length + "-wrap", key: b64Encode(key._key, false), iv: "", decrypt: unwrap, data: b64Encode(bytes, false),
+      }).data));
+    } catch (e) {
+      const err = new Error("The operation failed for an operation-specific reason");
+      err.name = "OperationError";
+      throw err;
+    }
+  }
   const subtle = {
     async digest(algorithm, data) {
       return arrayBuffer(native.hash(subtleHash(algorithm).alg, toBinary(toBytes(data))));
@@ -1442,11 +1872,11 @@
       } else if (format === "spki" || format === "pkcs8") {
         kind = format === "spki" ? "public" : "private";
         json = cryptoCall("import", { kind, format: "der", type: format, data: b64Of(keyData) });
-      } else if (format === "raw" && (name === "ED25519" || name === "ECDSA" || name === "ECDH")) {
+      } else if (format === "raw" && (OKP.includes(name) || name === "ECDSA" || name === "ECDH")) {
         kind = "public";
         const raw = toBytes(keyData);
-        const jwk = name === "ED25519"
-          ? { kty: "OKP", crv: "Ed25519", x: b64Encode(raw, true) }
+        const jwk = OKP.includes(name)
+          ? { kty: "OKP", crv: CANONICAL[name] || name, x: b64Encode(raw, true) }
           : (() => {
               const n = (raw.length - 1) / 2;
               return { kty: "EC", crv: algorithm.namedCurve, x: b64Encode(raw.subarray(1, 1 + n), true), y: b64Encode(raw.subarray(1 + n), true) };
@@ -1481,7 +1911,7 @@
         if (a.name === "RSASSA-PKCS1-v1_5") jwk.alg = "RS" + bits;
         else if (a.name === "RSA-PSS") jwk.alg = "PS" + bits;
         else if (a.name === "RSA-OAEP") jwk.alg = bits === "1" ? "RSA-OAEP" : "RSA-OAEP-" + bits;
-        else if (a.name === "Ed25519") jwk.alg = "Ed25519";
+        else if (a.name === "Ed25519" || a.name === "Ed448") jwk.alg = a.name;
         return jwk;
       }
       if (format === "raw") {
@@ -1501,7 +1931,7 @@
       }
       if (name.startsWith("AES-")) return secretKey(name, algorithm, native.random(algorithm.length / 8), extractable, usages);
       let spec;
-      if (name === "ED25519") spec = { type: "ed25519" };
+      if (OKP.includes(name)) spec = { type: name.toLowerCase() };
       else if (name === "ECDSA" || name === "ECDH") spec = { type: "ec", namedCurve: algorithm.namedCurve };
       else if (name === "RSASSA-PKCS1-V1_5" || name === "RSA-PSS" || name === "RSA-OAEP") {
         const e = Array.from(toBytes(algorithm.publicExponent || Uint8Array.of(1, 0, 1))).reduce((n, b) => n * 256 + b, 0);
@@ -1511,7 +1941,7 @@
       const use = (k) => (usages || []).filter((u) => (k === "public" ? ["verify", "encrypt", "wrapKey"] : ["sign", "decrypt", "unwrapKey", "deriveKey", "deriveBits"]).includes(u));
       const alg = asymmetricAlgorithm(name, r.public, algorithm);
       return {
-        publicKey: new CryptoKey("public", alg, true, name === "ECDH" ? [] : use("public"), r.public),
+        publicKey: new CryptoKey("public", alg, true, name === "ECDH" || name === "X25519" || name === "X448" ? [] : use("public"), r.public),
         privateKey: new CryptoKey("private", alg, !!extractable, use("private"), r.private),
       };
     },
@@ -1520,10 +1950,11 @@
       const bytes = toBytes(data);
       if (name === "HMAC") return arrayBuffer(native.hmac(subtleHash(key.algorithm.hash).alg, toBinary(key._key), toBinary(bytes)));
       if (key.type !== "private") throw invalidAccess("Signing needs a private key");
-      const hash = name === "ED25519" ? null : subtleHash(name === "ECDSA" ? algorithm.hash : key.algorithm.hash).alg;
+      const hash = OKP.includes(name) ? null : subtleHash(name === "ECDSA" ? algorithm.hash : key.algorithm.hash).alg;
       const r = cryptoCall("sign", {
         key: key._json, hash, data: b64Encode(bytes, false),
         padding: name === "RSA-PSS" ? "pss" : "pkcs1", saltLength: algorithm.saltLength, dsaEncoding: "ieee-p1363",
+        context: algorithm.context ? b64Of(algorithm.context) : null,
       });
       return arrayBuffer(fromB64(r.data));
     },
@@ -1534,14 +1965,17 @@
         const sig = toBytes(signature);
         return mac.length === sig.length && timingSafeEqual(mac, sig);
       }
-      const hash = name === "ED25519" ? null : subtleHash(name === "ECDSA" ? algorithm.hash : key.algorithm.hash).alg;
+      const hash = OKP.includes(name) ? null : subtleHash(name === "ECDSA" ? algorithm.hash : key.algorithm.hash).alg;
       return cryptoCall("verify", {
         key: key._json, hash, data: b64Of(data), signature: b64Of(signature),
         padding: name === "RSA-PSS" ? "pss" : "pkcs1", saltLength: algorithm.saltLength === undefined ? undefined : algorithm.saltLength, dsaEncoding: "ieee-p1363",
+        context: algorithm.context ? b64Of(algorithm.context) : null,
       }).ok;
     },
     async encrypt(algorithm, key, data) {
       const name = algName(algorithm);
+      // As Node: the algorithm is checked for the operation, then the key.
+      if (name === "AES-KW") throw notSupported("Unrecognized algorithm name");
       forAlgorithm(name, key);
       if (name === "RSA-OAEP") {
         return arrayBuffer(fromB64(cryptoCall("rsa", { op: "publicEncrypt", key: key._json, padding: "oaep", oaepHash: subtleHash(key.algorithm.hash).alg, oaepLabel: algorithm.label ? b64Of(algorithm.label) : null, data: b64Of(data) }).data));
@@ -1555,6 +1989,8 @@
     },
     async decrypt(algorithm, key, data) {
       const name = algName(algorithm);
+      // As Node: the algorithm is checked for the operation, then the key.
+      if (name === "AES-KW") throw notSupported("Unrecognized algorithm name");
       forAlgorithm(name, key);
       const bytes = toBytes(data);
       if (name === "RSA-OAEP") {
@@ -1580,7 +2016,8 @@
       let bytes;
       if (name === "PBKDF2") bytes = native.pbkdf2(subtleHash(algorithm.hash).alg, toBinary(key._key), toBinary(toBytes(algorithm.salt)), algorithm.iterations >>> 0, length / 8);
       else if (name === "HKDF") bytes = fromB64(cryptoCall("hkdf", { hash: subtleHash(algorithm.hash).alg, ikm: b64Encode(key._key, false), salt: b64Of(algorithm.salt), info: b64Of(algorithm.info), length: length / 8 }).data);
-      else if (name === "ECDH") {
+      else if (name === "ECDH" || name === "X25519" || name === "X448") {
+        forAlgorithm(name, algorithm.public);
         bytes = fromB64(cryptoCall("ecdh", { private: key._json, public: algorithm.public._json }).data);
         if (length !== null && length !== undefined) bytes = bytes.subarray(0, Math.ceil(length / 8));
       } else throw notSupported("Unsupported algorithm " + name + " for deriveBits");
@@ -1595,10 +2032,13 @@
     async wrapKey(format, key, wrappingKey, algorithm) {
       const exported = await subtle.exportKey(format, key);
       const bytes = format === "jwk" ? utf8Encode(JSON.stringify(exported)) : new Uint8Array(exported);
+      if (algName(algorithm) === "AES-KW") return keyWrap(wrappingKey, bytes, false);
       return subtle.encrypt(algorithm, wrappingKey, bytes);
     },
     async unwrapKey(format, wrapped, unwrappingKey, unwrapAlgorithm, keyAlgorithm, extractable, usages) {
-      const bytes = new Uint8Array(await subtle.decrypt(unwrapAlgorithm, unwrappingKey, wrapped));
+      const bytes = algName(unwrapAlgorithm) === "AES-KW"
+        ? new Uint8Array(keyWrap(unwrappingKey, toBytes(wrapped), true))
+        : new Uint8Array(await subtle.decrypt(unwrapAlgorithm, unwrappingKey, wrapped));
       const data = format === "jwk" ? JSON.parse(utf8Decode(bytes)) : bytes;
       return subtle.importKey(format, data, keyAlgorithm, extractable, usages);
     },
@@ -1612,10 +2052,28 @@
     POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6,
   };
   const crypto = {
-    createHash: (alg) => new Hash(alg),
-    createHmac: (alg, key) => new Hash(alg, toBytes(key)),
+    createHash: (alg, options) => new Hash(alg, undefined, options),
+    createHmac: (alg, key, options) => new Hmac(alg, key, options),
+    Hash,
+    Hmac,
+    Cipheriv,
+    Decipheriv,
+    getCipherInfo,
+    checkPrimeSync,
+    checkPrime: (candidate, options, cb) => later(typeof options === "function" ? options : cb, () => checkPrimeSync(candidate)),
+    generatePrimeSync,
+    generatePrime: (size, options, cb) => {
+      if (typeof options === "function") { cb = options; options = {}; }
+      return later(cb, () => generatePrimeSync(size, options));
+    },
+    randomUUIDv7,
+    Certificate,
+    getFips: () => 0,
+    setFips: (on) => { if (on) throw new Error("FIPS mode is not available in the IDE's scripts (pure-Rust cryptography, not a FIPS module)"); },
+    secureHeapUsed: () => ({ total: 0, used: 0, utilization: NaN, min: 2 }),
+    setEngine: (id) => { const e = new Error('Engine "' + id + '" was not found'); e.code = "ERR_CRYPTO_ENGINE_UNKNOWN"; throw e; },
     hash: (alg, data, enc = "hex") => new Hash(alg).update(data).digest(enc),
-    getHashes: () => HASHES.concat(["RSA-SHA1", "RSA-SHA256", "RSA-SHA384", "RSA-SHA512"]),
+    getHashes: () => HASHES.concat(["RSA-MD5", "RSA-RIPEMD160", "RSA-SHA1", "RSA-SHA224", "RSA-SHA256", "RSA-SHA3-224", "RSA-SHA3-256", "RSA-SHA3-384", "RSA-SHA3-512", "RSA-SHA384", "RSA-SHA512", "RSA-SHA512/224", "RSA-SHA512/256", "RSA-SM3", "sha-1", "sha-224", "sha-256", "sha-384", "sha-512"]).sort(),
     getCiphers: () => CIPHERS.slice(),
     getCurves: () => ["prime256v1", "secp384r1", "secp521r1"],
     randomBytes,
@@ -1660,14 +2118,18 @@
     generateKeySync: (type, options) => createSecretKey(native.random((options && options.length ? options.length : 256) / 8)),
     generateKey: (type, options, cb) => queueMicrotask(() => cb(null, createSecretKey(native.random((options && options.length ? options.length : 256) / 8)))),
     createCipheriv: (alg, key, iv, options) => new Cipheriv(alg, key, iv, options, false),
-    createDecipheriv: (alg, key, iv, options) => new Cipheriv(alg, key, iv, options, true),
+    createDecipheriv: (alg, key, iv, options) => new Decipheriv(alg, key, iv, options),
     createCipher: () => { throw new Error("crypto.createCipher was removed from Node.js; use createCipheriv"); },
     createDecipher: () => { throw new Error("crypto.createDecipher was removed from Node.js; use createDecipheriv"); },
     createECDH: (curve) => { if (!["prime256v1", "secp384r1", "secp521r1", "P-256", "P-384", "P-521"].includes(curve)) throw new Error("Invalid EC curve name"); return new ECDH(curve); },
     ECDH,
     diffieHellman: ({ privateKey, publicKey }) => fromB64(cryptoCall("ecdh", { private: keyJson(privateKey, "private"), public: keyJson(publicKey, "public") }).data),
-    createDiffieHellman: () => { throw new Error("crypto.createDiffieHellman (finite-field DH) is not available in the IDE's scripts; createECDH and diffieHellman with EC keys are"); },
-    getDiffieHellman: () => { throw new Error("crypto.getDiffieHellman (finite-field DH) is not available in the IDE's scripts; createECDH is"); },
+    createDiffieHellman,
+    getDiffieHellman,
+    createDiffieHellmanGroup: getDiffieHellman,
+    DiffieHellman,
+    DiffieHellmanGroup,
+    X509Certificate,
     webcrypto,
     subtle,
     constants: RSA_CONSTANTS,

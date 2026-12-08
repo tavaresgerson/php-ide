@@ -1,15 +1,23 @@
 //! Node's `crypto` past the hashes, and `zlib`, for the scripts (L-29), in
 //! pure Rust (RustCrypto): keys read and written as PEM, DER and JWK
-//! (PKCS#1, PKCS#8 — encrypted too —, SPKI, SEC1, X.509 certificates for
-//! their public key), RSA (PKCS#1 v1.5 and PSS signatures, OAEP and
-//! PKCS#1 encryption, private encryption), ECDSA and ECDH on P-256,
-//! P-384 and P-521, Ed25519, key generation, AES (CBC, CTR, ECB, GCM) and
-//! ChaCha20-Poly1305, scrypt and HKDF; gzip, deflate (zlib and raw) and
-//! Brotli.
+//! (PKCS#1, PKCS#8, SPKI, SEC1 and OpenSSL's DSA keys, encrypted in
+//! PKCS#8 or OpenSSL's traditional PEM format; X.509 certificates for
+//! their public key), RSA (PKCS#1 v1.5 and PSS signatures, OAEP and PKCS#1
+//! encryption, private encryption), ECDSA and ECDH on P-256, P-384 and
+//! P-521, Ed25519, Ed448, X25519, X448, DSA, finite-field Diffie-Hellman,
+//! key generation, AES (CBC, CTR, ECB, GCM, key wrap), DES-EDE3, ChaCha20
+//! and ChaCha20-Poly1305, scrypt and HKDF, `X509Certificate`; gzip,
+//! deflate (zlib and raw) and Brotli.
 //!
 //! `script_node.js` calls [`call`] with an operation and JSON; bytes go
 //! as base64. A key is `{kind, type, der, details}`: its PKCS#8 (private)
 //! or SPKI (public) DER, as Node's `KeyObject` holds it.
+
+mod aead;
+mod ff;
+mod modp;
+mod pbe;
+mod x509;
 
 use base64::Engine;
 use rsa::pkcs1::{
@@ -54,6 +62,18 @@ pub fn call(op: &str, arg: &Value) -> Result<Value> {
         "verify" => verify(arg),
         "rsa" => rsa_crypt(arg),
         "cipher" => cipher(arg),
+        "aeadXor" => aead::xor(arg),
+        "aeadTag" => aead::tag(arg),
+        "dhGroup" => ff::dh_group(arg),
+        "dhGenerate" => ff::dh_generate(arg),
+        "dhCheck" => ff::dh_check(arg),
+        "dhKeys" => ff::dh_keys(arg),
+        "dhSecret" => ff::dh_compute(arg),
+        "x509" => x509::parse(arg),
+        "ecPoint" => ec_point(arg),
+        "checkPrime" => ff::check_prime(arg),
+        "generatePrime" => ff::generate_prime(arg),
+        "spkac" => x509::spkac(arg),
         "scrypt" => scrypt(arg),
         "hkdf" => hkdf(arg),
         "ecdh" => ecdh(arg),
@@ -192,6 +212,11 @@ const RSA: &str = "1.2.840.113549.1.1.1";
 const RSA_PSS: &str = "1.2.840.113549.1.1.10";
 const EC: &str = "1.2.840.10045.2.1";
 const ED25519: &str = "1.3.101.112";
+const X25519: &str = "1.3.101.110";
+const X448: &str = "1.3.101.111";
+const ED448: &str = "1.3.101.113";
+const DSA: &str = "1.2.840.10040.4.1";
+const DH: &str = "1.2.840.113549.1.3.1";
 
 // ---------------------------------------------------------------------------
 // Keys
@@ -251,6 +276,104 @@ impl Curve {
     }
 }
 
+/// The other RFC 8410 keys: raw bytes for the private and public key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Okp {
+    X25519,
+    X448,
+    Ed448,
+}
+
+impl Okp {
+    fn oid(self) -> &'static str {
+        match self {
+            Okp::X25519 => X25519,
+            Okp::X448 => X448,
+            Okp::Ed448 => ED448,
+        }
+    }
+    fn from_oid(oid: &str) -> Option<Okp> {
+        [Okp::X25519, Okp::X448, Okp::Ed448]
+            .into_iter()
+            .find(|o| o.oid() == oid)
+    }
+    /// Node's `asymmetricKeyType`.
+    fn name(self) -> &'static str {
+        match self {
+            Okp::X25519 => "x25519",
+            Okp::X448 => "x448",
+            Okp::Ed448 => "ed448",
+        }
+    }
+    /// The JWK `crv` (and WebCrypto's name).
+    fn jwk_name(self) -> &'static str {
+        match self {
+            Okp::X25519 => "X25519",
+            Okp::X448 => "X448",
+            Okp::Ed448 => "Ed448",
+        }
+    }
+    fn from_jwk_name(name: &str) -> Option<Okp> {
+        [Okp::X25519, Okp::X448, Okp::Ed448]
+            .into_iter()
+            .find(|o| o.jwk_name() == name)
+    }
+    fn len(self) -> usize {
+        match self {
+            Okp::X25519 => 32,
+            Okp::X448 => 56,
+            Okp::Ed448 => 57,
+        }
+    }
+    fn check(self, bytes: &[u8]) -> Result<Vec<u8>> {
+        if bytes.len() == self.len() {
+            Ok(bytes.to_vec())
+        } else {
+            Err(format!("Invalid {} key", self.jwk_name()))
+        }
+    }
+    fn public_of(self, private: &[u8]) -> Result<Vec<u8>> {
+        let bad = || format!("Invalid {} private key", self.jwk_name());
+        match self {
+            Okp::X25519 => {
+                let k: [u8; 32] = private.try_into().map_err(|_| bad())?;
+                Ok(x25519_dalek::x25519(k, x25519_dalek::X25519_BASEPOINT_BYTES).to_vec())
+            }
+            Okp::X448 => {
+                let k: [u8; 56] = private.try_into().map_err(|_| bad())?;
+                x448::x448(k, x448::X448_BASEPOINT_BYTES)
+                    .map(|p| p.to_vec())
+                    .ok_or_else(bad)
+            }
+            Okp::Ed448 => {
+                let key = ed448_goldilocks::SigningKey::try_from(private).map_err(|_| bad())?;
+                Ok(key.verifying_key().to_bytes().to_vec())
+            }
+        }
+    }
+    /// X25519 and X448 key agreement.
+    fn agree(self, private: &[u8], public: &[u8]) -> Result<Vec<u8>> {
+        let failed = || "Failed to derive the shared secret (invalid public key)".to_string();
+        let secret = match self {
+            Okp::X25519 => {
+                let k: [u8; 32] = private.try_into().map_err(|_| failed())?;
+                let u: [u8; 32] = public.try_into().map_err(|_| failed())?;
+                x25519_dalek::x25519(k, u).to_vec()
+            }
+            Okp::X448 => {
+                let k: [u8; 56] = private.try_into().map_err(|_| failed())?;
+                let u: [u8; 56] = public.try_into().map_err(|_| failed())?;
+                x448::x448(k, u).ok_or_else(failed)?.to_vec()
+            }
+            Okp::Ed448 => return Err("Ed448 keys do not agree on secrets".into()),
+        };
+        if secret.iter().all(|b| *b == 0) {
+            return Err(failed());
+        }
+        Ok(secret)
+    }
+}
+
 /// A key, parsed.
 enum Key {
     RsaPrivate(Box<rsa::PrivateKey>, bool),
@@ -260,6 +383,56 @@ enum Key {
     EcPublic(Curve, Vec<u8>),
     EdPrivate([u8; 32]),
     EdPublic([u8; 32]),
+    OkpPrivate(Okp, Vec<u8>),
+    OkpPublic(Okp, Vec<u8>),
+    /// The parameters, `y` and `x`.
+    DsaPrivate(ff::Params, Vec<u8>, Vec<u8>),
+    DsaPublic(ff::Params, Vec<u8>),
+    /// The parameters (no `q`), `y` and `x`.
+    DhPrivate(ff::Params, Vec<u8>, Vec<u8>),
+    DhPublic(ff::Params, Vec<u8>),
+}
+
+/// DSA's `Dss-Parms` (`p`, `q`, `g`) or PKCS#3's `DHParameter` (`p`, `g`).
+fn ff_params(alg: &[Tlv], dsa: bool) -> Result<ff::Params> {
+    let params = alg.get(1).ok_or("The key has no domain parameters")?;
+    let f = children(params.content)?;
+    let int = |i: usize| f.get(i).map(uint_of).ok_or("Invalid domain parameters");
+    Ok(if dsa {
+        ff::Params {
+            p: int(0)?,
+            q: int(1)?,
+            g: int(2)?,
+        }
+    } else {
+        ff::Params {
+            p: int(0)?,
+            q: Vec::new(),
+            g: int(1)?,
+        }
+    })
+}
+
+fn ff_params_der(params: &ff::Params) -> Vec<u8> {
+    if params.q.is_empty() {
+        seq(&[
+            oid_der(DH),
+            seq(&[der_uint(&params.p), der_uint(&params.g)]),
+        ])
+    } else {
+        seq(&[
+            oid_der(DSA),
+            seq(&[
+                der_uint(&params.p),
+                der_uint(&params.q),
+                der_uint(&params.g),
+            ]),
+        ])
+    }
+}
+
+fn bits_of(bytes: &[u8]) -> u64 {
+    ff::uint(bytes).bits()
 }
 
 fn rng() -> getrandom4::SysRng {
@@ -357,6 +530,22 @@ impl Key {
                     .map_err(|_| "Invalid Ed25519 private key".to_string())?;
                 Ok(Key::EdPrivate(seed))
             }
+            X25519 | X448 | ED448 => {
+                let okp = Okp::from_oid(&oid).ok_or("Invalid key")?;
+                let (inner, _) = read_tlv(private.content)?;
+                Ok(Key::OkpPrivate(okp, okp.check(inner.content)?))
+            }
+            DSA | DH => {
+                let params = ff_params(&alg, oid == DSA)?;
+                let (x, _) = read_tlv(private.content)?;
+                let x = uint_of(&x);
+                let y = ff::public_of(&params.p, &params.g, &x);
+                Ok(if oid == DSA {
+                    Key::DsaPrivate(params, y, x)
+                } else {
+                    Key::DhPrivate(params, y, x)
+                })
+            }
             other => Err(format!("Unsupported key type (OID {other})")),
         }
     }
@@ -389,6 +578,20 @@ impl Key {
                 raw.try_into()
                     .map_err(|_| "Invalid Ed25519 public key".to_string())?,
             )),
+            X25519 | X448 | ED448 => {
+                let okp = Okp::from_oid(&oid).ok_or("Invalid key")?;
+                Ok(Key::OkpPublic(okp, okp.check(raw)?))
+            }
+            DSA | DH => {
+                let params = ff_params(&alg, oid == DSA)?;
+                let (y, _) = read_tlv(raw)?;
+                let y = uint_of(&y);
+                Ok(if oid == DSA {
+                    Key::DsaPublic(params, y)
+                } else {
+                    Key::DhPublic(params, y)
+                })
+            }
             other => Err(format!("Unsupported key type (OID {other})")),
         }
     }
@@ -396,7 +599,12 @@ impl Key {
     fn is_private(&self) -> bool {
         matches!(
             self,
-            Key::RsaPrivate(..) | Key::EcPrivate(..) | Key::EdPrivate(_)
+            Key::RsaPrivate(..)
+                | Key::EcPrivate(..)
+                | Key::EdPrivate(_)
+                | Key::OkpPrivate(..)
+                | Key::DsaPrivate(..)
+                | Key::DhPrivate(..)
         )
     }
 
@@ -411,6 +619,10 @@ impl Key {
                     .to_bytes(),
             ),
             Key::EdPublic(k) => Key::EdPublic(*k),
+            Key::OkpPrivate(o, k) => Key::OkpPublic(*o, o.public_of(k)?),
+            Key::OkpPublic(o, k) => Key::OkpPublic(*o, k.clone()),
+            Key::DsaPrivate(p, y, _) | Key::DsaPublic(p, y) => Key::DsaPublic(p.clone(), y.clone()),
+            Key::DhPrivate(p, y, _) | Key::DhPublic(p, y) => Key::DhPublic(p.clone(), y.clone()),
         })
     }
 
@@ -420,6 +632,9 @@ impl Key {
             Key::RsaPrivate(..) | Key::RsaPublic(..) => "rsa",
             Key::EcPrivate(..) | Key::EcPublic(..) => "ec",
             Key::EdPrivate(_) | Key::EdPublic(_) => "ed25519",
+            Key::OkpPrivate(o, _) | Key::OkpPublic(o, _) => o.name(),
+            Key::DsaPrivate(..) | Key::DsaPublic(..) => "dsa",
+            Key::DhPrivate(..) | Key::DhPublic(..) => "dh",
         }
     }
 
@@ -465,6 +680,26 @@ impl Key {
                 bits.extend_from_slice(k);
                 seq(&[seq(&[oid_der(ED25519)]), tlv(0x03, &bits)])
             }
+            Key::OkpPrivate(o, k) => seq(&[
+                vec![0x02, 0x01, 0x00],
+                seq(&[oid_der(o.oid())]),
+                tlv(0x04, &tlv(0x04, k)),
+            ]),
+            Key::OkpPublic(o, k) => {
+                let mut bits = vec![0];
+                bits.extend_from_slice(k);
+                seq(&[seq(&[oid_der(o.oid())]), tlv(0x03, &bits)])
+            }
+            Key::DsaPrivate(p, _, x) | Key::DhPrivate(p, _, x) => seq(&[
+                vec![0x02, 0x01, 0x00],
+                ff_params_der(p),
+                tlv(0x04, &der_uint(x)),
+            ]),
+            Key::DsaPublic(p, y) | Key::DhPublic(p, y) => {
+                let mut bits = vec![0];
+                bits.extend(der_uint(y));
+                seq(&[ff_params_der(p), tlv(0x03, &bits)])
+            }
         })
     }
 
@@ -474,6 +709,9 @@ impl Key {
             Key::RsaPrivate(k, _) => rsa_details(k.as_public_key()),
             Key::RsaPublic(k, _) => rsa_details(k),
             Key::EcPrivate(c, ..) | Key::EcPublic(c, _) => json!({"namedCurve": c.node_name()}),
+            Key::DsaPrivate(p, ..) | Key::DsaPublic(p, _) => {
+                json!({"modulusLength": bits_of(&p.p), "divisorLength": bits_of(&p.q)})
+            }
             _ => json!({}),
         };
         Ok(json!({
@@ -530,6 +768,11 @@ impl Key {
                 json!({"kty": "OKP", "crv": "Ed25519", "x": u(&public), "d": u(seed)})
             }
             Key::EdPublic(k) => json!({"kty": "OKP", "crv": "Ed25519", "x": u(k)}),
+            Key::OkpPrivate(o, k) => {
+                json!({"kty": "OKP", "crv": o.jwk_name(), "x": u(&o.public_of(k)?), "d": u(k)})
+            }
+            Key::OkpPublic(o, k) => json!({"kty": "OKP", "crv": o.jwk_name(), "x": u(k)}),
+            _ => return Err("Unsupported JWK Key Type.".into()),
         })
     }
 
@@ -581,6 +824,16 @@ impl Key {
                     ))
                 }
             }
+            Some("OKP") => {
+                let crv = jwk["crv"].as_str().unwrap_or_default();
+                let okp = Okp::from_jwk_name(crv)
+                    .ok_or_else(|| format!("Unsupported JWK curve {crv}"))?;
+                if private && has_d {
+                    Ok(Key::OkpPrivate(okp, okp.check(&b64url(jwk, "d")?)?))
+                } else {
+                    Ok(Key::OkpPublic(okp, okp.check(&b64url(jwk, "x")?)?))
+                }
+            }
             other => Err(format!("Unsupported JWK key type {other:?}")),
         }
     }
@@ -619,7 +872,15 @@ fn spki_of_certificate(der: &[u8]) -> Result<Vec<u8>> {
         .ok_or_else(|| "Invalid certificate".into())
 }
 
-fn pem_decode(text: &str) -> Result<(String, Vec<u8>)> {
+/// A PEM block: its label, its body and, when it is encrypted in the
+/// traditional format, its `DEK-Info`.
+struct Pem {
+    label: String,
+    der: Vec<u8>,
+    dek: Option<String>,
+}
+
+fn pem_decode(text: &str) -> Result<Pem> {
     let start = text
         .find("-----BEGIN ")
         .ok_or("Invalid PEM: no BEGIN line")?;
@@ -630,18 +891,21 @@ fn pem_decode(text: &str) -> Result<(String, Vec<u8>)> {
     let end = rest
         .find(&format!("-----END {label}-----"))
         .ok_or("Invalid PEM: no END line")?;
-    let body = &rest[body_start..end];
-    if body.contains("Proc-Type:") {
-        return Err(
-            "Encrypted keys in the traditional OpenSSL format are not supported: convert them to PKCS#8 (openssl pkcs8 -topk8)"
-                .into(),
-        );
+    let mut dek = None;
+    let mut clean = String::new();
+    for line in rest[body_start..end].lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("DEK-Info:") {
+            dek = Some(value.trim().to_string());
+        } else if !line.contains(':') {
+            // Headers (`Proc-Type: 4,ENCRYPTED`) have a colon, base64 none.
+            clean.push_str(line);
+        }
     }
-    let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     let der = B64
         .decode(clean)
         .map_err(|e| format!("Invalid PEM body: {e}"))?;
-    Ok((label, der))
+    Ok(Pem { label, der, dek })
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> String {
@@ -678,7 +942,11 @@ fn import(arg: &Value) -> Result<Value> {
         "jwk" => Key::from_jwk(&arg["jwk"], want_private)?,
         "pem" => {
             let text = arg["data"].as_str().unwrap_or_default();
-            let (label, der) = pem_decode(text)?;
+            let Pem { label, der, dek } = pem_decode(text)?;
+            let der = match dek {
+                Some(dek) => pbe::decrypt_traditional(&dek, &der, &bytes_of(&arg["passphrase"])?)?,
+                None => der,
+            };
             match label.as_str() {
                 "PRIVATE KEY" => Key::from_pkcs8(&der)?,
                 "ENCRYPTED PRIVATE KEY" => {
@@ -692,6 +960,20 @@ fn import(arg: &Value) -> Result<Value> {
                     false,
                 ),
                 "EC PRIVATE KEY" => ec_from_sec1(ec_curve_in_sec1(&der)?, &der)?,
+                "DSA PRIVATE KEY" => {
+                    // OpenSSL's: version, p, q, g, y, x.
+                    let (top, _) = read_tlv(&der)?;
+                    let f = children(top.content)?;
+                    if f.len() < 6 {
+                        return Err("Invalid DSA private key".into());
+                    }
+                    let params = ff::Params {
+                        p: uint_of(&f[1]),
+                        q: uint_of(&f[2]),
+                        g: uint_of(&f[3]),
+                    };
+                    Key::DsaPrivate(params, uint_of(&f[4]), uint_of(&f[5]))
+                }
                 "PUBLIC KEY" => Key::from_spki(&der)?,
                 "RSA PUBLIC KEY" => Key::RsaPublic(
                     rsa::PublicKey::from_pkcs1_der(&der)
@@ -746,12 +1028,27 @@ fn export(arg: &Value) -> Result<Value> {
             Key::EcPublic(_, p) | Key::EcPrivate(_, _, p) => p.clone(),
             Key::EdPublic(k) => k.to_vec(),
             Key::EdPrivate(s) => s.to_vec(),
-            _ => return Err("RSA keys have no raw form".into()),
+            Key::OkpPublic(_, k) | Key::OkpPrivate(_, k) => k.clone(),
+            k => return Err(format!("{} keys have no raw form", k.type_name())),
         }) }));
     }
     let kind = arg["type"]
         .as_str()
         .unwrap_or(if key.is_private() { "pkcs8" } else { "spki" });
+    // A passphrase and a cipher: encrypted PKCS#8, or the traditional PEM
+    // encryption for PKCS#1 and SEC1 (as OpenSSL writes them).
+    let encryption = match (arg["passphrase"].as_str(), arg["cipher"].as_str()) {
+        (Some(_), cipher) if key.is_private() => Some((
+            bytes_of(&arg["passphrase"])?,
+            cipher.unwrap_or("aes-256-cbc").to_string(),
+        )),
+        _ => None,
+    };
+    if encryption.is_some() && kind != "pkcs8" && format == "der" {
+        return Err(format!(
+            "The selected key encoding {kind} does not support encryption."
+        ));
+    }
     let (label, der) = match (kind, &key) {
         ("pkcs1", Key::RsaPrivate(k, _)) => (
             "RSA PRIVATE KEY",
@@ -768,15 +1065,12 @@ fn export(arg: &Value) -> Result<Value> {
                 .to_vec(),
         ),
         ("sec1", Key::EcPrivate(c, d, p)) => ("EC PRIVATE KEY", ec_sec1_der(*c, d, p, true)),
-        ("pkcs8", k) if k.is_private() && arg["passphrase"].is_string() => {
-            // PBES2 (scrypt and AES-256-CBC), which OpenSSL reads.
-            use pkcs8::der::Decode;
-            let der = k.der()?;
-            let info = pkcs8::PrivateKeyInfoRef::from_der(&der).map_err(|e| e.to_string())?;
-            let doc = info
-                .encrypt_with_rng(&mut rng(), bytes_of(&arg["passphrase"])?)
-                .map_err(|e| format!("Could not encrypt the key: {e}"))?;
-            ("ENCRYPTED PRIVATE KEY", doc.as_bytes().to_vec())
+        ("pkcs8", k) if k.is_private() && encryption.is_some() => {
+            let (pass, cipher) = encryption.clone().unwrap_or_default();
+            (
+                "ENCRYPTED PRIVATE KEY",
+                pbe::encrypt_pkcs8(&k.der()?, &cipher, &pass)?,
+            )
         }
         ("pkcs8", k) if k.is_private() => ("PRIVATE KEY", k.der()?),
         ("spki", k) if !k.is_private() => ("PUBLIC KEY", k.der()?),
@@ -790,6 +1084,8 @@ fn export(arg: &Value) -> Result<Value> {
     };
     Ok(if format == "der" {
         json!({ "data": b64(&der) })
+    } else if let (Some((pass, cipher)), false) = (&encryption, kind == "pkcs8") {
+        json!({ "pem": pbe::encrypt_traditional(label, &der, cipher, pass)? })
     } else {
         json!({ "pem": pem_encode(label, &der) })
     })
@@ -815,6 +1111,45 @@ fn generate(arg: &Value) -> Result<Value> {
         "ed25519" => {
             let key = ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(rng()));
             Key::EdPrivate(key.to_bytes())
+        }
+        "x25519" | "x448" | "ed448" => {
+            let okp = match kind {
+                "x25519" => Okp::X25519,
+                "x448" => Okp::X448,
+                _ => Okp::Ed448,
+            };
+            Key::OkpPrivate(okp, crate::script_node::random(okp.len()))
+        }
+        "dsa" => {
+            let l = arg["modulusLength"].as_u64().unwrap_or(2048);
+            let n = arg["divisorLength"].as_u64().unwrap_or(224);
+            let params = ff::dsa_params(l, n)?;
+            let x = ff::dsa_private(&params);
+            let y = ff::public_of(&params.p, &params.g, &x);
+            Key::DsaPrivate(params, y, x)
+        }
+        "dh" => {
+            let group = if let Some(name) = arg["group"].as_str() {
+                ff::dh_group(&json!({ "group": name }))?
+            } else if arg["prime"].is_string() {
+                json!({ "prime": arg["prime"], "generator": arg["generator"] })
+            } else {
+                ff::dh_generate(
+                    &json!({ "bits": arg["primeLength"], "generator": arg["generator"] }),
+                )?
+            };
+            let p = bytes_of(&group["prime"])?;
+            let g = match bytes_of(&group["generator"])? {
+                g if g.is_empty() => vec![2],
+                g => g,
+            };
+            let (x, y) = ff::dh_pair(&ff::uint(&p), &ff::uint(&g), None);
+            let params = ff::Params {
+                p: ff::be(&ff::uint(&p), 0),
+                q: Vec::new(),
+                g: ff::be(&ff::uint(&g), 0),
+            };
+            Key::DhPrivate(params, ff::be(&y, 0), ff::be(&x, 0))
         }
         other => return Err(format!("Unsupported key type for generation: {other}")),
     };
@@ -852,15 +1187,44 @@ macro_rules! with_hash {
     };
 }
 
-/// Node's digest names (`RSA-SHA256`, `SHA-256`, `sha256WithRSAEncryption`…).
+/// Node's digest names (`RSA-SHA256`, `SHA-256`, `sha256WithRSAEncryption`,
+/// `ecdsa-with-SHA384`…) as `script_node::hash` knows them.
 fn hash_name(v: &Value) -> Option<String> {
     let raw = v.as_str()?.to_ascii_lowercase();
     let raw = raw
-        .trim_start_matches("rsa-")
         .trim_start_matches("ecdsa-with-")
-        .replace("withrsaencryption", "")
-        .replace('-', "");
-    Some(raw)
+        .replace("withrsaencryption", "");
+    Some(crate::script_node::hash_name(&raw))
+}
+
+/// PKCS#1 v1.5 signatures with any digest that has an OID: the
+/// `DigestInfo` header before the digest.
+fn pkcs1v15(name: &str, len: usize) -> Result<rsa::Pkcs1v15Sign> {
+    let oid = match name {
+        "md5" => "1.2.840.113549.2.5",
+        "sha1" => "1.3.14.3.2.26",
+        "sha224" => "2.16.840.1.101.3.4.2.4",
+        "sha256" => "2.16.840.1.101.3.4.2.1",
+        "sha384" => "2.16.840.1.101.3.4.2.2",
+        "sha512" => "2.16.840.1.101.3.4.2.3",
+        "sha512224" => "2.16.840.1.101.3.4.2.5",
+        "sha512256" => "2.16.840.1.101.3.4.2.6",
+        "sha3224" => "2.16.840.1.101.3.4.2.7",
+        "sha3256" => "2.16.840.1.101.3.4.2.8",
+        "sha3384" => "2.16.840.1.101.3.4.2.9",
+        "sha3512" => "2.16.840.1.101.3.4.2.10",
+        "ripemd160" => "1.3.36.3.2.1",
+        "sm3" => "1.2.156.10197.1.401",
+        other => return Err(format!("Unsupported digest {other} for RSA signatures")),
+    };
+    let full = seq(&[
+        seq(&[oid_der(oid), vec![0x05, 0x00]]),
+        tlv(0x04, &vec![0; len]),
+    ]);
+    Ok(rsa::Pkcs1v15Sign {
+        hash_len: Some(len),
+        prefix: full[..full.len() - len].into(),
+    })
 }
 
 fn digest(name: &str, data: &[u8]) -> Result<Vec<u8>> {
@@ -893,7 +1257,7 @@ fn sign(arg: &Value) -> Result<Value> {
                     .unwrap_or(hashed.len());
                 with_hash!(h.as_str(), H => k.sign_with_rng(&mut rng(), rsa::Pss::<H>::new_with_salt(salt), &hashed))
             } else {
-                with_hash!(h.as_str(), H => k.sign(rsa::Pkcs1v15Sign::new::<H>(), &hashed))
+                k.sign(pkcs1v15(&h, hashed.len())?, &hashed)
             }
             .map_err(|e| format!("RSA signature: {e}"))?
         }
@@ -913,6 +1277,31 @@ fn sign(arg: &Value) -> Result<Value> {
                 .sign(&data)
                 .to_bytes()
                 .to_vec()
+        }
+        Key::OkpPrivate(Okp::Ed448, k) => {
+            let key = ed448_goldilocks::SigningKey::try_from(k.as_slice())
+                .map_err(|e| format!("Invalid Ed448 key: {e}"))?;
+            let context = bytes_of(&arg["context"])?;
+            let sig = if context.is_empty() {
+                key.sign_raw(&data)
+            } else {
+                key.sign_ctx(&context, &data)
+                    .map_err(|e| format!("Ed448 signature: {e}"))?
+            };
+            sig.to_bytes().to_vec()
+        }
+        Key::DsaPrivate(params, _, x) => {
+            let h = hash.unwrap_or_else(|| "sha256".into());
+            let (r, s) = ff::dsa_sign(params, x, &digest(&h, &data)?);
+            if p1363 {
+                let n = (bits_of(&params.q) as usize).div_ceil(8);
+                [ff::be(&r, n), ff::be(&s, n)].concat()
+            } else {
+                seq(&[der_uint(&ff::be(&r, 0)), der_uint(&ff::be(&s, 0))])
+            }
+        }
+        Key::OkpPrivate(..) | Key::DhPrivate(..) => {
+            return Err("operation not supported for this keytype".into())
         }
         _ => return Err("Signing needs a private key".into()),
     };
@@ -937,7 +1326,7 @@ fn verify(arg: &Value) -> Result<Value> {
                     k.verify(scheme, &hashed, &sig).is_ok()
                 })
             } else {
-                with_hash!(h.as_str(), H => k.verify(rsa::Pkcs1v15Sign::new::<H>(), &hashed, &sig).is_ok())
+                k.verify(pkcs1v15(&h, hashed.len())?, &hashed, &sig).is_ok()
             }
         }
         Key::EcPublic(curve, point) => {
@@ -969,6 +1358,38 @@ fn verify(arg: &Value) -> Result<Value> {
                     .is_ok(),
                 Err(_) => false,
             }
+        }
+        Key::OkpPublic(Okp::Ed448, k) => {
+            let point: Option<[u8; 57]> = k.as_slice().try_into().ok();
+            let key = point.and_then(|p| ed448_goldilocks::VerifyingKey::from_bytes(&p).ok());
+            let sig = ed448_goldilocks::Signature::try_from(sig.as_slice()).ok();
+            let context = bytes_of(&arg["context"])?;
+            match (key, sig) {
+                (Some(key), Some(sig)) if context.is_empty() => key.verify_raw(&sig, &data).is_ok(),
+                (Some(key), Some(sig)) => key.verify_ctx(&sig, &context, &data).is_ok(),
+                _ => false,
+            }
+        }
+        Key::DsaPublic(params, y) => {
+            let h = hash.unwrap_or_else(|| "sha256".into());
+            let hashed = digest(&h, &data)?;
+            let rs = if p1363 {
+                (sig.len() % 2 == 0 && !sig.is_empty()).then(|| {
+                    let (r, s) = sig.split_at(sig.len() / 2);
+                    (ff::uint(r), ff::uint(s))
+                })
+            } else {
+                read_tlv(&sig)
+                    .ok()
+                    .filter(|(t, rest)| t.tag == 0x30 && rest.is_empty())
+                    .and_then(|(t, _)| children(t.content).ok())
+                    .filter(|f| f.len() == 2 && f.iter().all(|i| i.tag == 0x02))
+                    .map(|f| (ff::uint(&uint_of(&f[0])), ff::uint(&uint_of(&f[1]))))
+            };
+            rs.is_some_and(|(r, s)| ff::dsa_verify(params, y, &hashed, &r, &s))
+        }
+        Key::OkpPublic(..) | Key::DhPublic(..) => {
+            return Err("operation not supported for this keytype".into())
         }
         _ => false,
     };
@@ -1087,24 +1508,53 @@ pub const CIPHERS: &[&str] = &[
     "id-aes128-gcm",
     "id-aes192-gcm",
     "id-aes256-gcm",
+    "id-aes128-wrap",
+    "id-aes192-wrap",
+    "id-aes256-wrap",
+    "id-aes128-wrap-pad",
+    "id-aes192-wrap-pad",
+    "id-aes256-wrap-pad",
+    "aes128-wrap",
+    "aes192-wrap",
+    "aes256-wrap",
+    "aes128-wrap-pad",
+    "aes192-wrap-pad",
+    "aes256-wrap-pad",
+    "aes-128-wrap",
+    "aes-192-wrap",
+    "aes-256-wrap",
+    "aes-128-wrap-pad",
+    "aes-192-wrap-pad",
+    "aes-256-wrap-pad",
+    "des-ede3-cbc",
+    "des3",
+    "des-ede3",
+    "des-ede3-ecb",
+    "chacha20",
 ];
 
-/// `{alg, key, iv, decrypt, data, aad, tag, padding}` → `{data, tag}`.
-fn cipher(arg: &Value) -> Result<Value> {
-    use aes_gcm::aead::{Aead, KeyInit, Payload};
-    use cipher::block_padding::{NoPadding, Pkcs7};
-    use cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher};
-    let alg = arg["alg"].as_str().unwrap_or_default().to_ascii_lowercase();
-    let alg = alg
+/// A cipher's name without its aliases (`id-aes128-gcm` → `aes-128-gcm`).
+fn cipher_name(v: &Value) -> String {
+    v.as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
         .trim_start_matches("id-")
         .replace("aes128", "aes-128")
         .replace("aes192", "aes-192")
-        .replace("aes256", "aes-256");
+        .replace("aes256", "aes-256")
+}
+
+/// `{alg, key, iv, decrypt, data, aad, tag, padding}` → `{data, tag}`.
+fn cipher(arg: &Value) -> Result<Value> {
+    use cipher::block_padding::{NoPadding, Pkcs7};
+    use cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher};
+    let alg = cipher_name(&arg["alg"]);
     let key = bytes_of(&arg["key"])?;
     let iv = bytes_of(&arg["iv"])?;
     let data = bytes_of(&arg["data"])?;
     let decrypt = arg["decrypt"].as_bool().unwrap_or(false);
     let pad = arg["padding"].as_bool().unwrap_or(true);
+    let block = if alg.starts_with("des") { 8 } else { 16 };
     let bad_key = |_| format!("Invalid key or IV length for {alg}");
     let bad_pad = |_| "bad decrypt (wrong key, or the data is not padded)".to_string();
     macro_rules! block_mode {
@@ -1115,7 +1565,7 @@ fn cipher(arg: &Value) -> Result<Value> {
             } else {
                 let e = <$enc>::new_from_slices(&key $(, $iv)?).map_err(bad_key)?;
                 if pad { e.encrypt_padded_vec::<Pkcs7>(&data) } else {
-                    if data.len() % 16 != 0 { return Err("data not multiple of block length".into()); }
+                    if !data.len().is_multiple_of(block) { return Err("data not multiple of block length".into()); }
                     e.encrypt_padded_vec::<NoPadding>(&data)
                 }
             }
@@ -1136,7 +1586,7 @@ fn cipher(arg: &Value) -> Result<Value> {
                 if pad {
                     e.encrypt_padded_vec::<Pkcs7>(&data)
                 } else {
-                    if data.len() % 16 != 0 {
+                    if !data.len().is_multiple_of(block) {
                         return Err("data not multiple of block length".into());
                     }
                     e.encrypt_padded_vec::<NoPadding>(&data)
@@ -1152,43 +1602,19 @@ fn cipher(arg: &Value) -> Result<Value> {
             buf
         }};
     }
-    let mut tag_out = None;
-    macro_rules! aead {
-        ($c:ty) => {{
-            let c = <$c>::new_from_slice(&key).map_err(bad_key)?;
-            let nonce = iv
-                .as_slice()
-                .try_into()
-                .map_err(|_| format!("Invalid IV length for {alg} (12 bytes)"))?;
-            let aad = bytes_of(&arg["aad"])?;
-            if decrypt {
-                let mut msg = data.clone();
-                msg.extend(bytes_of(&arg["tag"])?);
-                c.decrypt(
-                    nonce,
-                    Payload {
-                        msg: &msg,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| "Unsupported state or unable to authenticate data".to_string())?
-            } else {
-                let mut out = c
-                    .encrypt(
-                        nonce,
-                        Payload {
-                            msg: &data,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| format!("{alg}: encryption failed"))?;
-                let tag = out.split_off(out.len() - 16);
-                tag_out = Some(tag);
-                out
-            }
-        }};
+    if aead::is_aead(&alg) {
+        let aad = bytes_of(&arg["aad"])?;
+        let expected = if decrypt {
+            Some(bytes_of(&arg["tag"])?)
+        } else {
+            None
+        };
+        let (out, tag) = aead::aead_once(&alg, &key, &iv, &aad, &data, expected.as_deref())?;
+        return Ok(json!({ "data": b64(&out), "tag": b64(&tag) }));
     }
-    type Aes192Gcm = aes_gcm::AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>;
+    if aead::is_wrap(&alg) {
+        return Ok(json!({ "data": b64(&aead::key_wrap(&alg, &key, &iv, &data, decrypt)?) }));
+    }
     let out = match alg.as_str() {
         "aes-128-cbc" => block_mode!(
             cbc::Encryptor<aes::Aes128>,
@@ -1208,16 +1634,32 @@ fn cipher(arg: &Value) -> Result<Value> {
         "aes-128-ecb" => ecb_mode!(ecb::Encryptor<aes::Aes128>, ecb::Decryptor<aes::Aes128>),
         "aes-192-ecb" => ecb_mode!(ecb::Encryptor<aes::Aes192>, ecb::Decryptor<aes::Aes192>),
         "aes-256-ecb" => ecb_mode!(ecb::Encryptor<aes::Aes256>, ecb::Decryptor<aes::Aes256>),
+        "des-ede3-cbc" | "des3" => block_mode!(
+            cbc::Encryptor<des::TdesEde3>,
+            cbc::Decryptor<des::TdesEde3>,
+            &iv
+        ),
+        "des-ede3" | "des-ede3-ecb" => {
+            ecb_mode!(ecb::Encryptor<des::TdesEde3>, ecb::Decryptor<des::TdesEde3>)
+        }
+        "chacha20" => {
+            // Node's IV: a little-endian 32-bit block counter, then the nonce.
+            if key.len() != 32 || iv.len() != 16 {
+                return Err(format!("Invalid key or IV length for {alg}"));
+            }
+            let mut c = chacha20::ChaCha20::new_from_slices(&key, &iv[4..]).map_err(bad_key)?;
+            let counter = u32::from_le_bytes([iv[0], iv[1], iv[2], iv[3]]);
+            cipher::StreamCipherSeek::seek(&mut c, u64::from(counter) * 64);
+            let mut buf = data.clone();
+            c.apply_keystream(&mut buf);
+            buf
+        }
         "aes-128-ctr" => ctr_mode!(ctr::Ctr128BE<aes::Aes128>),
         "aes-192-ctr" => ctr_mode!(ctr::Ctr128BE<aes::Aes192>),
         "aes-256-ctr" => ctr_mode!(ctr::Ctr128BE<aes::Aes256>),
-        "aes-128-gcm" => aead!(aes_gcm::Aes128Gcm),
-        "aes-192-gcm" => aead!(Aes192Gcm),
-        "aes-256-gcm" => aead!(aes_gcm::Aes256Gcm),
-        "chacha20-poly1305" => aead!(chacha20poly1305::ChaCha20Poly1305),
         other => return Err(format!("Unknown cipher {other}")),
     };
-    Ok(json!({ "data": b64(&out), "tag": tag_out.map(|t| b64(&t)) }))
+    Ok(json!({ "data": b64(&out) }))
 }
 
 fn scrypt(arg: &Value) -> Result<Value> {
@@ -1245,13 +1687,32 @@ fn scrypt(arg: &Value) -> Result<Value> {
     Ok(json!({ "data": b64(&out) }))
 }
 
+/// HKDF (RFC 5869) over HMAC with any of the digests.
 fn hkdf(arg: &Value) -> Result<Value> {
+    use crate::script_node::hmac;
     let h = hash_name(&arg["hash"]).unwrap_or_else(|| "sha256".into());
     let ikm = bytes_of(&arg["ikm"])?;
-    let salt = bytes_of(&arg["salt"])?;
     let info = bytes_of(&arg["info"])?;
-    let mut out = vec![0; arg["length"].as_u64().unwrap_or(32) as usize];
-    with_hash!(h.as_str(), H => hkdf::Hkdf::<H>::new(Some(&salt), &ikm).expand(&info, &mut out).map_err(|_| "Invalid HKDF key length".to_string())?);
+    let len = arg["length"].as_u64().unwrap_or(32) as usize;
+    let hash_len = digest(&h, &[])?.len();
+    let mut salt = bytes_of(&arg["salt"])?;
+    if salt.is_empty() {
+        salt = vec![0; hash_len];
+    }
+    if len > 255 * hash_len {
+        return Err("Invalid key length".into());
+    }
+    let prk = hmac(&h, &salt, &ikm)?;
+    let mut out = Vec::with_capacity(len);
+    let mut t = Vec::new();
+    for i in 1..=len.div_ceil(hash_len) {
+        let mut input = t.clone();
+        input.extend_from_slice(&info);
+        input.push(i as u8);
+        t = hmac(&h, &prk, &input)?;
+        out.extend_from_slice(&t);
+    }
+    out.truncate(len);
     Ok(json!({ "data": b64(&out) }))
 }
 
@@ -1263,7 +1724,21 @@ fn ecdh(arg: &Value) -> Result<Value> {
         (Key::EcPrivate(c1, d, _), Key::EcPublic(c2, point)) if c1 == c2 => {
             Ok(json!({ "data": b64(&ecdh_secret(*c1, d, point)?) }))
         }
-        _ => Err("ECDH needs a private and a public key on the same curve".into()),
+        (Key::EcPrivate(..), Key::EcPublic(..)) => {
+            Err("ECDH needs a private and a public key on the same curve".into())
+        }
+        (Key::OkpPrivate(a, k), Key::OkpPublic(b, u)) if a == b => {
+            Ok(json!({ "data": b64(&a.agree(k, u)?) }))
+        }
+        (Key::DhPrivate(a, _, x), Key::DhPublic(b, y)) if a == b => {
+            let secret = ff::dh_secret(&ff::uint(&a.p), &ff::uint(x), &ff::uint(y))?;
+            Ok(json!({ "data": b64(&secret) }))
+        }
+        (a, b) => Err(format!(
+            "Incompatible key types for Diffie-Hellman: {} and {}",
+            a.type_name(),
+            b.type_name()
+        )),
     }
 }
 
@@ -1302,6 +1777,20 @@ fn ecdh_raw(arg: &Value) -> Result<Value> {
         "compressed": b64(&compressed),
         "secret": secret,
     }))
+}
+
+/// `ECDH.convertKey`: `{curve, point, compressed}` → the point in the
+/// other encoding.
+fn ec_point(arg: &Value) -> Result<Value> {
+    let curve = Curve::from_name(arg["curve"].as_str().unwrap_or_default())?;
+    let point = bytes_of(&arg["point"])?;
+    let compressed = arg["compressed"].as_bool().unwrap_or(false);
+    let out = with_curve!(curve, c => {
+        let p = c::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            .map_err(|_| "Public key is not valid for specified curve".to_string())?;
+        p.to_sec1_point(compressed).as_bytes().to_vec()
+    });
+    Ok(json!({ "data": b64(&out) }))
 }
 
 // ---------------------------------------------------------------------------

@@ -682,13 +682,20 @@ fn engine(
     runtime.set_max_stack_size(16 << 20);
     runtime.set_loader(NodeResolver, NodeLoader);
     let timeout = limits.timeout;
-    let deadline = Instant::now() + timeout;
-    let armed = Arc::new(AtomicBool::new(true));
+    // The time limit is the scripts': it starts once the IDE's runtime
+    // (prelude and Node shim) is up, so a busy machine starting it does
+    // not eat into it.
+    let deadline = Arc::new(std::sync::Mutex::new(Instant::now() + timeout));
+    let deadline_at = {
+        let deadline = deadline.clone();
+        move || *deadline.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let armed = Arc::new(AtomicBool::new(false));
     let expired = Arc::new(AtomicBool::new(false));
     {
-        let (armed, expired) = (armed.clone(), expired.clone());
+        let (armed, expired, deadline_at) = (armed.clone(), expired.clone(), deadline_at.clone());
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            let stop = armed.load(Ordering::Relaxed) && Instant::now() >= deadline;
+            let stop = armed.load(Ordering::Relaxed) && Instant::now() >= deadline_at();
             if stop {
                 expired.store(true, Ordering::Relaxed);
             }
@@ -703,7 +710,9 @@ fn engine(
         // bru.sleep and the timers wait here, never past the deadline: one
         // that reaches it stops the scripts.
         let late = expired.clone();
+        let sleep_deadline = deadline_at.clone();
         let sleep = Function::new(ctx.clone(), move |ctx: Ctx<'_>, ms: f64| {
+            let deadline = sleep_deadline();
             let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
             let wanted = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
             let until = wanted.min(deadline);
@@ -733,6 +742,8 @@ fn engine(
                 .catch(&ctx)
                 .map_err(|e| format!("The script runtime did not start: {e}"))?;
         }
+        *deadline.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + timeout;
+        armed.store(true, Ordering::Relaxed);
 
         let run: Function = globals.get("__run").map_err(fail)?;
         let tick: Function = globals.get("__tick").map_err(fail)?;
@@ -1850,5 +1861,311 @@ test('processes and servers say they are not available', () => {
         let failed: Vec<_> = out.tests.iter().filter(|t| !t.passed).collect();
         assert!(failed.is_empty(), "{failed:#?}");
         assert_eq!(out.tests.len(), 9);
+    }
+
+    #[test]
+    fn node_crypto_round_three_interoperates_with_real_node() {
+        // Made by Node 26 and the openssl CLI (tests/data/node-crypto-3.json):
+        // X25519/X448/Ed448/DSA/DH keys, signatures and secrets, AES-GCM with
+        // odd IVs and short tags, ChaCha20-Poly1305, key wrap, encrypted PEM
+        // and certificates as Node reads them.
+        let node = include_str!("../tests/data/node-crypto-3.json");
+        let mut input = base();
+        input["scripts"] = json!([script(
+            "S",
+            &(format!("const N = {node};\n")
+                + r#"
+const crypto = require('crypto');
+const b = (s) => Buffer.from(s, 'base64');
+const msg = b(N.msg);
+const pem = (k, type) => k.export({ type, format: 'pem' });
+const plain = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? Number(x) : x)));
+test("Node's keys read and write back", () => {
+  for (const [n, K] of Object.entries(N.keys)) {
+    const priv = crypto.createPrivateKey(K.pkcs8);
+    expect(priv.asymmetricKeyType, n).to.equal(K.type);
+    expect(pem(priv, 'pkcs8'), n).to.equal(K.pkcs8);
+    expect(pem(crypto.createPublicKey(priv), 'spki'), n).to.equal(K.spki);
+    expect(plain(priv.asymmetricKeyDetails), n).to.deep.equal(K.details);
+    if (K.jwk) expect(priv.export({ format: 'jwk' }), n).to.deep.equal(K.jwk);
+    else expect(() => priv.export({ format: 'jwk' }), n).to.throw('Unsupported JWK Key Type');
+  }
+});
+test("Node's Ed448 and DSA signatures verify", () => {
+  const v = (alg, key, sig, opts = {}) => crypto.verify(alg, msg, { key: N.keys[key].spki, ...opts }, b(N.sigs[sig]));
+  expect(v(null, 'ed448', 'ed448')).to.be.true;
+  expect(v(null, 'ed448', 'ed448ctx', { context: Buffer.from('ctx') })).to.be.true;
+  expect(v(null, 'ed448', 'ed448ctx')).to.be.false;
+  expect(v('sha256', 'dsa', 'dsa')).to.be.true;
+  expect(v('sha256', 'dsa', 'dsaP1363', { dsaEncoding: 'ieee-p1363' })).to.be.true;
+  expect(v('sha256', 'dsa', 'dsaNull')).to.be.true;
+  expect(v('sha1', 'dsa1024', 'dsa1024')).to.be.true;
+  expect(v('sha256', 'dsa1024', 'dsa1024')).to.be.false;
+});
+test("Node's secrets agree", () => {
+  for (const t of ['x25519', 'x448', 'dh14']) {
+    const s = crypto.diffieHellman({ privateKey: N.keys[t].pkcs8, publicKey: N.dh[t].otherPublic });
+    expect(s.toString('base64'), t).to.equal(N.dh[t].secret);
+  }
+  const D = N.dh.modp2;
+  expect(crypto.getDiffieHellman('modp2').getPrime('base64')).to.equal(D.prime);
+  const d = crypto.createDiffieHellman(b(D.prime));
+  d.setPrivateKey(b(D.private));
+  expect(d.generateKeys('base64')).to.equal(D.public);
+  expect(d.computeSecret(D.otherPublic, 'base64', 'base64')).to.equal(D.secret);
+  const C = N.dh.custom;
+  const c = crypto.createDiffieHellman(C.prime, 'base64', C.generator, 'base64');
+  c.setPrivateKey(b(C.private));
+  expect(c.generateKeys('base64')).to.equal(C.public);
+  expect(c.verifyError).to.equal(N.dh.verify.custom);
+  expect(crypto.createDiffieHellman(Buffer.from('ffffffffffffffc5', 'hex')).verifyError).to.equal(N.dh.verify.small);
+  expect(() => c.computeSecret(Buffer.from([1]))).to.throw('Supplied key is too small');
+});
+test('AES-GCM, ChaCha20-Poly1305, key wrap and DES-EDE3 as Node', () => {
+  for (const G of N.gcm) {
+    const d = crypto.createDecipheriv(G.alg, b(G.key), b(G.iv), { authTagLength: G.tagLen });
+    if (G.aad) d.setAAD(b(G.aad));
+    d.setAuthTag(b(G.tag));
+    const first = d.update(b(G.data).subarray(0, 5));
+    expect(first.equals(msg.subarray(0, 5)), G.alg).to.be.true;
+    expect(Buffer.concat([first, d.update(b(G.data).subarray(5)), d.final()]).equals(msg), G.alg).to.be.true;
+    const c = crypto.createCipheriv(G.alg, b(G.key), b(G.iv), { authTagLength: G.tagLen });
+    if (G.aad) c.setAAD(b(G.aad));
+    expect(Buffer.concat([c.update(msg.subarray(0, 9)), c.update(msg.subarray(9)), c.final()]).toString('base64')).to.equal(G.data);
+    expect(c.getAuthTag().toString('base64')).to.equal(G.tag);
+    const w = crypto.createDecipheriv(G.alg, b(G.key), b(G.iv), { authTagLength: G.tagLen });
+    if (G.aad) w.setAAD(b(G.aad));
+    const tag = b(G.tag); tag[0] ^= 1;
+    w.setAuthTag(tag);
+    expect(w.update(b(G.data)).equals(msg)).to.be.true;
+    expect(() => w.final()).to.throw('Unsupported state or unable to authenticate data');
+  }
+  for (const C of N.chacha) {
+    const c = crypto.createCipheriv('chacha20-poly1305', b(C.key), b(C.iv), { authTagLength: C.tagLen });
+    c.setAAD(b(C.aad));
+    expect(Buffer.concat([c.update(msg), c.final()]).toString('base64')).to.equal(C.data);
+    expect(c.getAuthTag().toString('base64')).to.equal(C.tag);
+  }
+  for (const W of N.wrap) {
+    const c = crypto.createCipheriv(W.alg, b(W.key), b(W.iv));
+    expect(Buffer.concat([c.update(b(W.data)), c.final()]).toString('base64'), W.alg).to.equal(W.wrapped);
+    const d = crypto.createDecipheriv(W.alg, b(W.key), b(W.iv));
+    expect(Buffer.concat([d.update(b(W.wrapped)), d.final()]).toString('base64'), W.alg).to.equal(W.data);
+  }
+  for (const [alg, M] of Object.entries(N.misc)) {
+    const d = crypto.createDecipheriv(alg, b(M.key), M.iv ? b(M.iv) : null);
+    expect(Buffer.concat([d.update(b(M.data)), d.final()]).equals(msg), alg).to.be.true;
+  }
+  expect(() => crypto.createDecipheriv('aes-128-gcm', Buffer.alloc(16), Buffer.alloc(12)).setAuthTag(Buffer.alloc(5))).to.throw('Invalid authentication tag length: 5');
+});
+test("Node's and openssl's encrypted keys open", () => {
+  const P = N.pem;
+  expect(pem(crypto.createPrivateKey({ key: P['pkcs8_aes-192-cbc'], passphrase: 'pw aes-192-cbc' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P['pkcs8_des-ede3-cbc'], passphrase: 'pw des-ede3-cbc' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P['pkcs1_aes-256-cbc'], passphrase: 'pw aes-256-cbc' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P['pkcs1_des-ede3-cbc'], passphrase: 'pw des-ede3-cbc' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P['sec1_aes-128-cbc'], passphrase: 'pw aes-128-cbc' }), 'pkcs8')).to.equal(N.keys.ec.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: b(P.ed448pkcs8), format: 'der', type: 'pkcs8', passphrase: 'pw' }), 'pkcs8')).to.equal(N.keys.ed448.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P.cli.dsa_des3, passphrase: 'cli' }), 'pkcs8')).to.equal(N.keys.dsa.pkcs8);
+  expect(pem(crypto.createPrivateKey(P.cli.dsa_plain), 'pkcs8')).to.equal(N.keys.dsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P.cli.rsa_aes192, passphrase: 'cli' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P.cli.ec_aes256, passphrase: 'cli' }), 'pkcs8')).to.equal(N.keys.ec.pkcs8);
+  expect(pem(crypto.createPrivateKey({ key: P.cli.rsa_des, passphrase: 'cli' }), 'pkcs8')).to.equal(N.keys.rsa.pkcs8);
+  let code;
+  try { crypto.createPrivateKey(P.cli.rsa_aes192); } catch (e) { code = e.code; }
+  expect(code).to.equal('ERR_MISSING_PASSPHRASE');
+  expect(() => crypto.createPrivateKey({ key: P.cli.rsa_aes192, passphrase: 'wrong' })).to.throw();
+});
+test('X509Certificate as Node reads it', () => {
+  const fields = ['subject', 'issuer', 'subjectAltName', 'infoAccess', 'validFrom', 'validTo', 'fingerprint', 'fingerprint256', 'fingerprint512', 'serialNumber', 'ca', 'keyUsage', 'signatureAlgorithm', 'signatureAlgorithmOid'];
+  for (const [name, X] of Object.entries(N.x509)) {
+    if (!X || !X.pem) continue;
+    const x = new crypto.X509Certificate(X.pem);
+    for (const f of fields) expect(x[f] === undefined ? null : x[f], name + ' ' + f).to.deep.equal(X[f]);
+    expect(x.validFromDate.toISOString(), name).to.equal(X.validFromDate);
+    expect(x.publicKey.export({ type: 'spki', format: 'pem' }), name).to.equal(X.publicKey);
+    const checks = {
+      host: ['example.com', 'www.example.com', 'a.www.example.com', 'EXAMPLE.com', 'e521', 'a.b.example.org', 'ed25519 only', 'x.example.org', 'a,b.example.com', 'dir'].map((h) => [x.checkHost(h) ?? null, x.checkHost(h, { wildcards: false }) ?? null, x.checkHost(h, { subject: 'always' }) ?? null, x.checkHost(h, { subject: 'never' }) ?? null]),
+      email: ['ops@example.com', 'admin@example.com', 'x@y.com', 'X@y.com', 'ops@EXAMPLE.COM'].map((e) => [x.checkEmail(e) ?? null, x.checkEmail(e, { subject: 'always' }) ?? null]),
+      ip: ['127.0.0.1', '::1', '0:0:0:0:0:0:0:1', '127.0.0.2', '::ffff:127.0.0.1', '2001:db8::ff00:42:8329', '10.0.0.1'].map((ip) => x.checkIP(ip) ?? null),
+    };
+    expect(checks, name).to.deep.equal(X.checks);
+    expect(x.verify(x.publicKey), name).to.equal(X.verifySelf);
+    const legacy = JSON.parse(JSON.stringify(x.toLegacyObject(), (k, v) => (v && v.type === 'Buffer' ? Buffer.from(v.data).toString('base64') : v)));
+    expect(legacy, name).to.deep.equal(X.legacy);
+    expect(x.toString()).to.equal(X.pem);
+  }
+  const ca = new crypto.X509Certificate(N.x509.ca.pem);
+  const leaf = new crypto.X509Certificate(b(N.x509.leafDer));
+  expect([leaf.verify(ca.publicKey), leaf.checkIssued(ca), ca.checkIssued(leaf)]).to.deep.equal([N.x509.chain.leafByCa, N.x509.chain.leafIssued, N.x509.chain.caIssuedLeaf]);
+  expect(leaf.checkPrivateKey(crypto.createPrivateKey(N.x509.chain.leafKey))).to.be.true;
+  expect(leaf.checkPrivateKey(crypto.createPrivateKey(N.x509.chain.caKey))).to.be.false;
+});
+test("WebCrypto with Node's X25519, X448, Ed448 and AES-KW keys", async () => {
+  const s = crypto.subtle;
+  const S = N.subtle;
+  const kw = await s.importKey('raw', b(S.kw.key), 'AES-KW', true, ['wrapKey', 'unwrapKey']);
+  expect(await s.exportKey('jwk', kw)).to.deep.equal(S.kw.jwk);
+  const hmac = await s.unwrapKey('raw', b(S.kw.wrapped), kw, 'AES-KW', { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']);
+  expect(Buffer.from(await s.exportKey('raw', hmac)).toString('base64')).to.equal(S.kw.hmac);
+  expect(Buffer.from(await s.wrapKey('raw', hmac, kw, 'AES-KW')).toString('base64')).to.equal(S.kw.wrapped);
+  const edPub = await s.importKey('raw', b(S.ed448.public), { name: 'Ed448' }, true, ['verify']);
+  expect(await s.verify({ name: 'Ed448' }, edPub, b(S.ed448.sig), msg)).to.be.true;
+  expect(await s.verify({ name: 'Ed448', context: Buffer.from('c') }, edPub, b(S.ed448ctx), msg)).to.be.true;
+  const edPriv = await s.importKey('jwk', S.ed448.jwk, { name: 'Ed448' }, true, ['sign']);
+  expect(await s.exportKey('jwk', edPriv)).to.deep.equal(S.ed448.jwk);
+  for (const alg of ['X25519', 'X448']) {
+    const theirs = await s.importKey('raw', b(S[alg.toLowerCase()].public), { name: alg }, true, []);
+    const mine = await s.generateKey({ name: alg }, true, ['deriveBits']);
+    const ours = await s.importKey('pkcs8', b(S[alg.toLowerCase()].private), { name: alg }, false, ['deriveBits']);
+    const a = Buffer.from(await s.deriveBits({ name: alg, public: theirs }, mine.privateKey, null));
+    const c = Buffer.from(await s.deriveBits({ name: alg, public: mine.publicKey }, ours, null));
+    expect(a.equals(c), alg).to.be.true;
+  }
+});
+test('keys and parameters made here work here', () => {
+  for (const [type, opts, hash] of [['ed448', {}, null], ['dsa', { modulusLength: 1024, divisorLength: 160 }, 'sha1']]) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync(type, opts);
+    const sig = crypto.sign(hash, msg, privateKey);
+    expect(crypto.verify(hash, msg, publicKey, sig), type).to.be.true;
+    expect(crypto.verify(hash, Buffer.from('other'), publicKey, sig), type).to.be.false;
+  }
+  for (const [type, opts] of [['x25519', {}], ['x448', {}], ['dh', { group: 'modp2' }]]) {
+    const a = crypto.generateKeyPairSync(type, opts);
+    const c = crypto.generateKeyPairSync(type, opts);
+    expect(crypto.diffieHellman({ privateKey: a.privateKey, publicKey: c.publicKey }).equals(crypto.diffieHellman({ privateKey: c.privateKey, publicKey: a.publicKey })), type).to.be.true;
+  }
+  const made = crypto.createDiffieHellman(512);
+  expect([made.verifyError, made.getPrime().length, made.getGenerator('hex')]).to.deep.equal([0, 64, '02']);
+  const rsa = crypto.createPrivateKey(N.keys.rsa.pkcs8);
+  for (const cipher of ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'des-ede3-cbc']) {
+    for (const type of ['pkcs8', 'pkcs1']) {
+      const locked = rsa.export({ type, format: 'pem', cipher, passphrase: 'pw' });
+      expect(locked).to.match(type === 'pkcs8' ? /ENCRYPTED PRIVATE KEY/ : /DEK-Info: /);
+      expect(pem(crypto.createPrivateKey({ key: locked, passphrase: 'pw' }), 'pkcs8'), cipher).to.equal(N.keys.rsa.pkcs8);
+    }
+  }
+  const key = crypto.randomBytes(16);
+  for (const ivLen of [1, 7, 12, 33]) {
+    const iv = crypto.randomBytes(ivLen);
+    const c = crypto.createCipheriv('aes-128-gcm', key, iv, { authTagLength: 4 });
+    const data = Buffer.concat([c.update(msg), c.final()]);
+    const d = crypto.createDecipheriv('aes-128-gcm', key, iv, { authTagLength: 4 });
+    d.setAuthTag(c.getAuthTag());
+    expect(Buffer.concat([d.update(data), d.final()]).equals(msg)).to.be.true;
+  }
+  const point = crypto.createECDH('prime256v1');
+  point.generateKeys();
+  const compressed = crypto.ECDH.convertKey(point.getPublicKey(), 'prime256v1', null, null, 'compressed');
+  expect(compressed.equals(point.getPublicKey(null, 'compressed'))).to.be.true;
+  expect(crypto.ECDH.convertKey(compressed, 'prime256v1', null, 'hex')).to.equal(point.getPublicKey('hex'));
+});
+"#),
+        )]);
+        let out = run(&input, TIMEOUT);
+        assert_eq!(out.errors, vec![], "{:#?}", out.logs);
+        let failed: Vec<_> = out.tests.iter().filter(|t| !t.passed).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(out.tests.len(), 8);
+    }
+
+    #[test]
+    fn node_digests_spkac_primes_and_cipher_info_match_real_node() {
+        // Made by Node 26 (tests/data/node-crypto-extras.json): SHA-3,
+        // SHAKE, Keccak, BLAKE2, RIPEMD-160 and SM3 digests, HMACs, PBKDF2 and
+        // HKDF with them, signatures, SPKAC, getCipherInfo and primes.
+        let node = include_str!("../tests/data/node-crypto-extras.json");
+        let mut input = base();
+        input["scripts"] = json!([script(
+            "S",
+            &(format!("const E = {node};\n")
+                + r#"const crypto = require('crypto');
+const msg = Buffer.from(E.msg, 'base64');
+const b = (s) => Buffer.from(s, 'base64');
+const b64 = (x) => Buffer.from(x).toString('base64');
+const O = { sigs: {}, primes: {} };
+
+test('digests and HMACs as Node', () => {
+  for (const [h, want] of Object.entries(E.hash)) {
+    if (h === 'oneShot') continue;
+    const [name, len] = h.split(':');
+    const got = crypto.createHash(name, len ? { outputLength: Number(len) } : undefined).update(msg).digest('base64');
+    expect(got, h).to.equal(want);
+  }
+  expect(crypto.hash('sha3-512', msg, 'hex')).to.equal(E.hash.oneShot);
+  for (const [h, want] of Object.entries(E.hmac)) expect(crypto.createHmac(h, 'a key').update(msg).digest('base64'), h).to.equal(want);
+  for (const h of ['sha3-256', 'sha512-256', 'ripemd160', 'blake2b512', 'sm3']) {
+    expect(crypto.pbkdf2Sync('pw', 'salt', 5, 40, h).toString('base64'), h).to.equal(E.kdf['pbkdf2_' + h]);
+    expect(b64(crypto.hkdfSync(h, 'ikm', 'salt', 'info', 50)), h).to.equal(E.kdf['hkdf_' + h]);
+  }
+  expect(new crypto.Hmac('sha256', 'k') instanceof crypto.Hash).to.be.true;
+  expect(crypto.createDecipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(16)) instanceof crypto.Decipheriv).to.be.true;
+});
+test("Node's signatures with the other digests verify", () => {
+  for (const [k, sig] of Object.entries(E.sigs)) {
+    const [type, ...rest] = k.split('_');
+    const h = type === 'dsa' ? 'sha3-256' : rest.join('_');
+    expect(crypto.verify(h, msg, E.keys[type].spki, b(sig)), k).to.be.true;
+  }
+  const rsa = crypto.createPrivateKey(E.keys.rsa.pkcs8);
+  // RSA PKCS#1 v1.5 is deterministic: the same bytes as Node.
+  for (const h of ['md5', 'sha3-256', 'sha3-512', 'ripemd160', 'sha512-224', 'RSA-SHA3-384']) expect(b64(crypto.sign(h, msg, rsa)), h).to.equal(E.sigs['rsa_' + h]);
+  O.sigs = {
+    ec_sha3: b64(crypto.sign('sha3-256', msg, E.keys.ec.pkcs8)),
+    ec_keccak: b64(crypto.sign('keccak-256', msg, E.keys.ec.pkcs8)),
+    dsa_sha3: b64(crypto.sign('sha3-512', msg, E.keys.dsa.pkcs8)),
+    rsa_pss_sha256: b64(crypto.sign('sha256', msg, { key: E.keys.rsa.pkcs8, padding: crypto.constants.RSA_PKCS1_PSS_PADDING })),
+  };
+});
+test('SPKAC as Node', () => {
+  for (const [name, S] of Object.entries(E.spkac)) {
+    expect(crypto.Certificate.verifySpkac(Buffer.from(S.data)), name).to.equal(S.valid);
+    if (S.publicKey === undefined) continue;
+    expect(crypto.Certificate.exportPublicKey(S.data).toString(), name).to.equal(S.publicKey);
+    expect(crypto.Certificate.exportChallenge(S.data).toString(), name).to.equal(S.challenge);
+    expect(new crypto.Certificate().verifySpkac(Buffer.from(S.data))).to.equal(S.valid);
+  }
+});
+test('getCipherInfo as Node', () => {
+  const plain = (v) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
+  for (const [n, want] of Object.entries(E.info)) {
+    if (n === 'nid' || n === 'opts') continue;
+    expect(plain(crypto.getCipherInfo(n)), n).to.deep.equal(want);
+  }
+  expect(plain(crypto.getCipherInfo(901))).to.deep.equal(E.info.nid);
+  expect([crypto.getCipherInfo('aes-128-gcm', { ivLength: 16 }), crypto.getCipherInfo('aes-128-cbc', { keyLength: 24, ivLength: 16 }), crypto.getCipherInfo('aes-128-cbc', { keyLength: 16, ivLength: 16 })].map(plain)).to.deep.equal(E.info.opts);
+});
+test('primes, UUIDv7, FIPS and engines', async () => {
+  for (const [n, want] of E.primes.prime) expect(crypto.checkPrimeSync(BigInt(n)), n).to.equal(want);
+  expect(crypto.checkPrimeSync(BigInt(E.primes.generated))).to.be.true;
+  expect(await new Promise((r) => crypto.checkPrime(7919n, (e, ok) => r(ok)))).to.be.true;
+  const p = crypto.generatePrimeSync(64);
+  expect(p).to.be.instanceOf(ArrayBuffer);
+  expect(p.byteLength).to.equal(8);
+  O.primes = {
+    p256: crypto.generatePrimeSync(256, { bigint: true }).toString(),
+    safe128: crypto.generatePrimeSync(128, { safe: true, bigint: true }).toString(),
+    add: crypto.generatePrimeSync(96, { add: 12n, rem: 11n, bigint: true }).toString(),
+    cb: await new Promise((r) => crypto.generatePrime(48, { bigint: true }, (e, v) => r(String(v)))),
+  };
+  let code;
+  try { crypto.generatePrimeSync(1); } catch (e) { code = e.code; }
+  expect(code).to.equal('ERR_OSSL_BN_BITS_TOO_SMALL');
+  try { crypto.generatePrimeSync(8, { add: 1024n }); } catch (e) { code = e.code; }
+  expect(code).to.equal('ERR_OUT_OF_RANGE');
+  O.uuid = crypto.randomUUIDv7();
+  O.now = Date.now();
+  expect(crypto.getFips()).to.equal(0);
+  expect(() => crypto.setFips(true)).to.throw(/FIPS/);
+  try { crypto.setEngine('x'); } catch (e) { code = e.code; }
+  expect(code).to.equal('ERR_CRYPTO_ENGINE_UNKNOWN');
+});
+"#),
+        )]);
+        let out = run(&input, TIMEOUT);
+        assert_eq!(out.errors, vec![], "{:#?}", out.logs);
+        let failed: Vec<_> = out.tests.iter().filter(|t| !t.passed).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(out.tests.len(), 5);
     }
 }
