@@ -918,20 +918,9 @@ fn write_local(root: &Path, local: &LocalFile) -> Result<(), IdeError> {
     }
     ensure_local_file_ignored(root)
         .map_err(|error| io_error("datasource.gitignore", &root.join(".gitignore"), error))?;
-    phpide_core::fsutil::write_atomic(&path, pretty(local).as_bytes())
-        .map_err(|error| io_error("datasource.write", &path, error))?;
-    owner_only(&path).map_err(|error| io_error("datasource.chmod", &path, error))
-}
-
-#[cfg(unix)]
-fn owner_only(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn owner_only(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    // Born 0600 (passwords): no window where others can read it.
+    phpide_core::fsutil::write_atomic_private(&path, pretty(local).as_bytes())
+        .map_err(|error| io_error("datasource.write", &path, error))
 }
 
 /// A secret kept in the project's local file: a data source's password

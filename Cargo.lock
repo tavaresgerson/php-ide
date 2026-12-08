@@ -4787,6 +4787,7 @@ dependencies = [
  "http",
  "icu_collator",
  "ignore",
+ "libc",
  "loona-hpack",
  "md-5",
  "md4",

@@ -542,67 +542,167 @@ impl JsonParser<'_> {
 // ---------------------------------------------------------------------------
 // Files
 
-/// Where a script's `fs` may read and write: the collection's folder and
-/// the extra roots its `scripts.additionalContextRoots` names.
+/// Where a script may read and write files — `fs` and the modules it
+/// loads (`require`, `import`, `createRequire`): the collection's folder
+/// and the extra roots its `scripts.additionalContextRoots` names. A
+/// package in a `node_modules` inside them reads its own files and its
+/// dependencies, which are there too; nothing outside, whatever it asks.
+///
+/// Every check is on the real path: links are followed (dangling ones too,
+/// through `read_link`) and the operation then works on that path, so a
+/// link in the collection can not lead out of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sandbox {
     pub roots: Vec<PathBuf>,
 }
 
 impl Sandbox {
-    /// `path` (absolute, or from the first root) when it is inside a root.
+    /// The real path of `path` (absolute, or from the first root) when it
+    /// is inside a root: what reads, writes and loads use.
     pub fn check(&self, path: &str) -> Result<PathBuf, String> {
+        let full = self.full(path)?;
+        let real = real_path(&full).map_err(|e| io_error(&e, "open", path))?;
+        self.inside(&real, path)
+    }
+
+    /// Like [`check`](Self::check), for the entry itself (`lstat`, `rm`,
+    /// `rename`): the folder is followed, a link at the end is not — it is
+    /// the link that is removed or moved.
+    pub fn check_entry(&self, path: &str) -> Result<PathBuf, String> {
+        let full = self.full(path)?;
+        let real = match (full.parent(), full.file_name()) {
+            (Some(parent), Some(name)) => real_path(parent)
+                .map(|p| p.join(name))
+                .map_err(|e| io_error(&e, "open", path))?,
+            _ => real_path(&full).map_err(|e| io_error(&e, "open", path))?,
+        };
+        self.inside(&real, path)
+    }
+
+    /// A module file `require` or `import` resolved.
+    pub fn check_module(&self, path: &Path, request: &str) -> Result<PathBuf, String> {
+        self.check(&path.to_string_lossy()).map_err(|_| {
+            format!(
+                "Cannot load '{request}' ({}): it is outside of the collection's folders \
+                 (scripts and their packages load files only from the collection and from \
+                 scripts.additionalContextRoots)",
+                path.display()
+            )
+        })
+    }
+
+    fn full(&self, path: &str) -> Result<PathBuf, String> {
         let Some(first) = self.roots.first() else {
             return Err(format!(
                 "EACCES: scripts may not use files outside a collection, '{path}'"
             ));
         };
         let p = Path::new(path);
-        let full = normalize(&if p.is_absolute() {
+        Ok(normalize(&if p.is_absolute() {
             p.to_path_buf()
         } else {
             first.join(p)
-        });
-        // Links are followed for the part that exists.
-        let real = real_prefix(&full);
+        }))
+    }
+
+    fn inside(&self, real: &Path, path: &str) -> Result<PathBuf, String> {
         let inside = self.roots.iter().any(|root| {
-            let root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize(root));
+            let root = real_path(&normalize(root)).unwrap_or_else(|_| normalize(root));
             real.starts_with(&root)
         });
         if inside {
-            Ok(full)
+            Ok(real.to_path_buf())
         } else {
             Err(format!(
                 "EACCES: scripts may only use files in the collection's folder ({}), not '{path}'",
-                first.display()
+                self.roots
+                    .first()
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_default()
             ))
         }
     }
 }
 
-/// The path with its longest existing prefix canonicalized.
-fn real_prefix(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut current = path.to_path_buf();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&current) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
+/// The path the system would reach: every link on the way replaced by its
+/// target (read with `read_link`, so a dangling one too), `..` after a link
+/// applied to the target; missing parts kept as they are.
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::collections::VecDeque;
+    let mut out = PathBuf::new();
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    // The root (and drive) into `out`, the rest before what is pending.
+    fn start(p: &Path, out: &mut PathBuf, pending: &mut VecDeque<std::ffi::OsString>) {
+        let mut rest = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => {
+                    if rest.is_empty() {
+                        out.push(c.as_os_str());
+                    }
+                }
+                other => rest.push(other.as_os_str().to_os_string()),
             }
-            return out;
         }
-        match (
-            current.file_name().map(|n| n.to_os_string()),
-            current.parent(),
-        ) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                current = parent.to_path_buf();
-            }
-            _ => return path.to_path_buf(),
+        for part in rest.into_iter().rev() {
+            pending.push_front(part);
         }
     }
+    start(path, &mut out, &mut pending);
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            out.pop();
+            continue;
+        }
+        let candidate = out.join(&part);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return Err(std::io::Error::other("too many levels of symbolic links"));
+                }
+                let target = std::fs::read_link(&candidate)?;
+                if target.has_root() {
+                    out = PathBuf::new();
+                    start(&target, &mut out, &mut pending);
+                } else {
+                    let parts: Vec<_> = target
+                        .components()
+                        .map(|c| c.as_os_str().to_os_string())
+                        .collect();
+                    for p in parts.into_iter().rev() {
+                        pending.push_front(p);
+                    }
+                }
+            }
+            _ => out.push(&part),
+        }
+    }
+    Ok(out)
+}
+
+/// Writes (or appends) without following a link at the end (`O_NOFOLLOW`
+/// on Unix): `path` is a [`Sandbox::check`]ed real path, and a link put
+/// there since is refused rather than followed.
+pub fn write_file(path: &Path, bytes: &[u8], append: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 /// An `io::Error` as Node words it (`ENOENT: no such file or directory,
@@ -1158,13 +1258,40 @@ mod tests {
         let sandbox = Sandbox {
             roots: vec![root.clone()],
         };
-        assert_eq!(sandbox.check("data/x.json"), Ok(root.join("data/x.json")));
+        assert_eq!(
+            sandbox.check("data/x.json"),
+            Ok(real_path(&root).unwrap().join("data/x.json"))
+        );
         assert!(sandbox.check("../secret").is_err());
         assert!(sandbox.check("/etc/passwd").is_err());
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(dir.path(), root.join("up")).unwrap();
+            use std::os::unix::fs::symlink;
+            symlink(dir.path(), root.join("up")).unwrap();
             assert!(sandbox.check("up/escape.txt").is_err(), "a link out");
+            // A dangling link: its target, not its folder, decides.
+            symlink(dir.path().join("authorized_keys"), root.join("out")).unwrap();
+            assert!(sandbox.check("out").is_err(), "a dangling link out");
+            // `..` after a link goes up from the target.
+            std::fs::create_dir_all(root.join("a/b")).unwrap();
+            symlink(root.join("a/b"), root.join("deep")).unwrap();
+            assert_eq!(
+                real_path(&root.join("deep/../x")).unwrap(),
+                real_path(&root.join("a/x")).unwrap()
+            );
+            // A link inside, to a file inside, is fine; the entry itself too.
+            symlink("inside.txt", root.join("alias")).unwrap();
+            assert_eq!(
+                sandbox.check("alias"),
+                Ok(real_path(&root.join("inside.txt")).unwrap())
+            );
+            assert_eq!(
+                sandbox.check_entry("up"),
+                Ok(real_path(&root).unwrap().join("up"))
+            );
+            // Loops end.
+            symlink(root.join("loop"), root.join("loop")).unwrap();
+            assert!(sandbox.check("loop").is_err());
         }
         assert!(Sandbox::default().check("x").is_err());
     }

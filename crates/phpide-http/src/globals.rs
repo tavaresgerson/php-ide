@@ -88,8 +88,7 @@ impl GlobalEnvironments {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        phpide_core::fsutil::write_atomic(path, format!("{text}\n").as_bytes())?;
-        crate::secrets::owner_only(path)
+        phpide_core::fsutil::write_atomic_private(path, format!("{text}\n").as_bytes())
     }
 
     pub fn active_environment(&self) -> Option<&Environment> {

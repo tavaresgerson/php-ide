@@ -2101,6 +2101,13 @@ mod tests {
         let root = base.join(format!("manual-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut bench = Bench::new(&root, Format::Bru);
+        // The packages are in `base/node_modules`, beside the collection:
+        // the folder joins the scripts' roots, as a user's bruno.json would.
+        let config = root.join("bruno.json");
+        let mut json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        json["scripts"] = serde_json::json!({ "additionalContextRoots": [".."] });
+        std::fs::write(&config, json.to_string()).unwrap();
         let mut r = Request::new("Manual", "GET", server.url("/echo"));
         r.vars_req.push(Variable::new("base", server.url("")));
         r.tests = code;

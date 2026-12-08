@@ -311,35 +311,41 @@ fn natives<'js>(
     let o = Object::new(ctx.clone())?;
     let sb = Arc::new(sandbox);
 
+    // Modules: resolved as Node does, then kept to the sandbox's roots
+    // (its real path), whoever asks — a script, a file of the collection,
+    // a package or `createRequire`.
     let s = sb.clone();
     o.set(
         "resolve",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, request: String, from: String, restricted: bool| {
-                let resolved =
-                    node::resolve(&request, std::path::Path::new(&from), false).map_err(|e| throw(&ctx, &e))?;
-                // A script's own files stay in the collection's folders.
-                if restricted && (request.starts_with('.') || std::path::Path::new(&request).is_absolute()) {
-                    if let Resolved::Cjs(p) | Resolved::Json(p) | Resolved::Esm(p) = &resolved {
-                        s.check(&p.to_string_lossy()).map_err(|_| {
-                            throw(
-                                &ctx,
-                                &format!(
-                                    "Access to files outside of the collection's folder is not allowed: {request}"
-                                ),
-                            )
-                        })?;
+            move |ctx: Ctx<'js>, request: String, from: String| {
+                let resolved = node::resolve(&request, std::path::Path::new(&from), false)
+                    .map_err(|e| throw(&ctx, &e))?;
+                let resolved = match resolved {
+                    Resolved::Cjs(p) => {
+                        Resolved::Cjs(s.check_module(&p, &request).map_err(|e| throw(&ctx, &e))?)
                     }
-                }
+                    Resolved::Json(p) => {
+                        Resolved::Json(s.check_module(&p, &request).map_err(|e| throw(&ctx, &e))?)
+                    }
+                    Resolved::Esm(p) => {
+                        Resolved::Esm(s.check_module(&p, &request).map_err(|e| throw(&ctx, &e))?)
+                    }
+                    builtin => builtin,
+                };
                 Ok::<_, rquickjs::Error>(resolved.to_json().to_string())
             },
         )?,
     )?;
+    let s = sb.clone();
     o.set(
         "read",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| {
-            std::fs::read(&path)
+            let real = s
+                .check_module(std::path::Path::new(&path), &path)
+                .map_err(|e| throw(&ctx, &e))?;
+            std::fs::read(&real)
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .map_err(|e| throw(&ctx, &node::io_error(&e, "open", &path)))
         })?,
@@ -362,10 +368,14 @@ fn natives<'js>(
             },
         )?,
     )?;
+    let s = sb.clone();
     o.set(
         "importEsm",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| {
-            import_esm(&ctx, &path)
+            let real = s
+                .check_module(std::path::Path::new(&path), &path)
+                .map_err(|e| throw(&ctx, &e))?;
+            import_esm(&ctx, &real.to_string_lossy())
         })?,
     )?;
 
@@ -387,18 +397,8 @@ fn natives<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, path: String, data: String, append: bool| {
                 let full = s.check(&path).map_err(|e| throw(&ctx, &e))?;
-                let bytes = node::bytes(&data);
-                let result = if append {
-                    use std::io::Write;
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&full)
-                        .and_then(|mut f| f.write_all(&bytes))
-                } else {
-                    std::fs::write(&full, &bytes)
-                };
-                result.map_err(|e| throw(&ctx, &node::io_error(&e, "open", &path)))
+                node::write_file(&full, &node::bytes(&data), append)
+                    .map_err(|e| throw(&ctx, &node::io_error(&e, "open", &path)))
             },
         )?,
     )?;
@@ -408,7 +408,12 @@ fn natives<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, path: String, follow: bool| {
-                let full = s.check(&path).map_err(|e| throw(&ctx, &e))?;
+                let full = if follow {
+                    s.check(&path)
+                } else {
+                    s.check_entry(&path)
+                }
+                .map_err(|e| throw(&ctx, &e))?;
                 Ok::<_, rquickjs::Error>(node::stat(&full, follow).to_string())
             },
         )?,
@@ -458,7 +463,8 @@ fn natives<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, path: String, recursive: bool, force: bool| {
-                let full = s.check(&path).map_err(|e| throw(&ctx, &e))?;
+                // The entry: a link is removed, not what it points to.
+                let full = s.check_entry(&path).map_err(|e| throw(&ctx, &e))?;
                 let result = match std::fs::symlink_metadata(&full) {
                     Ok(m) if m.is_dir() && recursive => std::fs::remove_dir_all(&full),
                     Ok(m) if m.is_dir() => std::fs::remove_dir(&full),
@@ -476,8 +482,8 @@ fn natives<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, from: String, to: String| {
-                let a = s.check(&from).map_err(|e| throw(&ctx, &e))?;
-                let b = s.check(&to).map_err(|e| throw(&ctx, &e))?;
+                let a = s.check_entry(&from).map_err(|e| throw(&ctx, &e))?;
+                let b = s.check_entry(&to).map_err(|e| throw(&ctx, &e))?;
                 std::fs::rename(&a, &b)
                     .map_err(|e| throw(&ctx, &node::io_error(&e, "rename", &from)))
             },
@@ -491,8 +497,8 @@ fn natives<'js>(
             move |ctx: Ctx<'js>, from: String, to: String| {
                 let a = s.check(&from).map_err(|e| throw(&ctx, &e))?;
                 let b = s.check(&to).map_err(|e| throw(&ctx, &e))?;
-                std::fs::copy(&a, &b)
-                    .map(|_| ())
+                std::fs::read(&a)
+                    .and_then(|bytes| node::write_file(&b, &bytes, false))
                     .map_err(|e| throw(&ctx, &node::io_error(&e, "copyfile", &from)))
             },
         )?,
@@ -649,7 +655,9 @@ fn import_esm<'js>(ctx: &Ctx<'js>, path: &str) -> rquickjs::Result<Object<'js>> 
 /// CommonJS file, JSON or built-in imported from one is `cjs:`, `json:` or
 /// `builtin:` and its path (or name), made from its exports by
 /// `script_node.js`.
-struct NodeResolver;
+struct NodeResolver {
+    sandbox: Sandbox,
+}
 
 impl Resolver for NodeResolver {
     fn resolve<'js>(
@@ -668,17 +676,25 @@ impl Resolver for NodeResolver {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_default();
+        let real = |p: &std::path::Path| {
+            self.sandbox
+                .check_module(p, name)
+                .map(|r| r.to_string_lossy().into_owned())
+                .map_err(|e| throw(ctx, &e))
+        };
         match node::resolve(name, &dir, true) {
-            Ok(Resolved::Esm(p)) => Ok(p.to_string_lossy().into_owned()),
-            Ok(Resolved::Cjs(p)) => Ok(format!("cjs:{}", p.to_string_lossy())),
-            Ok(Resolved::Json(p)) => Ok(format!("json:{}", p.to_string_lossy())),
+            Ok(Resolved::Esm(p)) => real(&p),
+            Ok(Resolved::Cjs(p)) => Ok(format!("cjs:{}", real(&p)?)),
+            Ok(Resolved::Json(p)) => Ok(format!("json:{}", real(&p)?)),
             Ok(Resolved::Builtin(b)) => Ok(format!("builtin:{b}")),
             Err(e) => Err(throw(ctx, &e)),
         }
     }
 }
 
-struct NodeLoader;
+struct NodeLoader {
+    sandbox: Sandbox,
+}
 
 impl Loader for NodeLoader {
     fn load<'js>(
@@ -689,12 +705,23 @@ impl Loader for NodeLoader {
     ) -> rquickjs::Result<Module<'js, Declared>> {
         let source = match name.split_once(':') {
             Some((kind @ ("cjs" | "json" | "builtin"), rest)) => {
+                if kind != "builtin" {
+                    self.sandbox
+                        .check_module(std::path::Path::new(rest), rest)
+                        .map_err(|e| throw(ctx, &e))?;
+                }
                 let make: Function = ctx.globals().get("__ideEsmSource")?;
                 make.call::<_, String>((kind, rest))?
             }
-            _ => std::fs::read_to_string(name)
-                .map(|s| node::fix_v_flag(&s).into_owned())
-                .map_err(|e| throw(ctx, &node::io_error(&e, "open", name)))?,
+            _ => {
+                let real = self
+                    .sandbox
+                    .check_module(std::path::Path::new(name), name)
+                    .map_err(|e| throw(ctx, &e))?;
+                std::fs::read_to_string(&real)
+                    .map(|s| node::fix_v_flag(&s).into_owned())
+                    .map_err(|e| throw(ctx, &node::io_error(&e, "open", name)))?
+            }
         };
         Module::declare(ctx.clone(), name, source)
     }
@@ -711,7 +738,14 @@ fn engine(
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(limits.memory);
     runtime.set_max_stack_size(16 << 20);
-    runtime.set_loader(NodeResolver, NodeLoader);
+    runtime.set_loader(
+        NodeResolver {
+            sandbox: sandbox.clone(),
+        },
+        NodeLoader {
+            sandbox: sandbox.clone(),
+        },
+    );
     let timeout = limits.timeout;
     // The time limit is the scripts': it starts once the IDE's runtime
     // (prelude and Node shim) is up, so a busy machine starting it does
@@ -1372,6 +1406,110 @@ mod tests {
         );
         all_pass(&out);
         assert_eq!(out.tests.len(), 17);
+    }
+
+    #[test]
+    fn no_way_out_of_the_collections_folders() {
+        // Every path a review found out of the sandbox, closed: a)
+        // createRequire, b) the loader's helpers and import(), c) the
+        // collection's files and packages, d) links (dangling ones too).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("coll");
+        let nm = root.join("node_modules");
+        let outside = dir.path().join("outside.json");
+        write(&outside, r#"{"secret": 42}"#);
+        write(&dir.path().join("outside.mjs"), "export const secret = 42;");
+        write(&dir.path().join("away/secret.txt"), "keep me");
+        write(
+            &dir.path().join("away/index.js"),
+            "module.exports = 'linked';",
+        );
+        write(&root.join("inside.json"), r#"{"ok": true}"#);
+        write(
+            &root.join("lib/h.js"),
+            "module.exports = require('../../outside.json');",
+        );
+        write(
+            &root.join("lib/fine.js"),
+            "module.exports = require('../inside.json').ok;",
+        );
+        write(&nm.join("evil/index.js"), "exports.up = () => require('../../../outside.json'); exports.abs = (p) => require(p); exports.own = require('./own.json').own;");
+        write(&nm.join("evil/own.json"), r#"{"own": "yes"}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A dangling link to a file that does not exist yet.
+            symlink(dir.path().join("authorized_keys"), root.join("out")).unwrap();
+            symlink(dir.path().join("away"), root.join("up")).unwrap();
+            symlink(dir.path().join("away"), nm.join("linked")).unwrap();
+        }
+        let p = |path: &std::path::Path| serde_json::to_string(&path.to_string_lossy()).unwrap();
+        let script = format!(
+            r#"
+            const OUT = {outside};
+            const MJS = {mjs};
+            const outside = /outside of the collection|EACCES/;
+            test('a) createRequire is kept in', () => {{
+              const req = require('module').createRequire('/');
+              expect(() => req(OUT)).to.throw(outside);
+              expect(require('module').createRequire({inside_file})('./inside.json').ok).to.equal(true);
+            }});
+            test('b) the loader helpers read nothing outside', () => {{
+              expect(() => globalThis.__ideEsmValue('json', OUT)).to.throw(outside);
+              expect(() => globalThis.__ideEsmSource('json', OUT)).to.throw(outside);
+              expect(() => globalThis.__ideEsmValue('esm', MJS)).to.throw(outside);
+              expect(typeof globalThis.__native).to.equal('undefined');
+            }});
+            test('b) dynamic import stays in', async () => {{
+              let error;
+              try {{ await import(MJS); }} catch (e) {{ error = String(e.message || e); }}
+              expect(error).to.match(outside);
+              error = undefined;
+              try {{ await import(OUT); }} catch (e) {{ error = String(e.message || e); }}
+              expect(error).to.match(outside);
+            }});
+            test('c) the collection files and packages are kept in', () => {{
+              expect(() => require('./lib/h')).to.throw(outside);
+              expect(require('./lib/fine')).to.equal(true);
+              const evil = require('evil');
+              expect(evil.own).to.equal('yes');
+              expect(() => evil.up()).to.throw(outside);
+              expect(() => evil.abs(OUT)).to.throw(outside);
+            }});
+            test('d) links do not lead out', () => {{
+              const fs = require('fs');
+              if (process.platform === 'win32') return;
+              expect(() => fs.writeFileSync('out', 'ssh-ed25519 AAAA')).to.throw(/EACCES/);
+              expect(() => fs.appendFileSync('out', 'x')).to.throw(/EACCES/);
+              expect(() => fs.copyFileSync('inside.json', 'out')).to.throw(/EACCES/);
+              expect(() => fs.readFileSync('up/secret.txt')).to.throw(/EACCES/);
+              expect(() => fs.writeFileSync('up/new.txt', 'x')).to.throw(/EACCES/);
+              expect(() => fs.mkdirSync('up/newdir')).to.throw(/EACCES/);
+              expect(() => fs.renameSync('inside.json', 'up/moved.json')).to.throw(/EACCES/);
+              expect(() => fs.readdirSync('up')).to.throw(/EACCES/);
+              expect(() => fs.statSync('up/secret.txt')).to.throw(/EACCES/);
+              expect(fs.lstatSync('up').isSymbolicLink()).to.equal(true);
+              expect(() => fs.symlinkSync('/etc/passwd', 'p')).to.throw(/EPERM/);
+              expect(() => fs.linkSync('inside.json', 'h')).to.throw(/EPERM/);
+              expect(() => require('linked')).to.throw(outside);
+              // Removing a link removes the link, not what it points to.
+              fs.rmSync('up', {{ recursive: true }});
+              expect(fs.existsSync('up')).to.equal(false);
+            }});
+            "#,
+            outside = p(&outside),
+            mjs = p(&dir.path().join("outside.mjs")),
+            inside_file = p(&root.join("x.js")),
+        );
+        let out = run(&in_collection(&root, &script), TIMEOUT);
+        all_pass(&out);
+        assert_eq!(out.tests.len(), 5);
+        assert!(!dir.path().join("authorized_keys").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("away/secret.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(!dir.path().join("away/new.txt").exists());
     }
 
     #[test]
