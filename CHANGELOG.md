@@ -52,6 +52,17 @@ All notable changes to PHP IDE. Dates are UTC.
   included), the TypeScript server is asked, and the update is offered in
   a notification — or applied at once, or never, in Settings ›
   JavaScript and TypeScript (L-44).
+- Moves made while the IDE was closed are found when the project opens
+  (the IDE keeps the signature of each file it follows between sessions;
+  in a Git repository, Git's staged renames and deleted/untracked pairs,
+  also when the window gets the focus back) and offered the same way, once
+  (L-44).
+- References no language server updates follow moves too, in the same
+  offer and undo step: `@import`, `@use`, `@forward` and `url()` in CSS,
+  SCSS, Sass and Less; `src`, `href` and `srcset` in HTML; imports, styles
+  and markup of Vue, Svelte and Astro components; imports of styles and
+  assets in JavaScript and TypeScript — in the files that point to what
+  moved and inside what moved (L-44).
 - Moving files no longer waits for the server (the window used to freeze
   up to 2 s): the files move at once and their imports follow when the
   answer comes, with progress and Cancel in the status bar and a

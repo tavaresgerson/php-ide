@@ -158,7 +158,15 @@ moved files' text is opened in the servers at the old paths for the
 request (TypeScript 7 drops a file the watcher reported deleted), the
 edits to old paths go to the new ones, and the answers become one
 workspace edit, applied when it arrives (offered first for outside
-moves). Linked editing (`phpide_editor::linked`) lives in the editor
+moves). What no server updates — paths in styles, markup and
+components, and imports of non-code files — `fe_refs.rs` rewrites itself,
+in the same workspace edit. Moves made while the IDE was closed are found
+when the project opens: the signatures (length + FNV hash) of the files
+the last session followed are kept in the state folder with the moves
+already dealt with (`services::moves::MoveState`), and compared with this
+session's scan; in a Git repository `git status` adds its staged renames
+and deleted/untracked pairs (also when the window gets the focus back).
+Linked editing (`phpide_editor::linked`) lives in the editor
 view: the server's ranges and word pattern, and the copy made in the
 same undo step as the edit (`Buffer::amend`). The features
 route by file (`app_lsp::running_client`, `ServerRef`); follow-ups

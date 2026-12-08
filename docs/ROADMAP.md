@@ -776,8 +776,10 @@ CI run.
       Node.js installed by the IDE, format on type with every formatter,
       actions on save on every save, in the background (L-41, L-43, L-46;
       `gate_fe_format`).
-- [x] Imports updated after every move, in the IDE or outside it (the
-      watcher pairs the moves), without waiting for the server; linked
+- [x] Imports updated after every move, in the IDE, outside it (the
+      watcher pairs the moves) or while it was closed (kept signatures,
+      Git), with the references no server updates (styles, markup,
+      components) in the same edit, without waiting for the server; linked
       editing of JSX and HTML tag names with the server's word pattern,
       several carets, paste and fragments, in one undo step (L-44, L-45;
       `gate_fe_edit`).

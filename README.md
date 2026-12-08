@@ -79,11 +79,17 @@ offline through tree-sitter.
   highlighting, folding, extend selection, and the names of a JSX or HTML
   tag and its closing tag edited together (typing, several carets, paste,
   fragments; one undo step).
-- Imports updated when a file or folder moves — in the Project view or
-  outside the IDE (`git mv`, a terminal, another program; offered in a
-  notification, or applied at once if Settings say so). The files move at
-  once; the imports follow when the server answers, with progress and
-  Cancel in the status bar, as one step of Undo Last Refactoring.
+- Imports and references updated when a file or folder moves — in the
+  Project view, outside the IDE (`git mv`, a terminal, another program),
+  or while it was closed (found when the project opens, from what the IDE
+  kept of its files and from Git); offered in a notification, or applied
+  at once if Settings say so. Besides the TypeScript server's imports, the
+  IDE itself updates what no server does: `@import`/`@use`/`@forward`/
+  `url()` in CSS, SCSS and Less, `src`/`href`/`srcset` in HTML, imports in
+  Vue, Svelte and Astro components, and imports of styles and assets in
+  code. The files move at once; the edits follow when the server answers,
+  with progress and Cancel in the status bar, as one step of Undo Last
+  Refactoring.
 - The project's linters and formatter beside the language server, each
   with its own problems and fixes: ESLint, Biome, Oxlint, Oxfmt and dprint
   start when the project configures and installs them; Prettier runs from
