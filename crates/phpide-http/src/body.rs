@@ -1,0 +1,286 @@
+//! Response bodies (L-26): kept in memory up to a size, and beyond it in
+//! a temporary file, so a body of any size is read (and still cancelled
+//! at once) instead of failing. gzip and deflate are undone after the
+//! download, from memory or from the file, into another body of the same
+//! kind.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::client::{CancelToken, Error};
+
+/// A body in a temporary file, deleted when the last response holding it
+/// goes.
+pub struct TempBody {
+    path: tempfile::TempPath,
+    len: u64,
+}
+
+impl TempBody {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Its size in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn open(&self) -> io::Result<File> {
+        File::open(&self.path)
+    }
+
+    /// Up to `len` bytes from `offset`.
+    pub fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = self.open()?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut out = Vec::with_capacity(len.min(64 << 20));
+        file.take(len as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Copies the whole body to `to`.
+    pub fn copy_to(&self, to: &Path) -> io::Result<u64> {
+        std::fs::copy(&self.path, to)
+    }
+}
+
+impl std::fmt::Debug for TempBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempBody")
+            .field("path", &self.path.to_path_buf())
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl PartialEq for TempBody {
+    fn eq(&self, other: &Self) -> bool {
+        *self.path == *other.path
+    }
+}
+
+/// A body as it was read: `head` holds all of it, or (when it went to a
+/// file) its first bytes.
+#[derive(Debug, Default)]
+pub(crate) struct Stored {
+    pub head: Vec<u8>,
+    pub file: Option<Arc<TempBody>>,
+}
+
+/// Where a body goes while it is read.
+pub(crate) struct Sink {
+    memory: Vec<u8>,
+    /// Bytes kept in memory; beyond them the body goes to a file.
+    spill_after: Option<usize>,
+    /// The largest body accepted (`None`: any).
+    max: Option<u64>,
+    file: Option<(BufWriter<File>, tempfile::TempPath)>,
+    len: u64,
+}
+
+impl Sink {
+    pub fn new(spill_after: Option<usize>, max: Option<u64>) -> Sink {
+        Sink {
+            memory: Vec::new(),
+            spill_after,
+            max,
+            file: None,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let len = self.len + data.len() as u64;
+        if let Some(max) = self.max {
+            if len > max {
+                return Err(Error::TooLarge(max as usize));
+            }
+        }
+        self.len = len;
+        if let Some((file, _)) = &mut self.file {
+            return file.write_all(data).map_err(file_error);
+        }
+        match self.spill_after {
+            Some(limit) if self.memory.len() + data.len() > limit => {
+                // The head stays in memory (what the views and scripts
+                // read first); the whole body goes to the file.
+                let file = tempfile::Builder::new()
+                    .prefix("phpide-http-body-")
+                    .tempfile()
+                    .map_err(file_error)?;
+                let (file, path) = file.into_parts();
+                let mut file = BufWriter::with_capacity(256 << 10, file);
+                file.write_all(&self.memory).map_err(file_error)?;
+                file.write_all(data).map_err(file_error)?;
+                let room = limit.saturating_sub(self.memory.len()).min(data.len());
+                self.memory.extend_from_slice(&data[..room]);
+                self.file = Some((file, path));
+            }
+            _ => self.memory.extend_from_slice(data),
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Stored, Error> {
+        let file = match self.file {
+            Some((mut writer, path)) => {
+                writer.flush().map_err(file_error)?;
+                Some(Arc::new(TempBody {
+                    path,
+                    len: self.len,
+                }))
+            }
+            None => None,
+        };
+        Ok(Stored {
+            head: self.memory,
+            file,
+        })
+    }
+}
+
+fn file_error(e: io::Error) -> Error {
+    Error::Io(format!("writing the body to a temporary file: {e}"))
+}
+
+impl Stored {
+    fn reader(&self) -> io::Result<Box<dyn Read + '_>> {
+        Ok(match &self.file {
+            Some(file) => Box::new(io::BufReader::with_capacity(256 << 10, file.open()?)),
+            None => Box::new(self.head.as_slice()),
+        })
+    }
+}
+
+/// `raw` with its `Content-Encoding` (gzip, deflate) undone, into a body
+/// kept as `raw` was; anything else, or a broken stream, as it came.
+pub(crate) fn decode(
+    raw: Stored,
+    encoding: &str,
+    spill_after: Option<usize>,
+    cancel: &CancelToken,
+) -> Result<Stored, Error> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Gzip,
+        Zlib,
+        Deflate,
+    }
+    fn wrap<'a>(kind: Kind, r: Box<dyn Read + 'a>) -> Box<dyn Read + 'a> {
+        match kind {
+            Kind::Gzip => Box::new(flate2::read::MultiGzDecoder::new(r)),
+            Kind::Zlib => Box::new(flate2::read::ZlibDecoder::new(r)),
+            Kind::Deflate => Box::new(flate2::read::DeflateDecoder::new(r)),
+        }
+    }
+    let encoding = encoding.trim().to_ascii_lowercase();
+    // deflate is zlib by the RFC, raw deflate by some servers.
+    let attempts: &[Kind] = match encoding.as_str() {
+        "gzip" | "x-gzip" => &[Kind::Gzip],
+        "deflate" => &[Kind::Zlib, Kind::Deflate],
+        _ => &[],
+    };
+    for &attempt in attempts {
+        let Ok(reader) = raw.reader() else { break };
+        let mut decoder = wrap(attempt, reader);
+        // Decoded sizes are not limited: a small compressed body may
+        // grow past memory, and then it goes to a file too.
+        let mut out = Sink::new(spill_after, None);
+        let mut buf = vec![0u8; 64 << 10];
+        let ok = loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match decoder.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => out.write(&buf[..n])?,
+                Err(_) => break false,
+            }
+        };
+        if ok {
+            return out.finish();
+        }
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_bodies_stay_in_memory_and_large_ones_go_to_a_file() {
+        let mut sink = Sink::new(Some(10), None);
+        sink.write(b"hello").unwrap();
+        let stored = sink.finish().unwrap();
+        assert_eq!(stored.head, b"hello");
+        assert!(stored.file.is_none());
+
+        let mut sink = Sink::new(Some(10), None);
+        for _ in 0..5 {
+            sink.write(b"0123456").unwrap();
+        }
+        let stored = sink.finish().unwrap();
+        assert_eq!(stored.head, b"0123456012");
+        let file = stored.file.clone().unwrap();
+        assert_eq!(file.len(), 35);
+        assert_eq!(
+            std::fs::read(file.path()).unwrap(),
+            b"01234560123456012345601234560123456"
+        );
+        assert_eq!(file.read_range(7, 3).unwrap(), b"012");
+        let path = file.path().to_path_buf();
+        drop(stored);
+        drop(file);
+        assert!(!path.exists(), "the temporary file goes with the body");
+    }
+
+    #[test]
+    fn a_limit_still_stops_a_body_when_one_is_set() {
+        let mut sink = Sink::new(None, Some(4));
+        sink.write(b"1234").unwrap();
+        assert_eq!(sink.write(b"5"), Err(Error::TooLarge(4)));
+    }
+
+    #[test]
+    fn gzip_is_undone_from_memory_or_from_the_file() {
+        let text: Vec<u8> = (0..200_000u32)
+            .flat_map(|i| format!("line {i}\n").into_bytes())
+            .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&text).unwrap();
+        let compressed = gz.finish().unwrap();
+        for spill in [None, Some(1000)] {
+            let mut sink = Sink::new(spill, None);
+            for chunk in compressed.chunks(4096) {
+                sink.write(chunk).unwrap();
+            }
+            let raw = sink.finish().unwrap();
+            let decoded = decode(raw, "gzip", spill, &CancelToken::new()).unwrap();
+            let all = match &decoded.file {
+                Some(f) => std::fs::read(f.path()).unwrap(),
+                None => decoded.head.clone(),
+            };
+            assert_eq!(all, text);
+        }
+        // Not really gzip: kept as it came.
+        let mut sink = Sink::new(None, None);
+        sink.write(b"plain").unwrap();
+        let kept = decode(sink.finish().unwrap(), "gzip", None, &CancelToken::new()).unwrap();
+        assert_eq!(kept.head, b"plain");
+    }
+}

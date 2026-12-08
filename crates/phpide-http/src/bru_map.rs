@@ -659,6 +659,7 @@ fn read_settings(doc: &BruDoc) -> Settings {
         timeout: g("timeout").and_then(|v| v.parse().ok()),
         follow_redirects: g("followRedirects").map(|v| v == "true"),
         max_redirects: g("maxRedirects").and_then(|v| v.parse().ok()),
+        http_version: g("httpVersion").map(|v| v.to_string()),
     }
 }
 
@@ -687,6 +688,9 @@ fn write_settings(doc: &mut BruDoc, old: &Settings, new: &Settings) {
             "maxRedirects",
             new.max_redirects.map(|m| text_value(m.to_string())),
         ));
+    }
+    if old.http_version != new.http_version {
+        updates.push(("httpVersion", new.http_version.clone().map(text_value)));
     }
     let pairs = merge_pairs(doc, "settings", &updates);
     let block = (!pairs.is_empty()).then(|| dict_block("settings", &pairs, Keys::Raw));

@@ -20,6 +20,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "maxRedirects",
     "forwardAuthorizationHeader",
     "omitHeaders",
+    "httpVersion",
 ];
 const FOLDER_KEYS: &[&str] = &["info", "request", "docs"];
 const COLLECTION_KEYS: &[&str] = &[
@@ -777,6 +778,10 @@ pub fn read_request(doc: &Node) -> Request {
             max_redirects: settings
                 .and_then(|s| s.get("maxRedirects"))
                 .and_then(Node::as_i64),
+            http_version: settings
+                .and_then(|s| s.get("httpVersion"))
+                .and_then(Node::as_str)
+                .map(str::to_string),
         },
         examples: doc
             .get("examples")
@@ -944,6 +949,13 @@ pub fn write_request(doc: &mut Node, old: &Request, new: &Request) {
             settings.set(
                 "maxRedirects",
                 Node::Int(st.max_redirects.unwrap_or(5)),
+                SETTINGS_KEYS,
+            );
+        }
+        if old.settings.http_version != st.http_version {
+            settings.set_or_remove(
+                "httpVersion",
+                st.http_version.as_deref().map(Node::str),
                 SETTINGS_KEYS,
             );
         }

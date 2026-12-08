@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use phpide_core::{Component, ErrorKind, IdeError};
+use phpide_http::tls::KeyError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, CryptoProvider};
@@ -309,10 +310,6 @@ pub fn read_private_key(
         .with_detail(detail)
     };
     let text = std::fs::read_to_string(path).map_err(|error| unreadable(error.to_string()))?;
-    let block = pem_blocks(&text)
-        .into_iter()
-        .find(|block| block.label.ends_with("PRIVATE KEY"))
-        .ok_or_else(|| unreadable("no private key in the file".into()))?;
     let needs_password = || {
         tls_error(
             "sslkey",
@@ -336,44 +333,12 @@ pub fn read_private_key(
         )
         .with_detail(detail)
     };
-    let encrypted = block
-        .headers
-        .iter()
-        .any(|(name, value)| name == "Proc-Type" && value.contains("ENCRYPTED"));
-    match block.label.as_str() {
-        "ENCRYPTED PRIVATE KEY" => {
-            let password = password.ok_or_else(needs_password)?;
-            let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(block.data.as_slice())
-                .map_err(|error| unreadable(error.to_string()))?;
-            let document = info
-                .decrypt(password.as_bytes())
-                .map_err(|error| wrong_password(error.to_string()))?;
-            Ok(PrivateKeyDer::Pkcs8(document.as_bytes().to_vec().into()))
-        }
-        label @ ("RSA PRIVATE KEY" | "EC PRIVATE KEY") if encrypted => {
-            let password = password.ok_or_else(needs_password)?;
-            let dek_info = block
-                .headers
-                .iter()
-                .find(|(name, _)| name == "DEK-Info")
-                .map(|(_, value)| value.as_str())
-                .ok_or_else(|| unreadable("an encrypted key without DEK-Info".into()))?;
-            let der =
-                legacy_decrypt(dek_info, &block.data, password).map_err(|error| match error {
-                    LegacyError::Unsupported(detail) => unreadable(detail),
-                    LegacyError::Wrong => wrong_password("the decrypted key is not valid".into()),
-                })?;
-            Ok(if label == "RSA PRIVATE KEY" {
-                PrivateKeyDer::Pkcs1(der.into())
-            } else {
-                PrivateKeyDer::Sec1(der.into())
-            })
-        }
-        "PRIVATE KEY" => Ok(PrivateKeyDer::Pkcs8(block.data.into())),
-        "RSA PRIVATE KEY" => Ok(PrivateKeyDer::Pkcs1(block.data.into())),
-        "EC PRIVATE KEY" => Ok(PrivateKeyDer::Sec1(block.data.into())),
-        other => Err(unreadable(format!("unknown key type: {other}"))),
-    }
+    // The decoding is the HTTP Client's too (its client certificates).
+    phpide_http::tls::decode_private_key(&text, password).map_err(|error| match error {
+        KeyError::Unreadable(detail) => unreadable(detail),
+        KeyError::NeedsPassword => needs_password(),
+        KeyError::WrongPassword(detail) => wrong_password(detail),
+    })
 }
 
 /// The key as an unencrypted PEM file's text, for a library that reads
@@ -394,120 +359,6 @@ pub fn private_key_pem(key: &PrivateKeyDer<'_>) -> String {
     }
     text.push_str(&format!("-----END {label}-----\n"));
     text
-}
-
-struct PemBlock {
-    label: String,
-    headers: Vec<(String, String)>,
-    data: Vec<u8>,
-}
-
-/// The PEM blocks of a text, with their RFC 1421 headers.
-fn pem_blocks(text: &str) -> Vec<PemBlock> {
-    use base64::Engine;
-    let mut blocks = Vec::new();
-    let mut lines = text.lines().map(str::trim);
-    while let Some(line) = lines.next() {
-        let Some(label) = line
-            .strip_prefix("-----BEGIN ")
-            .and_then(|rest| rest.strip_suffix("-----"))
-        else {
-            continue;
-        };
-        let end = format!("-----END {label}-----");
-        let mut headers = Vec::new();
-        let mut body = String::new();
-        for line in lines.by_ref() {
-            if line == end {
-                break;
-            }
-            match line.split_once(": ") {
-                Some((name, value)) if body.is_empty() && !name.contains(' ') => {
-                    headers.push((name.to_string(), value.to_string()))
-                }
-                _ => body.push_str(line),
-            }
-        }
-        if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(body.as_bytes()) {
-            blocks.push(PemBlock {
-                label: label.to_string(),
-                headers,
-                data,
-            });
-        }
-    }
-    blocks
-}
-
-enum LegacyError {
-    Unsupported(String),
-    Wrong,
-}
-
-/// OpenSSL's traditional key encryption: the key is
-/// `EVP_BytesToKey(MD5, password, iv[..8])`, the data CBC with PKCS#7
-/// padding.
-fn legacy_decrypt(dek_info: &str, data: &[u8], password: &str) -> Result<Vec<u8>, LegacyError> {
-    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-    let (cipher, iv) = dek_info
-        .split_once(',')
-        .ok_or_else(|| LegacyError::Unsupported(format!("DEK-Info: {dek_info}")))?;
-    let iv: Vec<u8> = (0..iv.trim().len() / 2)
-        .filter_map(|index| u8::from_str_radix(iv.trim().get(index * 2..index * 2 + 2)?, 16).ok())
-        .collect();
-    let key_length = match cipher.trim() {
-        "AES-128-CBC" => 16,
-        "AES-192-CBC" => 24,
-        "AES-256-CBC" => 32,
-        "DES-EDE3-CBC" => 24,
-        other => return Err(LegacyError::Unsupported(format!("cipher {other}"))),
-    };
-    if iv.len() < 8 {
-        return Err(LegacyError::Unsupported(format!("DEK-Info: {dek_info}")));
-    }
-    let key = evp_bytes_to_key(password.as_bytes(), &iv[..8], key_length);
-    let mut buffer = data.to_vec();
-    let plain = match cipher.trim() {
-        "AES-128-CBC" => cbc::Decryptor::<aes::Aes128>::new_from_slices(&key, &iv)
-            .map_err(|_| LegacyError::Wrong)?
-            .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-            .map(<[u8]>::to_vec),
-        "AES-192-CBC" => cbc::Decryptor::<aes::Aes192>::new_from_slices(&key, &iv)
-            .map_err(|_| LegacyError::Wrong)?
-            .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-            .map(<[u8]>::to_vec),
-        "AES-256-CBC" => cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, &iv)
-            .map_err(|_| LegacyError::Wrong)?
-            .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-            .map(<[u8]>::to_vec),
-        _ => cbc::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
-            .map_err(|_| LegacyError::Wrong)?
-            .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-            .map(<[u8]>::to_vec),
-    };
-    let plain = plain.map_err(|_| LegacyError::Wrong)?;
-    // A wrong password can still end in valid padding: the key is DER, a
-    // SEQUENCE (0x30) that fills the text.
-    if plain.first() != Some(&0x30) {
-        return Err(LegacyError::Wrong);
-    }
-    Ok(plain)
-}
-
-fn evp_bytes_to_key(password: &[u8], salt: &[u8], length: usize) -> Vec<u8> {
-    use md5::{Digest, Md5};
-    let mut key = Vec::with_capacity(length + 16);
-    let mut previous: Vec<u8> = Vec::new();
-    while key.len() < length {
-        let mut hash = Md5::new();
-        hash.update(&previous);
-        hash.update(password);
-        hash.update(salt);
-        previous = hash.finalize().to_vec();
-        key.extend_from_slice(&previous);
-    }
-    key.truncate(length);
-    key
 }
 
 /// `require`/`prefer`: encrypted, certificate not checked (libpq semantics).

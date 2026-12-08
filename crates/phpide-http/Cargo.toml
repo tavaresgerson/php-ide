@@ -8,6 +8,7 @@ description = "HTTP Client: Bruno collections (.bru and OpenCollection YAML), th
 [dependencies]
 phpide-core = { path = "../phpide-core" }
 serde_json = "1"
+serde = "1"
 yaml-rust2 = { version = "0.13", default-features = false }
 # The transport (19.4): rustls with ring and the system's roots, as the
 # database drivers; gzip/deflate; URLs.
@@ -20,7 +21,34 @@ base64 = "0.22"
 # PKCE (S256) and random values ($guid, boundaries, OAuth 2 state);
 # Digest authentication.
 sha2 = "0.10"
-md-5 = "0.10"
 getrandom = "0.3"
 # Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded.
 rquickjs = "0.15"
+# HTTP/2 (L-22): the IDE's own framing on the blocking connection, with
+# HPACK from a crate. HTTP/3: QUIC (quinn, rustls with ring) and h3, on a
+# small tokio runtime inside the transport.
+loona-hpack = "0.4"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
+# Client certificates (L-23): PEM keys protected by a passphrase (PKCS#8
+# encrypted, and OpenSSL's traditional form with its MD5-derived key and
+# AES or 3DES in CBC mode); PKCS#12/PFX files.
+pkcs8 = { version = "0.11", features = ["encryption", "pkcs5", "std"] }
+md-5 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["std"] }
+des = "0.8"
+p12-keystore = "0.4"
+# Bodies larger than memory go to a temporary file (L-26).
+tempfile = "3"
+
+[dev-dependencies]
+# Certificates for the TLS tests (servers asking for a client certificate),
+# HTTP/2 and HTTP/3 servers to talk to.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+h2 = "0.4"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

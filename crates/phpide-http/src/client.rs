@@ -1,24 +1,34 @@
-//! The HTTP transport (19.4): a blocking HTTP/1.1 client, one thread per
-//! request (D9). rustls with the `ring` provider and the system's roots,
-//! as the database drivers (14.4); the system proxy (`HTTP_PROXY`,
-//! `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`); cookies; redirects;
-//! gzip/deflate; and the time of each stage (DNS, connection, TLS, wait
-//! for the first byte, download).
+//! The HTTP transport (19.4): blocking, one thread per request (D9).
+//! HTTP/1.1, HTTP/2 (ALPN `h2` over TLS; `h2c` by prior knowledge or by
+//! `Upgrade` in clear text) and HTTP/3 (QUIC, when asked or advertised by
+//! `Alt-Svc`) — L-22; rustls with the `ring` provider, the system's roots
+//! and CA certificates of the IDE's or the collection's, client
+//! certificates by domain (L-23); the environment's, the IDE's or the
+//! collection's proxy: HTTP, HTTPS and SOCKS4/5 (L-24); cookies;
+//! redirects; gzip/deflate; bodies of any size (beyond memory they go to a
+//! temporary file, L-26); and the time of each stage (DNS, connection,
+//! TLS, wait for the first byte, download).
 //!
 //! One connection per request (`Connection: close`): the IDE sends one
 //! request at a time, and a fresh connection measures every stage.
 
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, StreamOwned};
+use rustls::{ClientConnection, StreamOwned};
 use url::Url;
 
+use crate::body::{Sink, Stored};
 use crate::cookies::CookieJar;
+use crate::wire::{arm, io_error, send_all, Input, Io, Prefixed, Tls};
+
+pub use crate::body::TempBody;
+pub use crate::h3::clear_alt_svc;
+pub use crate::proxy::Proxy;
+pub use crate::tls::{ClientCert, ClientCertKind, TlsOptions};
 
 /// What goes on the wire: an absolute URL and the final headers.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -57,71 +67,63 @@ pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
-/// The proxy to use, as the environment says.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Proxy {
-    pub http: Option<String>,
-    pub https: Option<String>,
-    /// `NO_PROXY`: hosts (and domains, with or without a leading dot), or
-    /// `*`.
-    pub no_proxy: Vec<String>,
+/// The HTTP version a request is sent with (Bruno's `http.version` of the
+/// collection, `auto`/`http1`/`http2`, and the IDE's own two).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpVersion {
+    /// HTTPS: HTTP/2 or HTTP/1.1 by ALPN, HTTP/3 once the server offered
+    /// it (`Alt-Svc`); clear text: HTTP/1.1.
+    #[default]
+    Auto,
+    Http1,
+    /// HTTPS: HTTP/2 only; clear text: `h2c` by prior knowledge.
+    Http2,
+    /// HTTPS as Auto; clear text: HTTP/1.1 asking to upgrade to `h2c`.
+    Http2Upgrade,
+    /// QUIC only (HTTPS).
+    Http3,
 }
 
-impl Proxy {
-    /// `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (either case).
-    pub fn from_env() -> Proxy {
-        let var = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|n| std::env::var(n).ok())
-                .filter(|v| !v.trim().is_empty())
-        };
-        let all = var(&["ALL_PROXY", "all_proxy"]);
-        Proxy {
-            http: var(&["http_proxy", "HTTP_PROXY"]).or_else(|| all.clone()),
-            https: var(&["https_proxy", "HTTPS_PROXY"]).or(all),
-            no_proxy: var(&["NO_PROXY", "no_proxy"])
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
+impl HttpVersion {
+    pub const ALL: [HttpVersion; 5] = [
+        HttpVersion::Auto,
+        HttpVersion::Http1,
+        HttpVersion::Http2,
+        HttpVersion::Http2Upgrade,
+        HttpVersion::Http3,
+    ];
+
+    /// As written in the files (`bruno.json`'s `http.version`, the
+    /// request's `httpVersion` setting).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpVersion::Auto => "auto",
+            HttpVersion::Http1 => "http1",
+            HttpVersion::Http2 => "http2",
+            HttpVersion::Http2Upgrade => "http2-upgrade",
+            HttpVersion::Http3 => "http3",
         }
     }
 
-    /// The proxy for `url`, if one applies. Loopback hosts never use one.
-    pub fn for_url(&self, url: &Url) -> Option<Url> {
-        let host = url.host_str()?.trim_matches(['[', ']']).to_lowercase();
-        if host == "localhost"
-            || host.ends_with(".localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        {
-            return None;
+    pub fn parse(text: &str) -> Option<HttpVersion> {
+        Some(match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => HttpVersion::Auto,
+            "http1" | "http1.1" | "1.1" | "1" => HttpVersion::Http1,
+            "http2" | "2" | "h2" | "h2c" => HttpVersion::Http2,
+            "http2-upgrade" | "h2c-upgrade" => HttpVersion::Http2Upgrade,
+            "http3" | "3" | "h3" => HttpVersion::Http3,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HttpVersion::Auto => "Auto (HTTP/2 or HTTP/1.1; HTTP/3 when offered)",
+            HttpVersion::Http1 => "HTTP/1.1",
+            HttpVersion::Http2 => "HTTP/2 (h2c prior knowledge for http://)",
+            HttpVersion::Http2Upgrade => "HTTP/2 (h2c Upgrade for http://)",
+            HttpVersion::Http3 => "HTTP/3 (QUIC)",
         }
-        for rule in &self.no_proxy {
-            if rule == "*" {
-                return None;
-            }
-            let rule = rule.trim_start_matches('.');
-            let rule = rule.split(':').next().unwrap_or(rule);
-            if host == rule || host.ends_with(&format!(".{rule}")) {
-                return None;
-            }
-        }
-        let proxy = match url.scheme() {
-            "https" => self.https.as_ref(),
-            _ => self.http.as_ref(),
-        }?;
-        let proxy = if proxy.contains("://") {
-            proxy.clone()
-        } else {
-            format!("http://{proxy}")
-        };
-        Url::parse(&proxy).ok()
     }
 }
 
@@ -134,11 +136,17 @@ pub struct Options {
     pub max_redirects: u32,
     /// Check the server's certificate (on by default).
     pub verify_tls: bool,
+    /// CA certificates and client certificates.
+    pub tls: TlsOptions,
     pub proxy: Proxy,
+    pub http_version: HttpVersion,
     /// Sent when the request has no `User-Agent`.
     pub user_agent: String,
-    /// The largest body read (bigger ones fail).
-    pub max_body: usize,
+    /// The largest body read (bigger ones fail); `None`: any size.
+    pub max_body: Option<u64>,
+    /// Bodies larger than this go to a temporary file
+    /// ([`Response::body_file`]); `None` keeps them in memory.
+    pub spill_after: Option<usize>,
 }
 
 impl Default for Options {
@@ -148,9 +156,12 @@ impl Default for Options {
             follow_redirects: true,
             max_redirects: 5,
             verify_tls: true,
+            tls: TlsOptions::default(),
             proxy: Proxy::default(),
+            http_version: HttpVersion::Auto,
             user_agent: "phpide-http".into(),
-            max_body: 512 << 20,
+            max_body: Some(512 << 20),
+            spill_after: None,
         }
     }
 }
@@ -181,11 +192,14 @@ pub struct Hop {
 pub struct Response {
     pub status: u16,
     pub reason: String,
-    /// `HTTP/1.1`.
+    /// `HTTP/1.1`, `HTTP/2`, `HTTP/3`.
     pub version: String,
     pub headers: Vec<(String, String)>,
-    /// Decoded (gzip/deflate undone).
+    /// Decoded (gzip/deflate undone). All of it, or — when the body went to
+    /// [`Response::body_file`] — its first bytes.
     pub body: Vec<u8>,
+    /// The whole body, when it was larger than [`Options::spill_after`].
+    pub body_file: Option<Arc<TempBody>>,
     /// Bytes of the body as they came over the wire.
     pub wire_size: usize,
     /// Bytes of the status line and headers.
@@ -198,7 +212,8 @@ pub struct Response {
     pub total: Duration,
     pub hops: Vec<Hop>,
     /// The method and headers really sent in the last exchange (Host,
-    /// cookies and defaults included).
+    /// cookies and defaults included; HTTP/2's and HTTP/3's pseudo-headers
+    /// first).
     pub sent_method: String,
     pub sent_headers: Vec<(String, String)>,
     pub remote: Option<SocketAddr>,
@@ -231,6 +246,27 @@ impl Response {
 
     pub fn content_type(&self) -> &str {
         self.header("content-type").unwrap_or("")
+    }
+
+    /// The size of the whole (decoded) body.
+    pub fn body_size(&self) -> u64 {
+        match &self.body_file {
+            Some(file) => file.len(),
+            None => self.body.len() as u64,
+        }
+    }
+
+    /// The whole body is in [`Response::body`].
+    pub fn body_complete(&self) -> bool {
+        self.body_file.is_none()
+    }
+
+    /// Writes the whole body to `path`.
+    pub fn save_body(&self, path: &std::path::Path) -> io::Result<()> {
+        match &self.body_file {
+            Some(file) => file.copy_to(path).map(|_| ()),
+            None => phpide_core::fsutil::write_atomic(path, &self.body),
+        }
     }
 }
 
@@ -271,7 +307,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Cancels a request from another thread: the socket is shut down, so a
-/// blocked read returns at once.
+/// blocked read returns at once (HTTP/3 watches the flag).
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -387,169 +423,8 @@ pub fn send(
     }
 }
 
-/// The system's roots, read once.
-fn roots() -> Result<Arc<RootCertStore>, Error> {
-    static ROOTS: OnceLock<Result<Arc<RootCertStore>, String>> = OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            let mut roots = RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            roots.add_parsable_certificates(native.certs);
-            if roots.is_empty() {
-                Err("no CA certificates found on the system".into())
-            } else {
-                Ok(Arc::new(roots))
-            }
-        })
-        .clone()
-        .map_err(Error::Tls)
-}
-
-fn tls_config(verify: bool) -> Result<Arc<ClientConfig>, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::Tls(e.to_string()))?;
-    let mut config = if verify {
-        builder
-            .with_root_certificates(roots()?)
-            .with_no_client_auth()
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-            .with_no_client_auth()
-    };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-/// Accepts any certificate (Verify TLS turned off); signatures are still
-/// checked.
-#[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-enum Conn {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-}
-
-impl Conn {
-    fn tcp(&self) -> &TcpStream {
-        match self {
-            Conn::Plain(s) => s,
-            Conn::Tls(s) => &s.sock,
-        }
-    }
-}
-
-impl Read for Conn {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Conn::Plain(s) => s.read(buf),
-            Conn::Tls(s) => match s.read(buf) {
-                // A server that closes without close_notify (common).
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
-                other => other,
-            },
-        }
-    }
-}
-
-impl Write for Conn {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Conn::Plain(s) => s.write(buf),
-            Conn::Tls(s) => s.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Conn::Plain(s) => s.flush(),
-            Conn::Tls(s) => s.flush(),
-        }
-    }
-}
-
-/// Sets the socket's timeouts to what is left before `deadline`.
-fn arm(tcp: &TcpStream, deadline: Option<Instant>, stage: &'static str) -> Result<(), Error> {
-    let left = match deadline {
-        Some(d) => {
-            let left = d.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Error::Timeout(stage));
-            }
-            Some(left)
-        }
-        None => None,
-    };
-    tcp.set_read_timeout(left)
-        .map_err(|e| Error::Io(e.to_string()))?;
-    tcp.set_write_timeout(left)
-        .map_err(|e| Error::Io(e.to_string()))
-}
-
-fn io_error(e: io::Error, cancel: &CancelToken, stage: &'static str) -> Error {
-    if cancel.is_cancelled() {
-        Error::Cancelled
-    } else if matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) {
-        Error::Timeout(stage)
-    } else {
-        Error::Io(e.to_string())
-    }
-}
-
 /// Resolves in a helper thread, so Cancel and the deadline stay in force.
-fn resolve(
+pub(crate) fn resolve(
     host: &str,
     port: u16,
     deadline: Option<Instant>,
@@ -627,123 +502,169 @@ fn host_header(url: &Url) -> String {
     }
 }
 
-fn basic(user: &str, password: &str) -> String {
-    use base64::Engine;
-    let user = percent_encoding::percent_decode_str(user).decode_utf8_lossy();
-    let password = percent_encoding::percent_decode_str(password).decode_utf8_lossy();
-    format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
-    )
+/// What a TLS failure means, with what to do about it.
+fn tls_failure(e: io::Error, cancel: &CancelToken, verify: bool) -> Error {
+    if e.kind() != io::ErrorKind::InvalidData {
+        return io_error(e, cancel, "TLS");
+    }
+    let text = e.to_string();
+    let hint = if text.contains("UnknownIssuer") || text.contains("BadSignature") {
+        " — the certificate is not signed by a CA the IDE trusts: add the CA in the \
+         HTTP Client's preferences (or turn Verify TLS certificates off for a test server)"
+    } else if text.contains("NotValidForName") {
+        " — the certificate is for another name"
+    } else if text.contains("Expired") {
+        " — the certificate has expired"
+    } else if text.contains("CertificateRequired")
+        || (text.contains("HandshakeFailure") && verify)
+        || text.contains("BadCertificate")
+        || text.contains("UnknownCA")
+    {
+        " — the server may want a client certificate: add one for this domain in the \
+         collection settings (Client Certificates)"
+    } else {
+        ""
+    };
+    Error::Tls(format!("{text}{hint}"))
 }
 
-/// One request and its response, without following redirects.
-fn exchange(
-    request: &WireRequest,
+/// TLS on `io` to `host`: the stream, its version and the ALPN chosen.
+type Handshake = (Tls<Box<dyn Io>>, Option<String>, Option<Vec<u8>>);
+
+fn handshake(
+    io: Box<dyn Io>,
+    host: &str,
+    config: Arc<rustls::ClientConfig>,
+    cancel: &CancelToken,
+    verify: bool,
+) -> Result<Handshake, Error> {
+    let name = crate::tls::server_name(host)?;
+    let client = ClientConnection::new(config, name).map_err(|e| Error::Tls(e.to_string()))?;
+    let mut stream = StreamOwned::new(client, io);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|e| tls_failure(e, cancel, verify))?;
+    }
+    let version = stream
+        .conn
+        .protocol_version()
+        .map(|v| format!("{v:?}").replace('_', "."));
+    let alpn = stream.conn.alpn_protocol().map(<[u8]>::to_vec);
+    Ok((Tls(stream), version, alpn))
+}
+
+/// A connection to the server, maybe through a proxy, TLS done.
+struct Connection {
+    io: Box<dyn Io>,
+    tcp: TcpStream,
+    remote: Option<SocketAddr>,
+    tls: Option<String>,
+    alpn: Option<Vec<u8>>,
+    /// Plain HTTP through an HTTP proxy: the request names the whole URL,
+    /// with the proxy's credentials.
+    absolute: Option<Url>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open(
     url: &Url,
+    host: &str,
+    port: u16,
+    https: bool,
+    proxy: Option<&Url>,
+    tunnel: bool,
+    alpn: &[&[u8]],
     options: &Options,
-    jar: Option<&Mutex<CookieJar>>,
     cancel: &CancelToken,
     deadline: Option<Instant>,
-) -> Result<Response, Error> {
-    let started = Instant::now();
-    let mut timings = Timings::default();
-    let https = match url.scheme() {
-        "https" => true,
-        "http" => false,
-        other => return Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
-    };
-    let host = url
-        .host_str()
-        .ok_or_else(|| Error::InvalidUrl("no host".into()))?
-        .trim_matches(['[', ']'])
-        .to_string();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if https { 443 } else { 80 });
-    let proxy = options.proxy.for_url(url);
-
-    // DNS and the connection (to the proxy, when there is one).
-    let (connect_host, connect_port) = match &proxy {
-        Some(p) => (
-            p.host_str().unwrap_or_default().to_string(),
-            p.port_or_known_default().unwrap_or(80),
-        ),
-        None => (host.clone(), port),
+    timings: &mut Timings,
+) -> Result<Connection, Error> {
+    let kind = proxy.map(crate::proxy::kind).transpose()?;
+    let (connect_host, connect_port) = match proxy {
+        Some(p) => crate::proxy::address(p)?,
+        None => (host.to_string(), port),
     };
     let t = Instant::now();
     let addrs = resolve(&connect_host, connect_port, deadline, cancel)?;
     timings.dns = t.elapsed();
     let t = Instant::now();
     let tcp = connect(&addrs, deadline, cancel)?;
-    timings.connect = t.elapsed();
     let remote = tcp.peer_addr().ok();
-
-    // A tunnel through the proxy for HTTPS.
-    if let (Some(p), true) = (&proxy, https) {
+    let mut io: Box<dyn Io> = Box::new(tcp.try_clone().map_err(|e| Error::Io(e.to_string()))?);
+    let mut absolute = None;
+    if let (Some(p), Some(kind)) = (proxy, kind) {
         arm(&tcp, deadline, "proxy")?;
-        let mut tunnel = &tcp;
-        let mut connect = format!(
-            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: {}\r\n",
-            options.user_agent
-        );
-        if !p.username().is_empty() {
-            connect.push_str(&format!(
-                "Proxy-Authorization: {}\r\n",
-                basic(p.username(), p.password().unwrap_or(""))
-            ));
-        }
-        connect.push_str("\r\n");
-        tunnel
-            .write_all(connect.as_bytes())
-            .map_err(|e| io_error(e, cancel, "proxy"))?;
-        let mut input = Input::new(&tcp);
-        let (status, reason, _, _, _) = input.head(cancel)?;
-        if status != 200 {
-            return Err(Error::Proxy(format!("CONNECT answered {status} {reason}")));
+        match kind {
+            crate::proxy::Kind::Http | crate::proxy::Kind::Https => {
+                if kind == crate::proxy::Kind::Https {
+                    let config = crate::tls::client_config(
+                        options.verify_tls,
+                        &options.tls,
+                        None,
+                        &[b"http/1.1"],
+                    )?;
+                    let (stream, _, _) =
+                        handshake(io, &connect_host, config, cancel, options.verify_tls).map_err(
+                            |e| match e {
+                                Error::Tls(e) => Error::Proxy(format!("TLS with the proxy: {e}")),
+                                other => other,
+                            },
+                        )?;
+                    io = Box::new(stream);
+                }
+                if https || tunnel {
+                    let rest = crate::proxy::connect_tunnel(
+                        &mut *io,
+                        p,
+                        host,
+                        port,
+                        &options.user_agent,
+                        cancel,
+                    )?;
+                    if !rest.is_empty() {
+                        io = Box::new(Prefixed::new(rest, io));
+                    }
+                } else {
+                    absolute = Some(p.clone());
+                }
+            }
+            socks => crate::proxy::socks(&mut *io, socks, p, host, port, deadline, cancel)?,
         }
     }
-
-    let mut tls_version = None;
-    let mut conn = if https {
+    timings.connect = t.elapsed();
+    let (mut tls, mut chosen) = (None, None);
+    if https {
         let t = Instant::now();
         arm(&tcp, deadline, "TLS")?;
-        let name = ServerName::try_from(host.clone()).map_err(|e| Error::Tls(e.to_string()))?;
-        let client = ClientConnection::new(tls_config(options.verify_tls)?, name)
-            .map_err(|e| Error::Tls(e.to_string()))?;
-        let mut stream = StreamOwned::new(client, tcp);
-        while stream.conn.is_handshaking() {
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|e| match e.kind() {
-                    io::ErrorKind::InvalidData => Error::Tls(e.to_string()),
-                    _ => io_error(e, cancel, "TLS"),
-                })?;
-        }
+        let config =
+            crate::tls::client_config(options.verify_tls, &options.tls, Some(url.as_str()), alpn)?;
+        let (stream, version, negotiated) =
+            handshake(io, host, config, cancel, options.verify_tls)?;
+        io = Box::new(stream);
+        tls = version;
+        chosen = negotiated;
         timings.tls = t.elapsed();
-        tls_version = stream
-            .conn
-            .protocol_version()
-            .map(|v| format!("{v:?}").replace('_', "."));
-        Conn::Tls(Box::new(stream))
-    } else {
-        Conn::Plain(tcp)
-    };
+    }
+    Ok(Connection {
+        io,
+        tcp,
+        remote,
+        tls,
+        alpn: chosen,
+        absolute,
+    })
+}
 
-    // The request.
-    let target = if proxy.is_some() && !https {
-        let mut absolute = url.clone();
-        absolute.set_fragment(None);
-        absolute.to_string()
-    } else {
-        let mut target = url.path().to_string();
-        if let Some(query) = url.query() {
-            target.push('?');
-            target.push_str(query);
-        }
-        target
-    };
+/// The headers every version sends: `Host`, the request's own, the
+/// defaults (`User-Agent`, `Accept`, `Accept-Encoding`) and the cookies.
+fn common_headers(
+    request: &WireRequest,
+    url: &Url,
+    options: &Options,
+    jar: Option<&Mutex<CookieJar>>,
+) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     headers.push(("Host".into(), host_header(url)));
     for (name, value) in &request.headers {
@@ -776,18 +697,266 @@ fn exchange(
             }
         }
     }
-    if let (Some(p), false) = (&proxy, https) {
+    headers
+}
+
+/// A request's headers for HTTP/2 and HTTP/3: lower-case names, without
+/// the connection's own; `Host` becomes `:authority`.
+fn multiplexed_headers(
+    headers: &[(String, String)],
+    with_length: Option<usize>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+        .filter(|(n, v)| crate::h2::allowed(n, v))
+        .collect();
+    if let Some(length) = with_length {
+        out.push(("content-length".into(), length.to_string()));
+    }
+    out
+}
+
+fn wants_length(request: &WireRequest) -> bool {
+    !request.body.is_empty() || matches!(request.method.as_str(), "POST" | "PUT" | "PATCH")
+}
+
+/// The reason phrase HTTP/2 and HTTP/3 leave out.
+fn canonical_reason(status: u16) -> String {
+    http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// One request and its response, without following redirects.
+fn exchange(
+    request: &WireRequest,
+    url: &Url,
+    options: &Options,
+    jar: Option<&Mutex<CookieJar>>,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+) -> Result<Response, Error> {
+    let started = Instant::now();
+    let https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        other => return Err(Error::InvalidUrl(format!("unsupported scheme {other}"))),
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidUrl("no host".into()))?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if https { 443 } else { 80 });
+    let proxy = options.proxy.for_url(url);
+    let version = options.http_version;
+    let headers = common_headers(request, url, options, jar);
+    let head_only = request.method == "HEAD";
+
+    // HTTP/3 when asked for, or (Auto) when the server offered it.
+    let h3_port = match version {
+        HttpVersion::Http3 => {
+            if !https {
+                return Err(Error::InvalidUrl("HTTP/3 needs an https:// address".into()));
+            }
+            if let Some(p) = &proxy {
+                return Err(Error::Proxy(format!(
+                    "HTTP/3 (QUIC, over UDP) cannot go through the proxy {}: choose another \
+                     HTTP version, or bypass the proxy for {host}",
+                    p.host_str().unwrap_or_default()
+                )));
+            }
+            Some(port)
+        }
+        HttpVersion::Auto if https && proxy.is_none() => crate::h3::alt_svc_port(&host, port),
+        _ => None,
+    };
+    if let Some(h3_port) = h3_port {
+        let explicit = version == HttpVersion::Http3;
+        match exchange_h3(
+            request, url, &host, h3_port, &headers, options, head_only, cancel, deadline, explicit,
+        ) {
+            Ok(mut response) => {
+                response.timings.total = started.elapsed();
+                return Ok(response);
+            }
+            Err(crate::h3::Failure::Early(e)) if !explicit && !matches!(e, Error::Cancelled) => {
+                // QUIC does not get through (UDP blocked…): TCP, and no
+                // more HTTP/3 for this origin until it says so again.
+                crate::h3::forget_alt_svc(&host, port);
+            }
+            Err(failure) => return Err(failure.error()),
+        }
+    }
+
+    // TCP: HTTP/1.1 or HTTP/2.
+    let alpn: &[&[u8]] = match version {
+        HttpVersion::Http1 => &[b"http/1.1"],
+        HttpVersion::Http2 => &[b"h2"],
+        _ => &[b"h2", b"http/1.1"],
+    };
+    let prior_knowledge = !https && version == HttpVersion::Http2;
+    let mut timings = Timings::default();
+    let conn = open(
+        url,
+        &host,
+        port,
+        https,
+        proxy.as_ref(),
+        prior_knowledge,
+        alpn,
+        options,
+        cancel,
+        deadline,
+        &mut timings,
+    )?;
+    let use_h2 = if https {
+        version == HttpVersion::Http2 || conn.alpn.as_deref() == Some(b"h2")
+    } else {
+        prior_knowledge
+    };
+    let mut response = if use_h2 {
+        exchange_h2(
+            request,
+            url,
+            conn,
+            &headers,
+            options,
+            head_only,
+            cancel,
+            deadline,
+            &mut timings,
+        )?
+    } else {
+        let upgrade = !https && version == HttpVersion::Http2Upgrade && conn.absolute.is_none();
+        exchange_h1(
+            request,
+            url,
+            conn,
+            headers,
+            options,
+            head_only,
+            upgrade,
+            cancel,
+            deadline,
+            &mut timings,
+        )?
+    };
+    response.timings.total = started.elapsed();
+    if https {
+        if let Some(alt) = response.header("alt-svc") {
+            crate::h3::remember_alt_svc(&host, port, alt);
+        }
+    }
+    Ok(response)
+}
+
+/// What every version's response is made of.
+struct Parts {
+    status: u16,
+    reason: String,
+    version: String,
+    headers: Vec<(String, String)>,
+    head_size: usize,
+    wire_size: u64,
+    sent_headers: Vec<(String, String)>,
+    remote: Option<SocketAddr>,
+    tls: Option<String>,
+}
+
+fn response(
+    parts: Parts,
+    raw: Sink,
+    url: &Url,
+    request: &WireRequest,
+    options: &Options,
+    cancel: &CancelToken,
+    timings: Timings,
+) -> Result<Response, Error> {
+    let raw = raw.finish()?;
+    let encoding = header(&parts.headers, "content-encoding").unwrap_or("");
+    let Stored { head, file, .. } =
+        crate::body::decode(raw, encoding, options.spill_after, cancel)?;
+    Ok(Response {
+        status: parts.status,
+        reason: parts.reason,
+        version: parts.version,
+        headers: parts.headers,
+        body: head,
+        body_file: file,
+        wire_size: parts.wire_size as usize,
+        headers_size: parts.head_size,
+        url: url.to_string(),
+        timings,
+        total: Duration::ZERO,
+        hops: Vec::new(),
+        sent_method: request.method.clone(),
+        sent_headers: parts.sent_headers,
+        remote: parts.remote,
+        tls: parts.tls,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_h1(
+    request: &WireRequest,
+    url: &Url,
+    conn: Connection,
+    mut headers: Vec<(String, String)>,
+    options: &Options,
+    head_only: bool,
+    upgrade: bool,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+    timings: &mut Timings,
+) -> Result<Response, Error> {
+    let Connection {
+        mut io,
+        tcp,
+        remote,
+        tls,
+        absolute,
+        ..
+    } = conn;
+    let target = if absolute.is_some() {
+        let mut absolute = url.clone();
+        absolute.set_fragment(None);
+        absolute.to_string()
+    } else {
+        let mut target = url.path().to_string();
+        if let Some(query) = url.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        target
+    };
+    if let Some(p) = &absolute {
         if !p.username().is_empty() {
             headers.push((
                 "Proxy-Authorization".into(),
-                basic(p.username(), p.password().unwrap_or("")),
+                crate::proxy::basic(p.username(), p.password().unwrap_or("")),
             ));
         }
     }
-    if !request.body.is_empty() || matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
+    if wants_length(request) {
         headers.push(("Content-Length".into(), request.body.len().to_string()));
     }
-    headers.push(("Connection".into(), "close".into()));
+    if upgrade {
+        use base64::Engine;
+        headers.push(("Connection".into(), "Upgrade, HTTP2-Settings".into()));
+        headers.push(("Upgrade".into(), "h2c".into()));
+        headers.push((
+            "HTTP2-Settings".into(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::h2::settings_payload()),
+        ));
+    } else {
+        headers.push(("Connection".into(), "close".into()));
+    }
     let mut head = format!("{} {target} HTTP/1.1\r\n", request.method);
     for (name, value) in &headers {
         head.push_str(name);
@@ -796,18 +965,16 @@ fn exchange(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    arm(conn.tcp(), deadline, "sending")?;
+    arm(&tcp, deadline, "sending")?;
     let mut out = Vec::with_capacity(head.len() + request.body.len());
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(&request.body);
-    conn.write_all(&out)
-        .and_then(|_| conn.flush())
-        .map_err(|e| io_error(e, cancel, "sending"))?;
+    send_all(&mut *io, &out, cancel, "sending")?;
     let sent = Instant::now();
 
     // The response.
-    arm(conn.tcp(), deadline, "waiting")?;
-    let mut input = Input::new(conn);
+    arm(&tcp, deadline, "waiting")?;
+    let mut input = Input::new(io);
     let (mut status, mut reason, mut version, mut response_headers, mut head_size);
     loop {
         (status, reason, version, response_headers, head_size) = input.head(cancel)?;
@@ -819,233 +986,272 @@ fn exchange(
             break;
         }
     }
+    let mut sink = Sink::new(options.spill_after, options.max_body);
+    if upgrade
+        && status == 101
+        && header(&response_headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("h2c"))
+    {
+        // The server switched: the response comes on HTTP/2's stream 1.
+        let (io, rest) = input.into_parts();
+        let mut io = Prefixed::new(rest, io);
+        let authority = host_header(url);
+        let path = &target;
+        let h2_headers = multiplexed_headers(&headers, None);
+        let h2_request = crate::h2::Request {
+            method: &request.method,
+            scheme: "http",
+            authority: &authority,
+            path,
+            headers: &h2_headers,
+            body: &[],
+        };
+        let rearm = |stage: &'static str| arm(&tcp, deadline, stage);
+        let mut ignored = None;
+        let answer = crate::h2::exchange(
+            &mut io,
+            &h2_request,
+            true,
+            head_only,
+            &mut sink,
+            cancel,
+            &rearm,
+            &mut ignored,
+        )?;
+        let first = answer.first_byte.unwrap_or_else(Instant::now);
+        timings.wait = first.saturating_duration_since(sent);
+        timings.download = first.elapsed();
+        return response(
+            Parts {
+                status: answer.status,
+                reason: canonical_reason(answer.status),
+                version: "HTTP/2".into(),
+                headers: answer.headers,
+                head_size: answer.head_size,
+                wire_size: answer.wire_size,
+                sent_headers: headers,
+                remote,
+                tls,
+            },
+            sink,
+            url,
+            request,
+            options,
+            cancel,
+            *timings,
+        );
+    }
     let t = Instant::now();
-    arm(input.inner.tcp(), deadline, "download")?;
-    let no_body =
-        request.method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+    arm(&tcp, deadline, "download")?;
+    let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
     let chunked = header(&response_headers, "transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let raw = if no_body {
-        Vec::new()
+    if no_body {
     } else if chunked {
-        input.chunked(options.max_body, cancel)?
+        input.chunked(&mut sink, cancel)?;
     } else if let Some(length) =
-        header(&response_headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok())
+        header(&response_headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
     {
-        if length > options.max_body {
-            return Err(Error::TooLarge(options.max_body));
+        if let Some(max) = options.max_body {
+            if length > max {
+                return Err(Error::TooLarge(max as usize));
+            }
         }
-        input.exact(length, cancel)?
+        input.exact(length, &mut sink, cancel)?;
     } else {
-        input.read_all(options.max_body, cancel)?
-    };
+        input.read_all(&mut sink, cancel)?;
+    }
     timings.download = t.elapsed();
-    let wire_size = raw.len();
-    let body = decode(
-        &raw,
-        header(&response_headers, "content-encoding").unwrap_or(""),
-    );
-    timings.total = started.elapsed();
-    // Strip what the server sent hop-by-hop; keep the rest as it came.
+    let wire_size = sink.len();
     response_headers.retain(|(n, _)| !n.is_empty());
-    Ok(Response {
-        status,
-        reason: std::mem::take(&mut reason),
-        version: std::mem::take(&mut version),
-        headers: response_headers,
-        body,
-        wire_size,
-        headers_size: head_size,
-        url: url.to_string(),
-        timings,
-        total: Duration::ZERO,
-        hops: Vec::new(),
-        sent_method: request.method.clone(),
-        sent_headers: headers,
+    response(
+        Parts {
+            status,
+            reason: std::mem::take(&mut reason),
+            version: std::mem::take(&mut version),
+            headers: response_headers,
+            head_size,
+            wire_size,
+            sent_headers: headers,
+            remote,
+            tls,
+        },
+        sink,
+        url,
+        request,
+        options,
+        cancel,
+        *timings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_h2(
+    request: &WireRequest,
+    url: &Url,
+    conn: Connection,
+    headers: &[(String, String)],
+    options: &Options,
+    head_only: bool,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+    timings: &mut Timings,
+) -> Result<Response, Error> {
+    let Connection {
+        mut io,
+        tcp,
         remote,
-        tls: tls_version,
-    })
-}
-
-/// gzip and deflate undone; anything else (or a broken stream) as it came.
-fn decode(raw: &[u8], encoding: &str) -> Vec<u8> {
-    let encoding = encoding.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
-    let ok = match encoding.as_str() {
-        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(raw)
-            .read_to_end(&mut out)
-            .is_ok(),
-        "deflate" => {
-            flate2::read::ZlibDecoder::new(raw)
-                .read_to_end(&mut out)
-                .is_ok()
-                || {
-                    out.clear();
-                    flate2::read::DeflateDecoder::new(raw)
-                        .read_to_end(&mut out)
-                        .is_ok()
-                }
-        }
-        _ => false,
+        tls,
+        ..
+    } = conn;
+    let authority = host_header(url);
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let h2_headers =
+        multiplexed_headers(headers, wants_length(request).then_some(request.body.len()));
+    let h2_request = crate::h2::Request {
+        method: &request.method,
+        scheme: url.scheme(),
+        authority: &authority,
+        path: &path,
+        headers: &h2_headers,
+        body: &request.body,
     };
-    if ok {
-        out
+    let mut sink = Sink::new(options.spill_after, options.max_body);
+    let rearm = |stage: &'static str| arm(&tcp, deadline, stage);
+    let mut sent = None;
+    let answer = crate::h2::exchange(
+        &mut *io,
+        &h2_request,
+        false,
+        head_only,
+        &mut sink,
+        cancel,
+        &rearm,
+        &mut sent,
+    )?;
+    let sent = sent.unwrap_or_else(Instant::now);
+    let first = answer.first_byte.unwrap_or(sent).max(sent);
+    timings.wait = first - sent;
+    timings.download = first.elapsed();
+    response(
+        Parts {
+            status: answer.status,
+            reason: canonical_reason(answer.status),
+            version: "HTTP/2".into(),
+            headers: answer.headers,
+            head_size: answer.head_size,
+            wire_size: answer.wire_size,
+            sent_headers: h2_request.fields(),
+            remote,
+            tls,
+        },
+        sink,
+        url,
+        request,
+        options,
+        cancel,
+        *timings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_h3(
+    request: &WireRequest,
+    url: &Url,
+    host: &str,
+    h3_port: u16,
+    headers: &[(String, String)],
+    options: &Options,
+    head_only: bool,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+    explicit: bool,
+) -> Result<Response, crate::h3::Failure> {
+    use crate::h3::Failure;
+    let mut timings = Timings::default();
+    let t = Instant::now();
+    let addrs = resolve(host, h3_port, deadline, cancel).map_err(Failure::Early)?;
+    timings.dns = t.elapsed();
+    let config = crate::tls::client_config(
+        options.verify_tls,
+        &options.tls,
+        Some(url.as_str()),
+        &[b"h3"],
+    )
+    .map_err(Failure::Early)?;
+    let h3_headers =
+        multiplexed_headers(headers, wants_length(request).then_some(request.body.len()));
+    let h3_request = crate::h3::Request {
+        method: &request.method,
+        url,
+        headers: &h3_headers,
+        body: &request.body,
+    };
+    let mut sink = Sink::new(options.spill_after, options.max_body);
+    let connect_limit = if explicit {
+        Duration::from_secs(30)
     } else {
-        raw.to_vec()
+        Duration::from_secs(3)
+    };
+    let answer = crate::h3::exchange(
+        host,
+        &addrs,
+        config,
+        &h3_request,
+        head_only,
+        &mut sink,
+        cancel,
+        deadline,
+        connect_limit,
+        &mut timings,
+    )?;
+    let sent = answer.sent.unwrap_or_else(Instant::now);
+    let first = answer.first_byte.unwrap_or(sent).max(sent);
+    timings.wait = first - sent;
+    timings.download = first.elapsed();
+    let authority = host_header(url);
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
     }
-}
-
-/// A reader with a buffer for the head, chunks and the rest.
-struct Input<R: Read> {
-    inner: R,
-    buf: Vec<u8>,
-    pos: usize,
-    first_byte: Option<Instant>,
-}
-
-type Head = (u16, String, String, Vec<(String, String)>, usize);
-
-impl<R: Read> Input<R> {
-    fn new(inner: R) -> Input<R> {
-        Input {
-            inner,
-            buf: Vec::new(),
-            pos: 0,
-            first_byte: None,
-        }
-    }
-
-    fn fill(&mut self, cancel: &CancelToken, stage: &'static str) -> Result<usize, Error> {
-        if self.pos > 0 && self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        }
-        let mut chunk = [0u8; 16 * 1024];
-        let n = self
-            .inner
-            .read(&mut chunk)
-            .map_err(|e| io_error(e, cancel, stage))?;
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if n > 0 && self.first_byte.is_none() {
-            self.first_byte = Some(Instant::now());
-        }
-        self.buf.extend_from_slice(&chunk[..n]);
-        Ok(n)
-    }
-
-    fn line(&mut self, cancel: &CancelToken) -> Result<String, Error> {
-        loop {
-            if let Some(i) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
-                let line = &self.buf[self.pos..self.pos + i];
-                let line = String::from_utf8_lossy(line)
-                    .trim_end_matches('\r')
-                    .to_string();
-                self.pos += i + 1;
-                return Ok(line);
-            }
-            if self.buf.len() - self.pos > 256 * 1024 {
-                return Err(Error::Protocol("header line too long".into()));
-            }
-            if self.fill(cancel, "waiting")? == 0 {
-                return Err(Error::Protocol(
-                    "the connection closed before the response".into(),
-                ));
-            }
-        }
-    }
-
-    /// Status line and headers.
-    fn head(&mut self, cancel: &CancelToken) -> Result<Head, Error> {
-        let status_line = self.line(cancel)?;
-        let mut parts = status_line.splitn(3, ' ');
-        let version = parts.next().unwrap_or_default().to_string();
-        if !version.starts_with("HTTP/") {
-            return Err(Error::Protocol(format!("not HTTP: {status_line:.80}")));
-        }
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::Protocol(format!("bad status line: {status_line:.80}")))?;
-        let reason = parts.next().unwrap_or_default().to_string();
-        let mut headers = Vec::new();
-        let mut size = status_line.len() + 2;
-        loop {
-            let line = self.line(cancel)?;
-            size += line.len() + 2;
-            if line.is_empty() {
-                break;
-            }
-            if size > 256 * 1024 {
-                return Err(Error::Protocol("headers too large".into()));
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_string(), value.trim().to_string()));
-            }
-        }
-        Ok((status, reason, version, headers, size))
-    }
-
-    fn take(&mut self, n: usize) -> Vec<u8> {
-        let end = self.pos.saturating_add(n).min(self.buf.len());
-        let out = self.buf[self.pos..end].to_vec();
-        self.pos = end;
-        out
-    }
-
-    fn exact(&mut self, n: usize, cancel: &CancelToken) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::with_capacity(n.min(64 << 20));
-        while out.len() < n {
-            if self.pos == self.buf.len() && self.fill(cancel, "download")? == 0 {
-                return Err(Error::Protocol(format!(
-                    "the body ended after {} of {n} bytes",
-                    out.len()
-                )));
-            }
-            let chunk = self.take(n - out.len());
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
-    }
-
-    fn read_all(&mut self, max: usize, cancel: &CancelToken) -> Result<Vec<u8>, Error> {
-        let mut out = self.take(usize::MAX);
-        while self.fill(cancel, "download")? > 0 {
-            out.extend_from_slice(&self.take(usize::MAX));
-            if out.len() > max {
-                return Err(Error::TooLarge(max));
-            }
-        }
-        Ok(out)
-    }
-
-    fn chunked(&mut self, max: usize, cancel: &CancelToken) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        loop {
-            let line = self.line(cancel)?;
-            let size = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size, 16)
-                .map_err(|_| Error::Protocol(format!("bad chunk size {size:?}")))?;
-            if size == 0 {
-                // Trailers, until the empty line.
-                while !self.line(cancel)?.is_empty() {}
-                return Ok(out);
-            }
-            if out.len() + size > max {
-                return Err(Error::TooLarge(max));
-            }
-            let chunk = self.exact(size, cancel)?;
-            out.extend_from_slice(&chunk);
-            self.line(cancel)?;
-        }
-    }
+    let mut sent_headers = vec![
+        (":method".to_string(), request.method.clone()),
+        (":scheme".to_string(), "https".to_string()),
+        (":authority".to_string(), authority),
+        (":path".to_string(), path),
+    ];
+    sent_headers.extend(h3_headers);
+    response(
+        Parts {
+            status: answer.status,
+            reason: canonical_reason(answer.status),
+            version: "HTTP/3".into(),
+            headers: answer.headers,
+            head_size: answer.head_size,
+            wire_size: answer.wire_size,
+            sent_headers,
+            remote: answer.remote,
+            tls: Some("TLSv1.3".into()),
+        },
+        sink,
+        url,
+        request,
+        options,
+        cancel,
+        timings,
+    )
+    .map_err(Failure::Late)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{Reply, TestServer};
+    use std::io::Write;
 
     fn get(server: &TestServer, path: &str) -> WireRequest {
         WireRequest::new("GET", &server.url(path))
@@ -1278,32 +1484,6 @@ mod tests {
             ),
             "{tls:?}"
         );
-    }
-
-    #[test]
-    fn proxy_rules() {
-        let proxy = Proxy {
-            http: Some("proxy.local:3128".into()),
-            https: Some("http://u:p@proxy.local:3129".into()),
-            no_proxy: vec![".internal".into(), "api.example.com".into()],
-        };
-        let p = |u: &str| {
-            proxy
-                .for_url(&Url::parse(u).unwrap())
-                .map(|u| u.to_string())
-        };
-        assert_eq!(
-            p("http://example.com/"),
-            Some("http://proxy.local:3128/".into())
-        );
-        assert_eq!(
-            p("https://example.com/"),
-            Some("http://u:p@proxy.local:3129/".into())
-        );
-        assert_eq!(p("https://svc.internal/"), None);
-        assert_eq!(p("https://api.example.com/"), None);
-        assert_eq!(p("http://localhost:8000/"), None);
-        assert_eq!(p("http://127.0.0.1/"), None);
     }
 
     #[test]

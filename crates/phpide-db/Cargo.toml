@@ -46,14 +46,8 @@ roxmltree = "0.20"
 # Oracle: ODPI-C (built from source, C) loads the Oracle Client library
 # (Instant Client) at run time; without it the driver says what is missing.
 oracle = "0.6.3"
-# Client keys protected by a password (sslpassword): PKCS#8 encrypted keys,
-# and the traditional OpenSSL form (Proc-Type: 4,ENCRYPTED) with its
-# MD5-derived key and AES or 3DES in CBC mode.
-pkcs8 = { version = "0.11", features = ["encryption", "pkcs5", "std"] }
-md-5 = "0.10"
-aes = "0.8"
-cbc = { version = "0.1", features = ["std"] }
-des = "0.8"
+# Client keys protected by a password (sslpassword) are decoded by
+# phpide-http's `tls` (PKCS#8 encrypted, OpenSSL's traditional form).
 base64 = "0.22"
 # The MongoDB console's JavaScript (mongosh, L-14), as the HTTP Client's
 # scripts.

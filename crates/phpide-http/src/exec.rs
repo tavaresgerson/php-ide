@@ -230,12 +230,20 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
         }
     };
     exec.warnings = prepared.warnings;
-    let options = Options {
-        proxy: setup.options.proxy.clone(),
-        verify_tls: setup.options.verify_tls,
-        user_agent: setup.options.user_agent.clone(),
-        ..prepared.options
+    // The IDE's transport with the request's settings, and the
+    // collection's HTTP version, proxy and client certificates (L-22–L-24).
+    let mut options = Options {
+        timeout: prepared.options.timeout,
+        follow_redirects: prepared.options.follow_redirects,
+        max_redirects: prepared.options.max_redirects,
+        ..setup.options.clone()
     };
+    let config = crate::config::read(&root, setup.collection.format);
+    if let Err(e) = crate::config::apply(&mut options, &config, &root, &vars, prepared.http_version)
+    {
+        exec.error = Some(e);
+        return exec;
+    }
     let mut wire = prepared.wire;
     if let Some(cfg) = &prepared.oauth2 {
         let key = oauth2::cache_key(&root, cfg);
@@ -303,6 +311,14 @@ pub fn execute(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> 
             return exec;
         }
     };
+    if !response.body_complete() {
+        exec.warnings.push(format!(
+            "The response body ({} bytes) is larger than memory allows: scripts and tests \
+             see its first {} bytes; Export Response to File… saves all of it",
+            response.body_size(),
+            response.body.len()
+        ));
+    }
 
     // After the response.
     let vars_res = response_vars(request, &ctx);

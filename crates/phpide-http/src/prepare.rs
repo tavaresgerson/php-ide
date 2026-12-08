@@ -160,6 +160,8 @@ pub struct Prepared {
     pub digest: Option<(String, String)>,
     /// What the IDE could not do (an auth or body it does not support).
     pub warnings: Vec<String>,
+    /// The request's own HTTP version (its `httpVersion` setting).
+    pub http_version: Option<crate::client::HttpVersion>,
 }
 
 /// Replaces the `:name` segments of the URL's path.
@@ -482,6 +484,10 @@ pub fn prepare(request: &Request, ctx: &Context, vars: &Vars) -> Result<Prepared
 
     // Settings.
     let s = &request.settings;
+    prepared.http_version = s
+        .http_version
+        .as_deref()
+        .and_then(crate::client::HttpVersion::parse);
     prepared.options = Options {
         timeout: s
             .timeout

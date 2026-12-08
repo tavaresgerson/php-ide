@@ -5,6 +5,12 @@
 //! [`TestServer::api`] serves the routes the gate uses: echo, an OAuth 2
 //! token endpoint, a protected resource, redirects, cookies, gzip, an
 //! image and a slow answer.
+//!
+//! The same server speaks HTTP/2 in clear text (prior knowledge, or the
+//! `Upgrade: h2c` of a request); [`net`] adds TLS (ALPN, client
+//! certificates), HTTP/3 and proxies (HTTP, HTTPS, SOCKS4/5).
+
+pub mod net;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -20,6 +26,10 @@ pub struct TestRequest {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// `HTTP/1.1`, `HTTP/2` or `HTTP/3`.
+    pub version: String,
+    /// The client sent a certificate (TLS servers that ask for one).
+    pub client_cert: bool,
 }
 
 impl TestRequest {
@@ -92,7 +102,19 @@ impl Reply {
         self
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
         if let Some(raw) = &self.raw {
             return raw.clone();
         }
@@ -127,12 +149,14 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-type Handler = dyn Fn(&TestRequest) -> Reply + Send + Sync;
+pub(crate) type Handler = dyn Fn(&TestRequest) -> Reply + Send + Sync;
 
 /// A server on a free loopback port, stopped when dropped.
 pub struct TestServer {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    /// An HTTP/3 server's endpoint (closed when dropped).
+    quic: Option<quinn::Endpoint>,
 }
 
 impl TestServer {
@@ -155,7 +179,11 @@ impl TestServer {
                 }
             })
             .expect("test server thread");
-        TestServer { addr, stop }
+        TestServer {
+            addr,
+            stop,
+            quic: None,
+        }
     }
 
     /// `http://127.0.0.1:<port><path>`.
@@ -167,28 +195,67 @@ impl TestServer {
     pub fn api() -> TestServer {
         TestServer::start(api)
     }
+
+    /// The API's answer to `request` (for servers that add routes).
+    pub fn api_reply(request: &TestRequest) -> Reply {
+        api(request)
+    }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(endpoint) = &self.quic {
+            endpoint.close(quinn::VarInt::from_u32(0), b"");
+            return;
+        }
         // Wake the accept loop.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
     }
 }
 
-fn serve(mut stream: TcpStream, handler: &Handler) {
+fn serve(stream: TcpStream, handler: &Handler) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Some(request) = read_request(&mut stream) else {
+    serve_stream(stream, handler, false);
+}
+
+/// One connection: HTTP/1.1, or HTTP/2 when it starts with the preface or
+/// asks to upgrade.
+pub(crate) fn serve_stream<S: Read + Write>(mut stream: S, handler: &Handler, client_cert: bool) {
+    let Some((mut request, rest)) = read_request(&mut stream) else {
         let _ = stream.write_all(&Reply::text(400, "bad request").to_bytes());
         return;
     };
+    request.client_cert = client_cert;
+    if request.method == "PRI" && request.target == "*" {
+        net::serve_h2(stream, handler, None, rest, client_cert);
+        return;
+    }
+    let upgrade = request
+        .header("upgrade")
+        .is_some_and(|u| u.eq_ignore_ascii_case("h2c"));
+    if upgrade {
+        let settings = request.header("http2-settings").unwrap_or("").to_string();
+        let _ = stream.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        );
+        request.version = "HTTP/2".into();
+        net::serve_h2(
+            stream,
+            handler,
+            Some((request, settings)),
+            rest,
+            client_cert,
+        );
+        return;
+    }
     let reply = handler(&request);
     let _ = stream.write_all(&reply.to_bytes());
     let _ = stream.flush();
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<TestRequest> {
+/// A request, and what came after it.
+fn read_request<S: Read>(stream: &mut S) -> Option<(TestRequest, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -206,13 +273,27 @@ fn read_request(stream: &mut TcpStream) -> Option<TestRequest> {
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_string();
     let target = first.next()?.to_string();
-    if !first.next()?.starts_with("HTTP/") {
+    let version = first.next()?.to_string();
+    if !version.starts_with("HTTP/") {
         return None;
     }
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
         .collect();
+    if method == "PRI" {
+        // HTTP/2's preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".
+        let rest = buf[head_end + 4..].to_vec();
+        return Some((
+            TestRequest {
+                method,
+                target,
+                version: "HTTP/2".into(),
+                ..TestRequest::default()
+            },
+            rest,
+        ));
+    }
     let length = crate::client::header(&headers, "content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
@@ -224,13 +305,18 @@ fn read_request(stream: &mut TcpStream) -> Option<TestRequest> {
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(length);
-    Some(TestRequest {
-        method,
-        target,
-        headers,
-        body,
-    })
+    let rest = body.split_off(length.min(body.len()));
+    Some((
+        TestRequest {
+            method,
+            target,
+            headers,
+            body,
+            version: "HTTP/1.1".into(),
+            client_cert: false,
+        },
+        rest,
+    ))
 }
 
 /// The access token the API's token endpoint hands out.

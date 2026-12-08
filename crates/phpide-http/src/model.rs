@@ -332,6 +332,9 @@ pub struct Settings {
     pub timeout: Option<i64>,
     pub follow_redirects: Option<bool>,
     pub max_redirects: Option<i64>,
+    /// `auto`, `http1`, `http2`, `http2-upgrade`, `http3` (the IDE's;
+    /// Bruno keeps the version per collection): over the collection's.
+    pub http_version: Option<String>,
 }
 
 /// An HTTP request file.

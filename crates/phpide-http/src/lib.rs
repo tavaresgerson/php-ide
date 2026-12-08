@@ -13,7 +13,11 @@
 //! - [`vars`], [`secrets`] and [`prepare`]: variables by Bruno's
 //!   precedence, secret values kept out of Git, and a request turned into
 //!   the bytes to send; [`oauth2`] gets the tokens.
-//! - [`client`], [`cookies`] and [`digest`]: the HTTP transport.
+//! - [`client`], [`cookies`] and [`digest`]: the HTTP transport, with
+//!   [`h2`] (HTTP/2) and [`h3`] (HTTP/3), [`tls`] (CA and client
+//!   certificates), [`proxy`] (HTTP, HTTPS, SOCKS) and [`body`] (bodies
+//!   beyond memory, in a temporary file); [`config`] reads the
+//!   collection's and the IDE's transport settings.
 //! - [`graphql`]: the schema by introspection and completion from it.
 //! - [`convert`] and [`postman`]: cURL in and out, PHP out, Postman in;
 //!   [`json`] formats responses.
@@ -22,28 +26,37 @@
 //!   [`runner`]'s collection and folder runs.
 //! - [`testing`]: an HTTP server for tests.
 
+pub mod body;
 pub mod bru;
 pub mod bru_example;
 pub mod bru_map;
 pub mod client;
 pub mod collection;
+pub mod config;
 pub mod convert;
 pub mod cookies;
 pub mod digest;
 pub mod docs;
 pub mod exec;
 pub mod graphql;
+pub mod h2;
+pub mod h3;
 pub mod json;
 pub mod model;
 pub mod oauth2;
 pub mod ops;
 pub mod postman;
 pub mod prepare;
+pub mod proxy;
 pub mod runner;
 pub mod script;
 pub mod secrets;
 #[doc(hidden)]
 pub mod testing;
+pub mod tls;
+#[cfg(test)]
+mod transport_tests;
 pub mod vars;
+mod wire;
 pub mod yaml;
 pub mod yaml_map;
