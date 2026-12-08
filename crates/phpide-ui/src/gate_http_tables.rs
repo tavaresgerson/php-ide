@@ -2,7 +2,9 @@
 //! from text (`Name: Value` lines and TSV) into the headers, rows chosen
 //! by their numbers (click, Shift+click) and copied as TSV, Space and
 //! Delete on them, ↑↓ between the rows of a column, Bulk Edit as Bruno
-//! writes it, and the same grid in the query parameters.
+//! writes it, and the same grid in the query parameters; and in the
+//! tables with more columns — the assertions, the multipart form and an
+//! environment's variables (secret ones not copied).
 
 use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -234,4 +236,169 @@ fn gate_http_tables_as_grids() {
     assert_eq!(saved.headers.len(), 2);
     assert!(!saved.headers[1].enabled);
     assert_eq!(saved.query.len(), 2);
+}
+
+fn tab_request(h: &H) -> Request {
+    h.state().http.tabs.active_tab().unwrap().file.value.clone()
+}
+
+/// The grid with more columns: the assertions (expression, operator,
+/// value), the multipart form (name, text or file, value) and an
+/// environment's variables (with secret).
+#[test]
+fn gate_http_grids_with_more_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("index.php"), "<?php\n").unwrap();
+    let root = project.join("http/api");
+    let c = create_collection(&root, "API", Format::Yaml).unwrap();
+    ops::create_environment(&c, "Local").unwrap();
+    let request = ops::create_request(&c, &root, Request::new("Grid", "post", "/x")).unwrap();
+    let mut h = harness(&project, Vec::new());
+    h.state_mut().tw.set_visible(ToolWindow::Project, false);
+    h.state_mut().tw.set_visible(ToolWindow::HttpClient, true);
+    step_until(&mut h, "the scan", |h| {
+        h.state().http.scanned && !h.state().http.collections.is_empty()
+    });
+    assert!(crate::http_client::open_request(h.state_mut(), &request));
+    h.run_steps(3);
+
+    // Assertions: `.bru` lines and TSV pasted after the row being edited.
+    section(&mut h, "Assert");
+    click(&mut h, "Add Assertion");
+    click(&mut h, "Assertion 1 expression");
+    h.event(egui::Event::Paste(
+        "res.body.id\tneq\t0\n~res.headers['x-id']: isDefined\n".into(),
+    ));
+    h.run_steps(3);
+    let asserts = |h: &H| -> Vec<(String, String, bool)> {
+        tab_request(h)
+            .assertions
+            .iter()
+            .map(|a| (a.expression.clone(), a.value.clone(), a.enabled))
+            .collect()
+    };
+    assert_eq!(
+        asserts(&h),
+        [
+            row("res.status", "eq 200", true),
+            row("res.body.id", "neq 0", true),
+            row("res.headers['x-id']", "isDefined", false)
+        ]
+    );
+    no_unnamed_controls(&h, "the assertions grid");
+    click(&mut h, "Select assertion 1");
+    click_with(&mut h, "Select assertion 3", egui::Modifiers::SHIFT);
+    h.event(egui::Event::Copy);
+    assert_eq!(
+        copied(&mut h).as_deref(),
+        Some("res.status\teq\t200\nres.body.id\tneq\t0\nres.headers['x-id']\tisDefined\t")
+    );
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert!(asserts(&h).iter().all(|a| a.2));
+    click(&mut h, "Select assertion 1");
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(asserts(&h).len(), 2);
+    // ↓ from an expression to the next one.
+    click(&mut h, "Assertion 1 expression");
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.event(egui::Event::Copy);
+    assert_eq!(copied(&mut h).as_deref(), Some("res.headers['x-id']"));
+
+    // The multipart form: a text field and a file field pasted.
+    {
+        let tab = h.state_mut().http.tabs.active_tab_mut().unwrap();
+        tab.file.value.body.mode = BodyMode::MultipartForm;
+    }
+    section(&mut h, "Body");
+    click(&mut h, "Add Text Field");
+    click(&mut h, "Field 1 name");
+    h.event(egui::Event::Paste(
+        "name\ttext\tAna\nphoto\tfile\ta.png|b.png".into(),
+    ));
+    h.run_steps(3);
+    let fields: Vec<(String, bool, String, Vec<String>)> = tab_request(&h)
+        .body
+        .multipart
+        .iter()
+        .map(|f| (f.name.clone(), f.is_file, f.value.clone(), f.files.clone()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("name".to_string(), false, "Ana".to_string(), vec![]),
+            (
+                "photo".to_string(),
+                true,
+                String::new(),
+                vec!["a.png".to_string(), "b.png".to_string()]
+            )
+        ]
+    );
+    assert!(h.query_by_label("Field 2 file").is_some());
+    no_unnamed_controls(&h, "the multipart grid");
+    click(&mut h, "Select field 1");
+    click_with(&mut h, "Select field 2", egui::Modifiers::SHIFT);
+    h.event(egui::Event::Copy);
+    assert_eq!(
+        copied(&mut h).as_deref(),
+        Some("name\ttext\tAna\nphoto\tfile\ta.png|b.png")
+    );
+    h.event(egui::Event::Cut);
+    h.run_steps(2);
+    assert!(tab_request(&h).body.multipart.is_empty());
+
+    // An environment's variables: a secret pasted stays secret, and its
+    // value is not copied.
+    crate::http_client::open_environments(h.state_mut(), &root);
+    h.run_steps(3);
+    click(&mut h, "New variable name");
+    h.event(egui::Event::Paste(
+        "host\tlocalhost\ntoken\tabc\tsecret\n".into(),
+    ));
+    h.run_steps(3);
+    let vars = |h: &H| -> Vec<(String, String, bool)> {
+        h.state()
+            .http
+            .env_dialog
+            .as_ref()
+            .unwrap()
+            .vars()
+            .iter()
+            .map(|v| (v.name.clone(), v.value.clone(), v.secret))
+            .collect()
+    };
+    assert_eq!(
+        vars(&h),
+        [row("host", "localhost", false), row("token", "abc", true)]
+    );
+    no_unnamed_controls(&h, "the environment's grid");
+    click(&mut h, "Select variable 1");
+    click_with(&mut h, "Select variable 2", egui::Modifiers::SHIFT);
+    h.event(egui::Event::Copy);
+    assert_eq!(
+        copied(&mut h).as_deref(),
+        Some("host\tlocalhost\ntoken\t\tsecret")
+    );
+    click(&mut h, "Variable 2 value");
+    h.event(egui::Event::Copy);
+    assert_eq!(copied(&mut h), None, "a secret's value is not copied");
+    click(&mut h, "Select variable 1");
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    let enabled: Vec<bool> = h
+        .state()
+        .http
+        .env_dialog
+        .as_ref()
+        .unwrap()
+        .vars()
+        .iter()
+        .map(|v| v.enabled)
+        .collect();
+    assert_eq!(enabled, [false, true]);
 }

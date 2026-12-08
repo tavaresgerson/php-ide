@@ -1019,85 +1019,7 @@ fn body(ui: &mut egui::Ui, tab: &mut RequestTab, vars: &Vars, actions: &mut Vec<
 }
 
 fn multipart(ui: &mut egui::Ui, id: u64, fields: &mut Vec<MultipartField>) {
-    let columns = Columns::new(ui, 260.0, 80.0, 1);
-    let mut remove = None;
-    if !fields.is_empty() {
-        columns.header(ui, "Name", "Type", "Value");
-    }
-    for (i, field) in fields.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            tick(ui, &mut field.enabled, &format!("Enable field {}", i + 1));
-            TextInput::new(&mut field.name)
-                .label(format!("Field {} name", i + 1))
-                .hint("Name")
-                .id_salt(("http-mp-name", id, i))
-                .width(columns.name)
-                .show(ui);
-            let mut kind = usize::from(field.is_file);
-            let response = Select::new(("http-mp-kind", id, i), &mut kind, &["Text", "File"])
-                .width(columns.middle)
-                .show(ui);
-            name(ui, &response, format!("Field {} type", i + 1));
-            if response.changed() {
-                field.is_file = kind == 1;
-            }
-            if field.is_file {
-                let mut path = field.files.first().cloned().unwrap_or_default();
-                if TextInput::new(&mut path)
-                    .label(format!("Field {} file", i + 1))
-                    .hint("Path, absolute or from the collection")
-                    .id_salt(("http-mp-file", id, i))
-                    .width(columns.value)
-                    .show(ui)
-                    .changed()
-                {
-                    field.files = vec![path];
-                }
-            } else {
-                TextInput::new(&mut field.value)
-                    .label(format!("Field {} value", i + 1))
-                    .hint("Value")
-                    .id_salt(("http-mp-value", id, i))
-                    .width(columns.value)
-                    .show(ui);
-            }
-            if IconButton::new(IconId::Trash, format!("Remove field {}", i + 1))
-                .show(ui)
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        fields.remove(i);
-    }
-    ui.add_space(space::S2);
-    ui.horizontal(|ui| {
-        if Button::new("Add Text Field")
-            .icon(IconId::Plus)
-            .kind(ButtonKind::Ghost)
-            .show(ui)
-            .clicked()
-        {
-            fields.push(MultipartField {
-                enabled: true,
-                ..MultipartField::default()
-            });
-        }
-        if Button::new("Add File Field")
-            .icon(IconId::Plus)
-            .kind(ButtonKind::Ghost)
-            .show(ui)
-            .clicked()
-        {
-            fields.push(MultipartField {
-                enabled: true,
-                is_file: true,
-                ..MultipartField::default()
-            });
-        }
-    });
+    super::kv_grid::multipart_table(ui, id, fields);
 }
 
 /// Where an auth editor is and what it offers.
@@ -1498,61 +1420,8 @@ fn assertions(ui: &mut egui::Ui, tab: &mut RequestTab) {
         ui,
         "Assertions on the response: res.status, res.body.id, res('items[0].sku'), res.headers['content-type']…",
     );
-    let columns = Columns::new(ui, 340.0, 130.0, 1);
-    let (expr_w, op_w, value_w) = (columns.name, columns.middle, columns.value);
-    let mut remove = None;
     let list = &mut tab.file.value.assertions;
-    if !list.is_empty() {
-        columns.header(ui, "Expression", "Operator", "Value");
-    }
-    for (i, a) in list.iter_mut().enumerate() {
-        Columns::row(ui, |ui| {
-            tick(ui, &mut a.enabled, &format!("Enable assertion {}", i + 1));
-            TextInput::new(&mut a.expression)
-                .label(format!("Assertion {} expression", i + 1))
-                .hint("res.status")
-                .id(row_ids(("http-assert", id), i).0)
-                .width(expr_w)
-                .show(ui);
-            let (op, mut value) = {
-                let (op, value) = a.operator();
-                (op.to_string(), value.unwrap_or_default().to_string())
-            };
-            let mut index = ASSERT_OPERATORS.iter().position(|o| *o == op).unwrap_or(0);
-            let response = Select::new(("http-assert-op", id, i), &mut index, &ASSERT_OPERATORS)
-                .width(op_w)
-                .show(ui);
-            name(ui, &response, format!("Assertion {} operator", i + 1));
-            let mut changed = response.changed();
-            let operator = ASSERT_OPERATORS[index];
-            if UNARY_ASSERT_OPERATORS.contains(&operator) {
-                let height = crate::design::current(ui.ctx()).metrics.control;
-                ui.allocate_exact_size(egui::vec2(value_w, height), egui::Sense::hover());
-            } else {
-                changed |= TextInput::new(&mut value)
-                    .label(format!("Assertion {} value", i + 1))
-                    .hint("200")
-                    .id(row_ids(("http-assert", id), i).1)
-                    .width(value_w)
-                    .show(ui)
-                    .changed();
-            }
-            if changed {
-                a.value = Assertion::compose(operator, Some(&value))
-                    .trim_end()
-                    .to_string();
-            }
-            if IconButton::new(IconId::Trash, format!("Remove assertion {}", i + 1))
-                .show(ui)
-                .clicked()
-            {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        list.remove(i);
-    }
+    super::kv_grid::assertion_table(ui, id, list);
     ui.add_space(space::S2);
     if Button::new("Add Assertion")
         .icon(IconId::Plus)

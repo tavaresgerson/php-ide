@@ -8,16 +8,22 @@
 //! rows (Ctrl+V), the keyboard (↑↓ between rows of a column; with rows
 //! selected: ↑↓ Shift, Space toggles, Delete removes, Enter edits, Esc)
 //! and Bruno's Bulk Edit: the rows as text, `name:value` a line, `//`
-//! before the disabled ones.
+//! before the disabled ones. The same grid ([`grid`]) for the tables with
+//! more columns: an environment's variables (with secret: its value is
+//! not copied), the assertions (expression, operator, value) and the
+//! multipart form (name, text or file, value) — Bulk Edit only where
+//! Bruno has it (headers and parameters, here every key/value table).
 
 use std::collections::BTreeSet;
 
 use eframe::egui::{self, Event, Key, Modifiers};
-use phpide_http::model::KeyValue;
+use phpide_http::model::{
+    Assertion, EnvVar, KeyValue, MultipartField, ASSERT_OPERATORS, UNARY_ASSERT_OPERATORS,
+};
 use phpide_icons::IconId;
 
-use super::request_view::{name, row_ids, tick, Columns};
-use crate::design::components::{Button, ButtonKind, IconButton, TextInput};
+use super::request_view::{name, tick, Columns};
+use crate::design::components::{Button, ButtonKind, IconButton, Select, TextInput};
 use crate::design::tokens::{space, typography};
 
 /// Width of the row-number column.
@@ -143,10 +149,43 @@ pub(crate) fn keep_metadata(parsed: Vec<KeyValue>, original: &[KeyValue]) -> Vec
         .collect()
 }
 
-/// What pasting `pasted` does to `rows`: it replaces the selected rows,
-/// or goes after the row of the cell being edited (in its place when it
-/// is empty), or at the end. Tables of fixed names (path parameters) take the values of
-/// the names they have. Returns the rows to select.
+/// Where pasted rows go: in place of the selected rows, or after the row
+/// of the cell being edited (in its place when `blank`), or at the end.
+/// Returns the rows to select.
+pub(crate) fn place<R>(
+    rows: &mut Vec<R>,
+    pasted: Vec<R>,
+    selected: &BTreeSet<usize>,
+    editing: Option<usize>,
+    blank: impl Fn(&R) -> bool,
+) -> std::ops::Range<usize> {
+    let at = if let Some(first) = selected.iter().next().copied() {
+        for i in selected.iter().rev() {
+            if *i < rows.len() {
+                rows.remove(*i);
+            }
+        }
+        first.min(rows.len())
+    } else if let Some(row) = editing.filter(|r| *r < rows.len()) {
+        // An empty row is replaced; a row with something in it stays and
+        // the pasted ones go after it.
+        if blank(&rows[row]) {
+            rows.remove(row);
+            row
+        } else {
+            row + 1
+        }
+    } else {
+        rows.len()
+    };
+    let count = pasted.len();
+    rows.splice(at..at, pasted);
+    at..at + count
+}
+
+/// What pasting `pasted` does to `rows` ([`place`]; what Bulk Edit and
+/// paste do not show is kept). Tables of fixed names (path parameters)
+/// take the values of the names they have.
 pub(crate) fn paste_into(
     rows: &mut Vec<KeyValue>,
     pasted: Vec<KeyValue>,
@@ -162,96 +201,76 @@ pub(crate) fn paste_into(
         }
         return 0..0;
     }
-    let original = rows.clone();
-    let at = if let Some(first) = selected.iter().next().copied() {
-        for i in selected.iter().rev() {
-            if *i < rows.len() {
-                rows.remove(*i);
-            }
-        }
-        first.min(rows.len())
-    } else if let Some(row) = editing.filter(|r| *r < rows.len()) {
-        // An empty row is replaced; a row with something in it stays and
-        // the pasted ones go after it.
-        if rows[row].name.trim().is_empty() && rows[row].value.trim().is_empty() {
-            rows.remove(row);
-            row
-        } else {
-            row + 1
-        }
-    } else {
-        rows.len()
-    };
-    let count = pasted.len();
-    let pasted = keep_metadata(pasted, &original);
-    rows.splice(at..at, pasted);
-    at..at + count
+    let pasted = keep_metadata(pasted, rows);
+    place(rows, pasted, selected, editing, |r| {
+        r.name.trim().is_empty() && r.value.trim().is_empty()
+    })
 }
 
-/// The table. Returns whether a row changed.
-pub(crate) fn table(
+/// What pasting text does to a table's rows (they changed, and these
+/// are to be selected): the selected rows and the row being edited.
+pub(crate) type Paste<'a, R> =
+    &'a dyn Fn(&mut Vec<R>, &str, &BTreeSet<usize>, Option<usize>) -> std::ops::Range<usize>;
+
+/// Draws the row that adds one; the row it adds.
+pub(crate) type AddRow<'a, R> = &'a mut dyn FnMut(&mut egui::Ui) -> Option<R>;
+
+/// What the grid needs of a table: how its rows are named, enabled,
+/// copied and pasted, and the ids of their text cells.
+pub(crate) struct Spec<'a, R> {
+    /// `header`, `variable`… in the controls' names.
+    pub what: &'a str,
+    /// The ids of row `i`'s text cells, left to right (the empty row that
+    /// adds one has those of the row it becomes).
+    pub ids: &'a dyn Fn(usize) -> Vec<egui::Id>,
+    pub enabled: fn(&R) -> bool,
+    pub set_enabled: fn(&mut R, bool),
+    /// Text cell `k` as Ctrl+C copies it when nothing in it is selected
+    /// (`None`: it is not copied — a secret).
+    pub cell: fn(&R, usize) -> Option<String>,
+    /// A row as Ctrl+C copies it (TSV).
+    pub tsv: fn(&R) -> String,
+    /// What pasting `text` does (it changed the rows, and these are to be
+    /// selected); `None`: the rows cannot be pasted here.
+    pub paste: Option<Paste<'a, R>>,
+    /// Rows can be removed (Delete, Ctrl+X).
+    pub removable: bool,
+}
+
+/// What drawing a row's cells did.
+#[derive(Default)]
+pub(crate) struct Drawn {
+    pub changed: bool,
+    pub remove: bool,
+}
+
+/// The grid of a table (L-32): each row its number (click, Shift+click,
+/// Ctrl+click and Ctrl+A select; ↑↓ Shift, Space toggles, Delete removes,
+/// Enter edits, Esc), its enable check and its cells (`draw`); rows
+/// copied as TSV (Ctrl+C, Ctrl+X), a cell copied whole, rows pasted
+/// (Ctrl+V), ↑↓ between the rows of a column. `add` draws the row that
+/// adds one (its fields with the ids of the row it becomes). Returns
+/// whether a row changed.
+pub(crate) fn grid<R>(
     ui: &mut egui::Ui,
-    id: (u64, &str),
-    rows: &mut Vec<KeyValue>,
-    what: &str,
-    fixed_names: bool,
+    state_id: egui::Id,
+    rows: &mut Vec<R>,
+    spec: &Spec<R>,
+    header: &mut dyn FnMut(&mut egui::Ui),
+    draw: &mut dyn FnMut(&mut egui::Ui, usize, &mut R) -> Drawn,
+    mut add: Option<AddRow<'_, R>>,
 ) -> bool {
-    let ids = |i| row_ids(("http-kv", id.0, id.1), i);
-    let state_id = egui::Id::new(("http-kv-grid", id.0, id.1));
+    let what = spec.what;
+    let ids = spec.ids;
     let mut state: State = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
     state.selected.retain(|i| *i < rows.len());
     let mut changed = false;
-
-    // Bulk Edit: the rows as text.
-    if !fixed_names {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if state.bulk.is_some() {
-                    "Key/Value Edit"
-                } else {
-                    "Bulk Edit"
-                };
-                let shown = Button::new(label).kind(ButtonKind::Ghost).show(ui);
-                name(ui, &shown, format!("{label} ({what}s)"));
-                if shown.clicked() {
-                    state.bulk = match state.bulk {
-                        Some(_) => None,
-                        None => Some(to_bulk(rows)),
-                    };
-                    state.selected.clear();
-                    state.active = false;
-                }
-            });
-        });
-    }
-    if let Some(text) = &mut state.bulk {
-        let response = ui.add(
-            egui::TextEdit::multiline(text)
-                .id(egui::Id::new(("http-kv-bulk", id.0, id.1)))
-                .code_editor()
-                .desired_rows(rows.len().clamp(4, 14))
-                .desired_width(f32::INFINITY)
-                .hint_text("name:value, a line each; //name:value is disabled"),
-        );
-        name(ui, &response, format!("{what}s as text"));
-        if response.changed() {
-            let parsed = keep_metadata(from_bulk(text), rows);
-            if parsed != *rows {
-                *rows = parsed;
-                changed = true;
-            }
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
-        return changed;
-    }
+    let addable = add.is_some();
 
     // Which cell has the keyboard.
     let focused = ui.ctx().memory(|m| m.focused());
     let editing = focused.and_then(|f| {
-        (0..=rows.len()).find_map(|i| {
-            let (n, v) = ids(i);
-            (f == n).then_some((i, 0)).or((f == v).then_some((i, 1)))
-        })
+        (0..=rows.len()).find_map(|i| ids(i).iter().position(|c| *c == f).map(|k| (i, k)))
     });
     let mut focus_next: Option<egui::Id> = None;
     let mut select_after: Option<std::ops::Range<usize>> = None;
@@ -264,36 +283,28 @@ pub(crate) fn table(
         })
     });
     let ours = editing.is_some() || state.active;
-    if let Some(text) = rows_paste.filter(|_| ours) {
+    if let (Some(text), Some(paste)) = (rows_paste.filter(|_| ours), spec.paste) {
         ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
-        let pasted = from_paste(&text);
-        if !pasted.is_empty() {
-            let range = paste_into(
-                rows,
-                pasted,
-                &state.selected,
-                editing.map(|(r, _)| r),
-                fixed_names,
-            );
-            changed = true;
-            if !range.is_empty() {
-                select_after = Some(range);
-                focus_next = Some(egui::Id::NULL);
-            }
+        let before = rows.len();
+        let range = paste(rows, &text, &state.selected, editing.map(|(r, _)| r));
+        changed = true;
+        if !range.is_empty() || rows.len() != before {
+            select_after = Some(range);
+            focus_next = Some(egui::Id::NULL);
         }
     }
     if let Some((row, column)) = editing {
         // Ctrl+C in a cell with nothing selected copies the whole cell.
         let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)));
         if copy {
-            let (n, v) = ids(row);
-            let cell = if column == 0 { n } else { v };
+            let cell = ids(row)[column];
             let empty = egui::TextEdit::load_state(ui.ctx(), cell)
                 .and_then(|s| s.cursor.char_range())
                 .is_none_or(|r| r.is_empty());
-            if let (true, Some(r)) = (empty, rows.get(row)) {
-                let text = if column == 0 { &r.name } else { &r.value };
-                ui.ctx().copy_text(text.clone());
+            if let Some(text) = rows.get(row).and_then(|r| (spec.cell)(r, column)) {
+                if empty {
+                    ui.ctx().copy_text(text);
+                }
             }
         }
         // ↑↓ go to the same column of the row above or below.
@@ -303,10 +314,10 @@ pub(crate) fn table(
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
             )
         });
-        let last = if fixed_names {
-            rows.len().saturating_sub(1)
-        } else {
+        let last = if addable {
             rows.len()
+        } else {
+            rows.len().saturating_sub(1)
         };
         let target = if up {
             row.checked_sub(1)
@@ -316,8 +327,8 @@ pub(crate) fn table(
             None
         };
         if let Some(target) = target {
-            let (n, v) = ids(target);
-            focus_next = Some(if column == 0 && !fixed_names { n } else { v });
+            let cells = ids(target);
+            focus_next = cells.get(column).or(cells.last()).copied();
         }
         state.active = false;
     } else if state.active {
@@ -325,10 +336,13 @@ pub(crate) fn table(
         for event in events {
             match event {
                 Event::Copy | Event::Cut if !state.selected.is_empty() => {
-                    let picked: Vec<&KeyValue> =
-                        state.selected.iter().filter_map(|i| rows.get(*i)).collect();
-                    ui.ctx().copy_text(to_tsv(&picked));
-                    if matches!(event, Event::Cut) && !fixed_names {
+                    let picked: Vec<String> = state
+                        .selected
+                        .iter()
+                        .filter_map(|i| rows.get(*i).map(spec.tsv))
+                        .collect();
+                    ui.ctx().copy_text(picked.join("\n"));
+                    if matches!(event, Event::Cut) && spec.removable {
                         for i in state.selected.iter().rev() {
                             rows.remove(*i);
                         }
@@ -367,15 +381,15 @@ pub(crate) fn table(
                             let on = !state
                                 .selected
                                 .iter()
-                                .all(|i| rows.get(*i).is_some_and(|r| r.enabled));
+                                .all(|i| rows.get(*i).is_some_and(spec.enabled));
                             for i in &state.selected {
                                 if let Some(r) = rows.get_mut(*i) {
-                                    r.enabled = on;
+                                    (spec.set_enabled)(r, on);
                                     changed = true;
                                 }
                             }
                         }
-                        Key::Delete | Key::Backspace if !fixed_names => {
+                        Key::Delete | Key::Backspace if spec.removable => {
                             for i in state.selected.iter().rev() {
                                 rows.remove(*i);
                             }
@@ -384,8 +398,7 @@ pub(crate) fn table(
                         }
                         Key::Enter => {
                             if let Some(first) = state.selected.iter().next() {
-                                let (n, v) = ids(*first);
-                                focus_next = Some(if fixed_names { v } else { n });
+                                focus_next = ids(*first).first().copied();
                             }
                         }
                         Key::Escape => {
@@ -406,15 +419,13 @@ pub(crate) fn table(
     // The rows.
     let p = crate::design::current(ui.ctx()).palette;
     let metrics = crate::design::current(ui.ctx()).metrics;
-    let mut columns = Columns::new(ui, 320.0, 0.0, usize::from(!fixed_names));
-    columns.value = (columns.value - GUTTER - space::S3).max(80.0);
     let mut remove = None;
     let mut clicked_row: Option<(usize, Modifiers)> = None;
     let table = ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S3;
             ui.allocate_exact_size(egui::vec2(GUTTER, 18.0), egui::Sense::hover());
-            columns.header(ui, "Name", "", "Value");
+            header(ui);
         });
         for (i, row) in rows.iter_mut().enumerate() {
             let background = ui.painter().add(egui::Shape::Noop);
@@ -435,40 +446,14 @@ pub(crate) fn table(
                 if response.clicked() {
                     clicked_row = Some((i, ui.input(|i| i.modifiers)));
                 }
-                changed |= tick(ui, &mut row.enabled, &format!("Enable {what} {}", i + 1));
-                if fixed_names {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(columns.name, metrics.control),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().text(
-                        rect.left_center() + egui::vec2(space::S4, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        &row.name,
-                        egui::FontId::monospace(typography::BODY),
-                        p.text_primary,
-                    );
-                } else {
-                    let response = TextInput::new(&mut row.name)
-                        .label(format!("{what} {} name", i + 1))
-                        .hint("Name")
-                        .id(ids(i).0)
-                        .width(columns.name)
-                        .show(ui);
-                    changed |= response.changed();
+                let mut on = (spec.enabled)(row);
+                if tick(ui, &mut on, &format!("Enable {what} {}", i + 1)) {
+                    (spec.set_enabled)(row, on);
+                    changed = true;
                 }
-                let response = TextInput::new(&mut row.value)
-                    .label(format!("{what} {} value", i + 1))
-                    .hint("Value")
-                    .id(ids(i).1)
-                    .width(columns.value)
-                    .show(ui);
-                changed |= response.changed();
-                if !fixed_names
-                    && IconButton::new(IconId::Trash, format!("Remove {what} {}", i + 1))
-                        .show(ui)
-                        .clicked()
-                {
+                let drawn = draw(ui, i, row);
+                changed |= drawn.changed;
+                if drawn.remove {
                     remove = Some(i);
                 }
             });
@@ -489,27 +474,13 @@ pub(crate) fn table(
                 );
             }
         }
-        if !fixed_names {
+        if let Some(add) = add.as_mut() {
             // The empty row: typing in it adds one.
-            let mut new_name = String::new();
-            let mut new_value = String::new();
             Columns::row(ui, |ui| {
                 ui.allocate_exact_size(egui::vec2(GUTTER, metrics.control), egui::Sense::hover());
                 Columns::blank_check(ui);
-                let n = TextInput::new(&mut new_name)
-                    .label(format!("New {what} name"))
-                    .hint(format!("Add {what}"))
-                    .id(ids(rows.len()).0)
-                    .width(columns.name)
-                    .show(ui);
-                let v = TextInput::new(&mut new_value)
-                    .label(format!("New {what} value"))
-                    .hint("Value")
-                    .id(ids(rows.len()).1)
-                    .width(columns.value)
-                    .show(ui);
-                if n.changed() || v.changed() {
-                    rows.push(KeyValue::new(new_name.clone(), new_value.clone()));
+                if let Some(row) = add(ui) {
+                    rows.push(row);
                     changed = true;
                     // The row keeps the keyboard: its fields have these ids.
                 }
@@ -563,6 +534,665 @@ pub(crate) fn table(
         ui.ctx().request_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+    changed
+}
+
+/// The key/value table (headers, parameters, form fields, variables):
+/// Bulk Edit (Bruno's, for all but fixed names) over the grid. Returns
+/// whether a row changed.
+pub(crate) fn table(
+    ui: &mut egui::Ui,
+    id: (u64, &str),
+    rows: &mut Vec<KeyValue>,
+    what: &str,
+    fixed_names: bool,
+) -> bool {
+    let state_id = egui::Id::new(("http-kv-grid", id.0, id.1));
+    let mut state: State = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or_default();
+    let mut changed = false;
+
+    // Bulk Edit: the rows as text.
+    if !fixed_names {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if state.bulk.is_some() {
+                    "Key/Value Edit"
+                } else {
+                    "Bulk Edit"
+                };
+                let shown = Button::new(label).kind(ButtonKind::Ghost).show(ui);
+                name(ui, &shown, format!("{label} ({what}s)"));
+                if shown.clicked() {
+                    state.bulk = match state.bulk {
+                        Some(_) => None,
+                        None => Some(to_bulk(rows)),
+                    };
+                    state.selected.clear();
+                    state.active = false;
+                }
+            });
+        });
+    }
+    if let Some(text) = &mut state.bulk {
+        let response = ui.add(
+            egui::TextEdit::multiline(text)
+                .id(egui::Id::new(("http-kv-bulk", id.0, id.1)))
+                .code_editor()
+                .desired_rows(rows.len().clamp(4, 14))
+                .desired_width(f32::INFINITY)
+                .hint_text("name:value, a line each; //name:value is disabled"),
+        );
+        name(ui, &response, format!("{what}s as text"));
+        if response.changed() {
+            let parsed = keep_metadata(from_bulk(text), rows);
+            if parsed != *rows {
+                *rows = parsed;
+                changed = true;
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+        return changed;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
+
+    let row_ids = |i| super::request_view::row_ids(("http-kv", id.0, id.1), i);
+    let ids = move |i| {
+        let (n, v) = row_ids(i);
+        if fixed_names {
+            vec![v]
+        } else {
+            vec![n, v]
+        }
+    };
+    let paste = move |rows: &mut Vec<KeyValue>,
+                      text: &str,
+                      selected: &BTreeSet<usize>,
+                      editing: Option<usize>| {
+        paste_into(rows, from_paste(text), selected, editing, fixed_names)
+    };
+    let spec = Spec {
+        what,
+        ids: &ids,
+        enabled: |r: &KeyValue| r.enabled,
+        set_enabled: |r: &mut KeyValue, on| r.enabled = on,
+        cell: if fixed_names {
+            |r: &KeyValue, _| Some(r.value.clone())
+        } else {
+            |r: &KeyValue, k| {
+                Some(if k == 0 {
+                    r.name.clone()
+                } else {
+                    r.value.clone()
+                })
+            }
+        },
+        tsv: |r: &KeyValue| to_tsv(&[r]),
+        paste: Some(&paste),
+        removable: !fixed_names,
+    };
+    let mut columns = Columns::new(ui, 320.0, 0.0, usize::from(!fixed_names));
+    columns.value = (columns.value - GUTTER - space::S3).max(80.0);
+    let p = crate::design::current(ui.ctx()).palette;
+    let metrics = crate::design::current(ui.ctx()).metrics;
+    let mut header = |ui: &mut egui::Ui| columns.header(ui, "Name", "", "Value");
+    let mut draw = |ui: &mut egui::Ui, i: usize, row: &mut KeyValue| {
+        let mut drawn = Drawn::default();
+        let (n, v) = row_ids(i);
+        if fixed_names {
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(columns.name, metrics.control),
+                egui::Sense::hover(),
+            );
+            ui.painter().text(
+                rect.left_center() + egui::vec2(space::S4, 0.0),
+                egui::Align2::LEFT_CENTER,
+                &row.name,
+                egui::FontId::monospace(typography::BODY),
+                p.text_primary,
+            );
+        } else {
+            drawn.changed |= TextInput::new(&mut row.name)
+                .label(format!("{what} {} name", i + 1))
+                .hint("Name")
+                .id(n)
+                .width(columns.name)
+                .show(ui)
+                .changed();
+        }
+        drawn.changed |= TextInput::new(&mut row.value)
+            .label(format!("{what} {} value", i + 1))
+            .hint("Value")
+            .id(v)
+            .width(columns.value)
+            .show(ui)
+            .changed();
+        drawn.remove = !fixed_names
+            && IconButton::new(IconId::Trash, format!("Remove {what} {}", i + 1))
+                .show(ui)
+                .clicked();
+        drawn
+    };
+    let count = rows.len();
+    let mut add = |ui: &mut egui::Ui| {
+        let (n, v) = row_ids(count);
+        let mut new_name = String::new();
+        let mut new_value = String::new();
+        let a = TextInput::new(&mut new_name)
+            .label(format!("New {what} name"))
+            .hint(format!("Add {what}"))
+            .id(n)
+            .width(columns.name)
+            .show(ui);
+        let b = TextInput::new(&mut new_value)
+            .label(format!("New {what} value"))
+            .hint("Value")
+            .id(v)
+            .width(columns.value)
+            .show(ui);
+        (a.changed() || b.changed()).then(|| KeyValue::new(new_name, new_value))
+    };
+    changed |= grid(
+        ui,
+        state_id,
+        rows,
+        &spec,
+        &mut header,
+        &mut draw,
+        if fixed_names { None } else { Some(&mut add) },
+    );
+    changed
+}
+
+/// The cells of a pasted line: TSV, or `name: value` (with `//` or `~`
+/// before a disabled one), or `name=value`; a line with none is a name.
+/// A `Name\t…` heading is no row. `None`: an empty line.
+fn line_cells(line: &str, first: bool) -> Option<(Vec<String>, bool)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.trim().is_empty() {
+        return None;
+    }
+    if line.contains('\t') {
+        let cells: Vec<String> = line.split('\t').map(|c| c.trim().to_string()).collect();
+        let is = |k: usize, words: &[&str]| {
+            cells
+                .get(k)
+                .is_some_and(|c| words.iter().any(|w| c.eq_ignore_ascii_case(w)))
+        };
+        let heading =
+            is(0, &["name", "expression", "variable"]) && is(1, &["value", "operator", "type"]);
+        if first && heading {
+            return None;
+        }
+        return Some((cells, true));
+    }
+    let trimmed = line.trim_start();
+    let (enabled, clean) = match trimmed
+        .strip_prefix("//")
+        .or_else(|| trimmed.strip_prefix('~'))
+    {
+        Some(rest) => (false, rest.trim_start()),
+        None => (true, trimmed),
+    };
+    let cells = if let Some((name, value)) = clean.split_once(':') {
+        vec![name.trim().to_string(), value.trim().to_string()]
+    } else if let Some((name, value)) = clean.split_once('=') {
+        vec![name.trim().to_string(), value.trim().to_string()]
+    } else {
+        vec![clean.trim().to_string(), String::new()]
+    };
+    Some((cells, enabled))
+}
+
+/// The rows of a pasted text, as cells.
+fn pasted_cells(text: &str) -> Vec<(Vec<String>, bool)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, line)| line_cells(line, i == 0))
+        .collect()
+}
+
+fn is_yes(cell: Option<&String>) -> bool {
+    cell.is_some_and(|c| {
+        ["secret", "true", "yes", "1", "x"]
+            .iter()
+            .any(|y| c.eq_ignore_ascii_case(y))
+    })
+}
+
+// -- Environment variables ---------------------------------------------------
+
+/// Variables pasted into an environment: TSV (name, value, `secret`) or
+/// `name: value` lines; a variable pasted over a secret of the same name
+/// stays secret.
+pub(crate) fn env_vars_from_paste(text: &str, original: &[EnvVar]) -> Vec<EnvVar> {
+    pasted_cells(text)
+        .into_iter()
+        .map(|(cells, enabled)| {
+            let name = cells.first().cloned().unwrap_or_default();
+            let mut var = original
+                .iter()
+                .find(|v| v.name == name)
+                .cloned()
+                .unwrap_or_else(|| EnvVar::new(name.clone(), ""));
+            var.value = cells.get(1).cloned().unwrap_or_default();
+            var.enabled = enabled;
+            if cells.len() > 2 {
+                var.secret = is_yes(cells.get(2));
+            }
+            var
+        })
+        .collect()
+}
+
+/// A variable as Ctrl+C copies it: name, value (empty for a secret: it
+/// stays on this machine) and `secret`.
+pub(crate) fn env_var_tsv(v: &EnvVar) -> String {
+    if v.secret {
+        format!("{}\t\tsecret", v.name)
+    } else {
+        format!("{}\t{}", v.name, v.value)
+    }
+}
+
+/// The environment's variables (name, value, secret) as a grid. Returns
+/// whether a row changed.
+pub(crate) fn env_table(ui: &mut egui::Ui, vars: &mut Vec<EnvVar>) -> bool {
+    let row_ids = |i| super::request_view::row_ids("http-env", i);
+    let ids = |i| {
+        let (n, v) = row_ids(i);
+        vec![n, v]
+    };
+    let paste =
+        |rows: &mut Vec<EnvVar>, text: &str, selected: &BTreeSet<usize>, editing: Option<usize>| {
+            let pasted = env_vars_from_paste(text, rows);
+            place(rows, pasted, selected, editing, |v| {
+                v.name.trim().is_empty() && v.value.is_empty()
+            })
+        };
+    let spec = Spec {
+        what: "variable",
+        ids: &ids,
+        enabled: |v: &EnvVar| v.enabled,
+        set_enabled: |v: &mut EnvVar, on| v.enabled = on,
+        cell: |v: &EnvVar, k| match k {
+            0 => Some(v.name.clone()),
+            _ if v.secret => None,
+            _ => Some(v.value.clone()),
+        },
+        tsv: env_var_tsv,
+        paste: Some(&paste),
+        removable: true,
+    };
+    let mut columns = Columns::new(ui, 220.0, 0.0, 2);
+    columns.value = (columns.value - GUTTER - space::S3).max(80.0);
+    let mut header = |ui: &mut egui::Ui| columns.header(ui, "Variable", "", "Value");
+    let mut draw = |ui: &mut egui::Ui, i: usize, var: &mut EnvVar| {
+        let mut drawn = Drawn::default();
+        let (n, v) = row_ids(i);
+        drawn.changed |= TextInput::new(&mut var.name)
+            .label(format!("Variable {} name", i + 1))
+            .hint("Name")
+            .id(n)
+            .width(columns.name)
+            .show(ui)
+            .changed();
+        drawn.changed |= TextInput::new(&mut var.value)
+            .label(format!("Variable {} value", i + 1))
+            .hint(if var.secret {
+                "Secret value (this machine only)"
+            } else {
+                "Value"
+            })
+            .password(var.secret)
+            .id(v)
+            .width(columns.value)
+            .show(ui)
+            .changed();
+        let secret = IconButton::new(IconId::Key, "Secret: the value stays on this machine")
+            .selected(var.secret)
+            .show(ui);
+        name(ui, &secret, format!("Variable {} secret", i + 1));
+        if secret.clicked() {
+            var.secret = !var.secret;
+            drawn.changed = true;
+        }
+        drawn.remove = IconButton::new(IconId::Trash, format!("Remove variable {}", i + 1))
+            .show(ui)
+            .clicked();
+        drawn
+    };
+    let count = vars.len();
+    let mut add = |ui: &mut egui::Ui| {
+        let (n, v) = row_ids(count);
+        let mut new_name = String::new();
+        let mut new_value = String::new();
+        let a = TextInput::new(&mut new_name)
+            .label("New variable name")
+            .hint("Add variable")
+            .id(n)
+            .width(columns.name)
+            .show(ui);
+        let b = TextInput::new(&mut new_value)
+            .label("New variable value")
+            .hint("Value")
+            .id(v)
+            .width(columns.value)
+            .show(ui);
+        (a.changed() || b.changed()).then(|| EnvVar::new(new_name, new_value))
+    };
+    grid(
+        ui,
+        egui::Id::new("http-env-grid"),
+        vars,
+        &spec,
+        &mut header,
+        &mut draw,
+        Some(&mut add),
+    )
+}
+
+// -- Assertions ---------------------------------------------------------------
+
+/// Assertions pasted: TSV (expression, operator, value — or expression and
+/// `eq 200`), or the lines of a `.bru` `assert` block (`res.status: eq
+/// 200`, `~` before a disabled one).
+pub(crate) fn assertions_from_paste(text: &str, original: &[Assertion]) -> Vec<Assertion> {
+    pasted_cells(text)
+        .into_iter()
+        .map(|(cells, enabled)| {
+            let expression = cells.first().cloned().unwrap_or_default();
+            let value = match cells.len() {
+                0 | 1 => String::new(),
+                2 => cells[1].clone(),
+                _ => Assertion::compose(&cells[1], Some(&cells[2]))
+                    .trim_end()
+                    .to_string(),
+            };
+            let mut a = original
+                .iter()
+                .find(|a| a.expression == expression)
+                .cloned()
+                .unwrap_or_default();
+            a.expression = expression;
+            a.value = value;
+            a.enabled = enabled;
+            a
+        })
+        .collect()
+}
+
+/// An assertion as Ctrl+C copies it: expression, operator, value.
+pub(crate) fn assertion_tsv(a: &Assertion) -> String {
+    let (op, value) = a.operator();
+    format!("{}\t{op}\t{}", a.expression, value.unwrap_or_default())
+}
+
+/// The request's assertions (expression, operator, value) as a grid.
+/// Returns whether a row changed.
+pub(crate) fn assertion_table(ui: &mut egui::Ui, id: u64, list: &mut Vec<Assertion>) -> bool {
+    let row_ids = |i| super::request_view::row_ids(("http-assert", id), i);
+    let ids = |i| {
+        let (n, v) = row_ids(i);
+        vec![n, v]
+    };
+    let paste = |rows: &mut Vec<Assertion>,
+                 text: &str,
+                 selected: &BTreeSet<usize>,
+                 editing: Option<usize>| {
+        let pasted = assertions_from_paste(text, rows);
+        place(rows, pasted, selected, editing, |a| {
+            a.expression.trim().is_empty()
+        })
+    };
+    let spec = Spec {
+        what: "assertion",
+        ids: &ids,
+        enabled: |a: &Assertion| a.enabled,
+        set_enabled: |a: &mut Assertion, on| a.enabled = on,
+        cell: |a: &Assertion, k| {
+            Some(if k == 0 {
+                a.expression.clone()
+            } else {
+                a.operator().1.unwrap_or_default().to_string()
+            })
+        },
+        tsv: assertion_tsv,
+        paste: Some(&paste),
+        removable: true,
+    };
+    let mut columns = Columns::new(ui, 340.0, 130.0, 1);
+    columns.value = (columns.value - GUTTER - space::S3).max(80.0);
+    let mut header = |ui: &mut egui::Ui| columns.header(ui, "Expression", "Operator", "Value");
+    let mut draw = |ui: &mut egui::Ui, i: usize, a: &mut Assertion| {
+        let mut drawn = Drawn::default();
+        let (n, v) = row_ids(i);
+        drawn.changed |= TextInput::new(&mut a.expression)
+            .label(format!("Assertion {} expression", i + 1))
+            .hint("res.status")
+            .id(n)
+            .width(columns.name)
+            .show(ui)
+            .changed();
+        let (op, mut value) = {
+            let (op, value) = a.operator();
+            (op.to_string(), value.unwrap_or_default().to_string())
+        };
+        let mut index = ASSERT_OPERATORS.iter().position(|o| *o == op).unwrap_or(0);
+        let response = Select::new(("http-assert-op", id, i), &mut index, &ASSERT_OPERATORS)
+            .width(columns.middle)
+            .show(ui);
+        name(ui, &response, format!("Assertion {} operator", i + 1));
+        let mut edited = response.changed();
+        let operator = ASSERT_OPERATORS[index];
+        if UNARY_ASSERT_OPERATORS.contains(&operator) {
+            let height = crate::design::current(ui.ctx()).metrics.control;
+            ui.allocate_exact_size(egui::vec2(columns.value, height), egui::Sense::hover());
+        } else {
+            edited |= TextInput::new(&mut value)
+                .label(format!("Assertion {} value", i + 1))
+                .hint("200")
+                .id(v)
+                .width(columns.value)
+                .show(ui)
+                .changed();
+        }
+        if edited {
+            a.value = Assertion::compose(operator, Some(&value))
+                .trim_end()
+                .to_string();
+            drawn.changed = true;
+        }
+        drawn.remove = IconButton::new(IconId::Trash, format!("Remove assertion {}", i + 1))
+            .show(ui)
+            .clicked();
+        drawn
+    };
+    let mut changed = false;
+    if !list.is_empty() {
+        changed |= grid(
+            ui,
+            egui::Id::new(("http-assert-grid", id)),
+            list,
+            &spec,
+            &mut header,
+            &mut draw,
+            None,
+        );
+    }
+    changed
+}
+
+// -- Multipart form -----------------------------------------------------------
+
+/// Fields pasted: TSV (name, `text` or `file`, value — a file's paths
+/// with `|` between them), or `name: value` lines (`@file(path)` is a
+/// file, as `.bru` writes it).
+pub(crate) fn multipart_from_paste(text: &str, original: &[MultipartField]) -> Vec<MultipartField> {
+    pasted_cells(text)
+        .into_iter()
+        .map(|(cells, enabled)| {
+            let name = cells.first().cloned().unwrap_or_default();
+            let (is_file, value) = match cells.len() {
+                0 | 1 => (false, String::new()),
+                2 => match cells[1]
+                    .strip_prefix("@file(")
+                    .and_then(|v| v.strip_suffix(')'))
+                {
+                    Some(paths) => (true, paths.to_string()),
+                    None => (false, cells[1].clone()),
+                },
+                _ => (cells[1].eq_ignore_ascii_case("file"), cells[2].clone()),
+            };
+            let mut f = original
+                .iter()
+                .find(|f| f.name == name)
+                .cloned()
+                .unwrap_or_default();
+            f.name = name;
+            f.enabled = enabled;
+            f.is_file = is_file;
+            if is_file {
+                f.files = value
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                f.value = String::new();
+            } else {
+                f.value = value;
+                f.files = Vec::new();
+            }
+            f
+        })
+        .collect()
+}
+
+/// A field as Ctrl+C copies it: name, `text` or `file`, value.
+pub(crate) fn multipart_tsv(f: &MultipartField) -> String {
+    if f.is_file {
+        format!("{}\tfile\t{}", f.name, f.files.join("|"))
+    } else {
+        format!("{}\ttext\t{}", f.name, f.value)
+    }
+}
+
+/// The multipart form's fields (name, text or file, value) as a grid,
+/// and the buttons that add one. Returns whether a row changed.
+pub(crate) fn multipart_table(
+    ui: &mut egui::Ui,
+    id: u64,
+    fields: &mut Vec<MultipartField>,
+) -> bool {
+    let row_ids = |i| super::request_view::row_ids(("http-mp", id), i);
+    let ids = |i| {
+        let (n, v) = row_ids(i);
+        vec![n, v]
+    };
+    let paste = |rows: &mut Vec<MultipartField>,
+                 text: &str,
+                 selected: &BTreeSet<usize>,
+                 editing: Option<usize>| {
+        let pasted = multipart_from_paste(text, rows);
+        place(rows, pasted, selected, editing, |f| {
+            f.name.trim().is_empty() && f.value.is_empty() && f.files.is_empty()
+        })
+    };
+    let spec = Spec {
+        what: "field",
+        ids: &ids,
+        enabled: |f: &MultipartField| f.enabled,
+        set_enabled: |f: &mut MultipartField, on| f.enabled = on,
+        cell: |f: &MultipartField, k| {
+            Some(match k {
+                0 => f.name.clone(),
+                _ if f.is_file => f.files.join("|"),
+                _ => f.value.clone(),
+            })
+        },
+        tsv: multipart_tsv,
+        paste: Some(&paste),
+        removable: true,
+    };
+    let mut columns = Columns::new(ui, 260.0, 80.0, 1);
+    columns.value = (columns.value - GUTTER - space::S3).max(80.0);
+    let mut header = |ui: &mut egui::Ui| columns.header(ui, "Name", "Type", "Value");
+    let mut draw = |ui: &mut egui::Ui, i: usize, field: &mut MultipartField| {
+        let mut drawn = Drawn::default();
+        let (n, v) = row_ids(i);
+        drawn.changed |= TextInput::new(&mut field.name)
+            .label(format!("Field {} name", i + 1))
+            .hint("Name")
+            .id(n)
+            .width(columns.name)
+            .show(ui)
+            .changed();
+        let mut kind = usize::from(field.is_file);
+        let response = Select::new(("http-mp-kind", id, i), &mut kind, &["Text", "File"])
+            .width(columns.middle)
+            .show(ui);
+        name(ui, &response, format!("Field {} type", i + 1));
+        if response.changed() {
+            field.is_file = kind == 1;
+            drawn.changed = true;
+        }
+        if field.is_file {
+            let mut path = field.files.join("|");
+            if TextInput::new(&mut path)
+                .label(format!("Field {} file", i + 1))
+                .hint("Path, absolute or from the collection (| between several)")
+                .id(v)
+                .width(columns.value)
+                .show(ui)
+                .changed()
+            {
+                field.files = path.split('|').map(str::to_string).collect();
+                drawn.changed = true;
+            }
+        } else {
+            drawn.changed |= TextInput::new(&mut field.value)
+                .label(format!("Field {} value", i + 1))
+                .hint("Value")
+                .id(v)
+                .width(columns.value)
+                .show(ui)
+                .changed();
+        }
+        drawn.remove = IconButton::new(IconId::Trash, format!("Remove field {}", i + 1))
+            .show(ui)
+            .clicked();
+        drawn
+    };
+    let mut changed = false;
+    if !fields.is_empty() {
+        changed |= grid(
+            ui,
+            egui::Id::new(("http-mp-grid", id)),
+            fields,
+            &spec,
+            &mut header,
+            &mut draw,
+            None,
+        );
+    }
+    ui.add_space(space::S2);
+    ui.horizontal(|ui| {
+        for (label, is_file) in [("Add Text Field", false), ("Add File Field", true)] {
+            if Button::new(label)
+                .icon(IconId::Plus)
+                .kind(ButtonKind::Ghost)
+                .show(ui)
+                .clicked()
+            {
+                fields.push(MultipartField {
+                    enabled: true,
+                    is_file,
+                    ..MultipartField::default()
+                });
+                changed = true;
+            }
+        }
+    });
     changed
 }
 
@@ -665,5 +1295,84 @@ mod tests {
             to_tsv(&[&row("a", "1", true), &row("b", "", false)]),
             "a\t1\nb\t"
         );
+    }
+
+    #[test]
+    fn rows_with_more_columns_pasted_and_copied() {
+        // Variables: a heading is no row; a value pasted over a secret
+        // keeps it secret; a third column says so.
+        let secret = EnvVar {
+            secret: true,
+            annotations: vec!["@x".into()],
+            ..EnvVar::new("token", "old")
+        };
+        let vars = env_vars_from_paste(
+            "Variable\tValue\ntoken\tnew\nhost\tlocal\tsecret\n//off: 1",
+            std::slice::from_ref(&secret),
+        );
+        let seen: Vec<(&str, &str, bool, bool)> = vars
+            .iter()
+            .map(|v| (v.name.as_str(), v.value.as_str(), v.secret, v.enabled))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("token", "new", true, true),
+                ("host", "local", true, true),
+                ("off", "1", false, false)
+            ]
+        );
+        assert_eq!(vars[0].annotations, ["@x"]);
+        assert_eq!(env_var_tsv(&vars[0]), "token\t\tsecret");
+        assert_eq!(env_var_tsv(&vars[2]), "off\t1");
+
+        // Assertions: TSV of three or two columns, `.bru` lines.
+        let list = assertions_from_paste(
+            "res.status\teq\t200\nres.body\tisJson\t\nres.body.id\tneq 0\n~res.headers.x: isDefined",
+            &[],
+        );
+        let seen: Vec<(&str, &str, bool)> = list
+            .iter()
+            .map(|a| (a.expression.as_str(), a.value.as_str(), a.enabled))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("res.status", "eq 200", true),
+                ("res.body", "isJson", true),
+                ("res.body.id", "neq 0", true),
+                ("res.headers.x", "isDefined", false)
+            ]
+        );
+        assert_eq!(assertion_tsv(&list[0]), "res.status\teq\t200");
+
+        // Multipart: text and file in TSV, `@file(…)` as `.bru` writes it.
+        let fields = multipart_from_paste("a\ttext\t1\nb\tfile\tx.png|y.png\nc: @file(z.txt)", &[]);
+        let seen: Vec<(&str, bool, &str, Vec<String>)> = fields
+            .iter()
+            .map(|f| {
+                (
+                    f.name.as_str(),
+                    f.is_file,
+                    f.value.as_str(),
+                    f.files.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", false, "1", vec![]),
+                ("b", true, "", vec!["x.png".into(), "y.png".into()]),
+                ("c", true, "", vec!["z.txt".into()])
+            ]
+        );
+        assert_eq!(multipart_tsv(&fields[1]), "b\tfile\tx.png|y.png");
+        // Placed as the key/value rows are.
+        let mut rows = vec![1, 0, 3];
+        let range = place(&mut rows, vec![7, 8], &BTreeSet::new(), Some(1), |r| {
+            *r == 0
+        });
+        assert_eq!((rows, range), (vec![1, 7, 8, 3], 1..3));
     }
 }
