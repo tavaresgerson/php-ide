@@ -1298,7 +1298,10 @@ impl PhpIdeApp {
                     self.request_close_tab(index);
                 }
             }
-            GuardedClose::Others(keep) => self.request_close_others(keep),
+            GuardedClose::Others(keep) => match crate::close::index_of(&self.ws, keep) {
+                Some(index) => self.request_close_others(index),
+                None => self.request_close_all(true),
+            },
             GuardedClose::All { keep_pinned } => self.request_close_all(keep_pinned),
             GuardedClose::Home => self.request_close_project(ctx),
             GuardedClose::Project(root) => self.request_load_project(root, ctx),

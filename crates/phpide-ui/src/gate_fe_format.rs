@@ -327,6 +327,89 @@ fn gate_save_actions_run_before_runs_git_and_on_close() {
     assert!(disk(&a).starts_with("k l\n") && disk(&b).starts_with("k l\n"));
 }
 
+/// The close waits for slow actions on save; a tab closed meanwhile moves
+/// the others: the tab asked for closes, not the one now at its place
+/// (Close Tab and Close Others).
+#[test]
+fn gate_closing_after_slow_save_actions_closes_the_right_tab() {
+    let (_dir, root) = project(&[
+        ("a.ts", "let a = 1;\n"),
+        ("b.ts", "let b = 1;\n"),
+        ("c.ts", "let c = 1;\n"),
+    ]);
+    let (a, b, c) = (root.join("a.ts"), root.join("b.ts"), root.join("c.ts"));
+    let mut app = open_with(
+        &root,
+        vec![a.clone(), b.clone(), c.clone()],
+        &[(
+            FeKind::TypeScript,
+            Fake {
+                delay: Duration::from_millis(1500),
+                ..formatter()
+            },
+        )],
+        Formatter::Language,
+    );
+    app.settings.js_save_reformat = true;
+    let ctx = eframe::egui::Context::default();
+    let open = |app: &crate::PhpIdeApp| -> Vec<PathBuf> {
+        app.ws
+            .buffers
+            .iter()
+            .filter_map(|b| b.path.clone())
+            .collect()
+    };
+    let index = |app: &crate::PhpIdeApp, path: &Path| {
+        app.ws
+            .buffers
+            .iter()
+            .position(|buf| buf.path.as_deref() == Some(path))
+            .unwrap()
+    };
+    assert_eq!(open(&app), [a.clone(), b.clone(), c.clone()]);
+
+    // Close b (modified): saved with the slow formatter; a closes first.
+    let at = index(&app, &b);
+    app.ws.buffers[at].insert(0, "let   x  = 2;\n");
+    app.request_close_tab(at);
+    app.confirm_save_close(&ctx);
+    assert!(app.save_actions.busy(), "the save waits for the formatter");
+    let at = index(&app, &a);
+    app.request_close_tab(at);
+    assert_eq!(open(&app), [b.clone(), c.clone()]);
+    wait("b closed", Duration::from_secs(10), &mut app, |app| {
+        !app.save_actions.busy()
+    });
+    assert_eq!(
+        open(&app),
+        std::slice::from_ref(&c),
+        "b closed, c (now where b was) stays"
+    );
+    assert_eq!(disk(&b), "let x = 2;\nlet b = 1;\n");
+
+    // Close Others keeping c, with a modified; b closes meanwhile.
+    for path in [&a, &b] {
+        app.open_file_tab(path, false);
+    }
+    assert_eq!(open(&app).len(), 3, "{:?}", open(&app));
+    let at = index(&app, &a);
+    app.ws.buffers[at].insert(0, "let   y  = 3;\n");
+    let keep = index(&app, &c);
+    app.request_close_others(keep);
+    app.confirm_save_close(&ctx);
+    assert!(app.save_actions.busy());
+    let at = index(&app, &b);
+    app.request_close_tab(at);
+    wait(
+        "the others closed",
+        Duration::from_secs(10),
+        &mut app,
+        |app| !app.save_actions.busy(),
+    );
+    assert_eq!(open(&app), std::slice::from_ref(&c), "c kept");
+    assert_eq!(disk(&a), "let y = 3;\nlet a = 1;\n");
+}
+
 #[test]
 fn gate_save_actions_timeout_and_cancel_save_as_is() {
     let (_dir, root) = project(&[("a.ts", "let   a = 1;\n")]);

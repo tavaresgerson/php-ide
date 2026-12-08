@@ -123,14 +123,17 @@ type SemanticCache = (
 /// "Dirty buffers precisam de confirmação ao fechar").
 #[derive(Debug, Clone)]
 pub enum PendingClose {
-    /// Fechar a aba `i` (do contexto, Ctrl+F4 ou palette).
-    Tab(usize),
+    /// Close one tab (context menu, Ctrl+F4, palette), named by its
+    /// buffer's id: the files are saved in the background first, and the
+    /// tabs can move meanwhile (another one closed).
+    Tab(u64),
     /// Close every tab (pinned ones too unless `keep_pinned`).
     All { keep_pinned: bool },
     /// Close the project and go back to the Home screen (RF-PRJ-12).
     Home,
-    /// Fechar as outras abas (Close Others).
-    Others(usize),
+    /// Close Others: every tab but the one with this buffer id (pinned
+    /// tabs stay).
+    Others(u64),
     /// Fechar todas as abas e abrir outro projeto (Welcome).
     Project(std::path::PathBuf),
     /// Sair da IDE (janela fechada com buffers sujos).

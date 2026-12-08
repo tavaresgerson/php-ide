@@ -441,9 +441,11 @@ impl PhpIdeApp {
                 return;
             }
         }
-        let dirty = self.ws.buffers.get(i).map(|b| b.dirty).unwrap_or(false);
-        if dirty {
-            self.pending_close = Some(PendingClose::Tab(i));
+        let Some(buffer) = self.ws.buffers.get(i) else {
+            return;
+        };
+        if buffer.dirty {
+            self.pending_close = Some(PendingClose::Tab(buffer.id));
         } else {
             self.ws.close_tab(i);
         }
@@ -451,8 +453,11 @@ impl PhpIdeApp {
 
     /// Close Others: confirma se alguma vítima estiver suja.
     pub fn request_close_others(&mut self, keep: usize) {
+        let Some(keep_id) = self.ws.buffers.get(keep).map(|b| b.id) else {
+            return;
+        };
         let closing = self.tab_paths(|index| index != keep);
-        if self.guard_transactions(&closing, GuardedClose::Others(keep)) {
+        if self.guard_transactions(&closing, GuardedClose::Others(keep_id)) {
             return;
         }
         let any_dirty = self
@@ -462,7 +467,7 @@ impl PhpIdeApp {
             .enumerate()
             .any(|(i, b)| i != keep && b.dirty);
         if any_dirty {
-            self.pending_close = Some(PendingClose::Others(keep));
+            self.pending_close = Some(PendingClose::Others(keep_id));
         } else {
             self.ws.close_other_tabs(keep);
         }
