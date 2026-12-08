@@ -4,7 +4,10 @@
 //! thread each, with environments, secrets kept on this machine (D18),
 //! OAuth 2 tokens, cookies, cURL/Postman import and Copy as cURL/PHP;
 //! scripts, assertions and tests with each send, and collection and folder
-//! runs in the Run tool window (Phase 20).
+//! runs in the Run tool window (Phase 20). Each collection's session —
+//! cookies, tokens, runtime variables, "Verify TLS", the scripts' limits —
+//! and the global environments are kept between runs of the IDE (L-27,
+//! L-29; the Session and Global Environments dialogs).
 
 pub(crate) mod body_view;
 pub(crate) mod dialogs;
@@ -14,6 +17,7 @@ mod panel;
 pub(crate) mod request_view;
 mod response_view;
 pub(crate) mod run;
+pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod tabs;
 pub(crate) mod transport;
@@ -31,7 +35,6 @@ use std::time::Duration;
 use eframe::egui::{self, Color32};
 use phpide_http::collection::{Collection, Entry, Format};
 use phpide_http::convert::{self, FormPart};
-use phpide_http::cookies::CookieJar;
 use phpide_http::exec::Session;
 use phpide_http::model::{AuthMode, BodyMode, OAuth2};
 use phpide_http::oauth2::{self, Token};
@@ -78,6 +81,10 @@ pub(crate) struct Row {
     pub expanded: Option<bool>,
 }
 
+/// "Get Token" running: the collection, the token's cache key and the
+/// result to come.
+pub(crate) type TokenJob = (PathBuf, String, mpsc::Receiver<Result<Token, String>>);
+
 pub(crate) struct HttpState {
     /// The project searched for collections.
     root: PathBuf,
@@ -106,15 +113,13 @@ pub(crate) struct HttpState {
     pub environments: HashMap<PathBuf, String>,
     /// Values of secret variables (`.phpide/http.local.json`).
     pub secrets: Secrets,
-    /// Cookies of this session, sent back to matching requests.
-    pub cookies: Arc<Mutex<CookieJar>>,
-    /// What requests and runs share while the IDE is open: runtime
-    /// variables, environment values set by scripts, OAuth 2 tokens.
+    /// What requests and runs share, by collection, kept between runs of
+    /// the IDE: the cookie jar, runtime variables, environment values set
+    /// by scripts, OAuth 2 tokens, "Verify TLS", the scripts' limits; and
+    /// the global environments.
     pub session: Arc<Mutex<Session>>,
-    /// "Get Token" running: its cache key and result.
-    pub token_job: Option<(String, mpsc::Receiver<Result<Token, String>>)>,
-    /// Verify TLS certificates (this session).
-    pub verify_tls: bool,
+    /// "Get Token" running: its collection, cache key and result.
+    pub token_job: Option<TokenJob>,
     /// The transport's preferences (`http-client.json` in the IDE's
     /// config folder): HTTP version, proxy, CA, client certificates.
     pub prefs: phpide_http::config::Preferences,
@@ -122,6 +127,9 @@ pub(crate) struct HttpState {
     /// Bodies larger than this go to a temporary file (L-26).
     pub spill_after: usize,
     pub env_dialog: Option<dialogs::EnvDialog>,
+    /// A collection's session data (cookies, tokens, variables, limits).
+    pub session_dialog: Option<session::SessionDialog>,
+    pub globals_dialog: Option<session::GlobalsDialog>,
     pub import_dialog: Option<dialogs::ImportDialog>,
     pub save_dialog: Option<dialogs::SaveDialog>,
     /// Export Documentation of a collection or folder.
@@ -149,14 +157,14 @@ impl HttpState {
             tabs: tabs::RequestTabs::default(),
             environments: HashMap::new(),
             secrets: Secrets::load(root),
-            cookies: Arc::new(Mutex::new(CookieJar::default())),
-            session: Arc::new(Mutex::new(Session::default())),
+            session: Arc::new(Mutex::new(Session::persistent(session_store(root)))),
             token_job: None,
-            verify_tls: true,
             prefs: transport::load_preferences(),
             prefs_dialog: None,
             spill_after: tabs::SPILL_AFTER,
             env_dialog: None,
+            session_dialog: None,
+            globals_dialog: None,
             import_dialog: None,
             save_dialog: None,
             export_dialog: None,
@@ -171,6 +179,22 @@ impl HttpState {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The cookie jar of the collection at `root`.
+    pub(crate) fn jar(&self, root: &Path) -> Arc<Mutex<phpide_http::cookies::CookieJar>> {
+        match self.session.lock() {
+            Ok(mut s) => s.jar(root),
+            Err(e) => e.into_inner().jar(root),
+        }
+    }
+
+    /// "Verify TLS" of the collection at `root`.
+    pub(crate) fn verify_tls(&self, root: &Path) -> bool {
+        self.session
+            .lock()
+            .map(|mut s| s.verify_tls(root))
+            .unwrap_or(true)
     }
 
     /// Looks for the project's collections in a thread (D9). A scan asked
@@ -226,11 +250,11 @@ impl HttpState {
         if self.tabs.poll() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if let Some((key, rx)) = &self.token_job {
+        if let Some((root, key, rx)) = &self.token_job {
             let message = match rx.try_recv() {
                 Ok(Ok(token)) => {
                     if let Ok(mut session) = self.session.lock() {
-                        session.tokens.insert(key.clone(), token);
+                        session.set_token(root, key.clone(), token);
                     }
                     Some("Got a token".to_string())
                 }
@@ -500,6 +524,24 @@ impl HttpState {
     }
 }
 
+/// Where the HTTP Client keeps sessions (L-27): the IDE's state folder, the
+/// project's local secrets file for tokens, and the global environments
+/// in the IDE's configuration folder.
+fn session_store(root: &Path) -> phpide_http::store::Store {
+    let state = crate::app_recovery::state_dir().join("http");
+    #[cfg(test)]
+    let globals = {
+        // Each test project has global environments of its own.
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        root.hash(&mut h);
+        state.join(format!("global-environments-{:016x}.json", h.finish()))
+    };
+    #[cfg(not(test))]
+    let globals = crate::settings::config_dir().join("http-global-environments.json");
+    phpide_http::store::Store::new(&state, root, &globals)
+}
+
 impl HttpState {
     /// Before the project closes (or the IDE exits): requests stop and
     /// edits are saved. Returns the save errors.
@@ -569,9 +611,9 @@ fn setup(app: &PhpIdeApp, index: usize) -> Option<tabs::SendSetup> {
     Some(tabs::SendSetup {
         environment: app.http.environments.get(&collection.root).cloned(),
         secrets: app.http.secrets.clone(),
-        cookies: app.http.cookies.clone(),
+        cookies: app.http.jar(&collection.root),
         session: app.http.session.clone(),
-        verify_tls: app.http.verify_tls,
+        verify_tls: app.http.verify_tls(&collection.root),
         prefs: app.http.prefs.clone(),
         spill_after: app.http.spill_after,
         collection,
@@ -842,12 +884,30 @@ pub(crate) fn open_environments(app: &mut PhpIdeApp, root: &Path) {
     app.http.env_dialog = Some(dialogs::EnvDialog::new(c, current, &app.http.secrets));
 }
 
+/// Opens the Session dialog of the collection at `root`.
+pub(crate) fn open_session(app: &mut PhpIdeApp, root: &Path) {
+    if app.http.collections.iter().any(|c| c.root == root) {
+        app.http.session_dialog = Some(session::SessionDialog::new(root));
+    }
+}
+
+/// Opens the Global Environments dialog.
+pub(crate) fn open_globals(app: &mut PhpIdeApp) {
+    let globals = app
+        .http
+        .session
+        .lock()
+        .map(|s| s.globals.clone())
+        .unwrap_or_default();
+    app.http.globals_dialog = Some(session::GlobalsDialog::new(globals));
+}
+
 /// The OAuth 2 settings a tab's request uses (its own auth), with the
 /// variables in.
 fn oauth_config(
     app: &mut PhpIdeApp,
     index: usize,
-) -> Result<(String, OAuth2, phpide_http::client::Options), String> {
+) -> Result<(PathBuf, String, OAuth2, phpide_http::client::Options), String> {
     let setup = setup(app, index).ok_or("The request is no longer in a collection")?;
     let tab = app
         .http
@@ -875,6 +935,7 @@ fn oauth_config(
                 .and_then(phpide_http::client::HttpVersion::parse);
             let options = tabs::transport(&setup, &vars, version)?;
             Ok((
+                setup.collection.root.clone(),
                 oauth2::cache_key(&setup.collection.root, &cfg),
                 cfg,
                 options,
@@ -890,9 +951,9 @@ pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
         return;
     }
     match oauth_config(app, index) {
-        Ok((key, cfg, options)) => {
+        Ok((root, key, cfg, options)) => {
             let rx = tabs::fetch_token(cfg, options);
-            app.http.token_job = Some((key, rx));
+            app.http.token_job = Some((root, key, rx));
         }
         Err(e) => {
             if let Some(tab) = app.http.tabs.tabs.get_mut(index) {
@@ -903,9 +964,9 @@ pub(crate) fn get_token(app: &mut PhpIdeApp, index: usize) {
 }
 
 pub(crate) fn clear_token(app: &mut PhpIdeApp, index: usize) {
-    if let Ok((key, _, _)) = oauth_config(app, index) {
+    if let Ok((root, key, _, _)) = oauth_config(app, index) {
         if let Ok(mut session) = app.http.session.lock() {
-            session.tokens.remove(&key);
+            session.remove_token(&root, &key);
         }
     }
 }

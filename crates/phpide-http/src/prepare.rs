@@ -28,6 +28,8 @@ pub struct Context {
     pub process_env: HashMap<String, String>,
     /// Set by the IDE between requests (Phase 20's scripts write here).
     pub runtime: Vec<(String, String)>,
+    /// The active global environment (L-29), below everything else.
+    pub global: Option<Environment>,
 }
 
 /// The collection's own settings (`opencollection.yml` or `collection.bru`).
@@ -90,6 +92,7 @@ impl Context {
             environment,
             process_env: crate::vars::collection_env(&collection.root),
             runtime: Vec::new(),
+            global: None,
         }
     }
 
@@ -126,6 +129,23 @@ impl Context {
             Scope::Collection,
             enabled(&self.collection.defaults.vars_req),
         );
+        if let Some(global) = &self.global {
+            vars.push(
+                Scope::Global,
+                global
+                    .vars
+                    .iter()
+                    .filter(|v| v.enabled)
+                    .map(|v| (v.name.clone(), v.value.clone())),
+            );
+            vars.secrets.extend(
+                global
+                    .vars
+                    .iter()
+                    .filter(|v| v.secret)
+                    .map(|v| v.name.clone()),
+            );
+        }
         vars.set_process_env(self.process_env.clone());
         vars
     }

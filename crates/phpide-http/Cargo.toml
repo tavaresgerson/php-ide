@@ -22,8 +22,52 @@ base64 = "0.22"
 # Digest authentication.
 sha2 = "0.10"
 getrandom = "0.3"
-# Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded.
-rquickjs = "0.15"
+# Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded, with
+# its module loader for ES modules of npm packages (L-29); SHA-1 for
+# `crypto.createHash('sha1')`.
+rquickjs = { version = "0.15", features = ["loader"] }
+sha1 = "0.10"
+# The other digests Node's OpenSSL has: SHA-3, SHAKE and Keccak, BLAKE2,
+# RIPEMD-160, SM3.
+sha3 = "0.10"
+blake2 = "0.10"
+ripemd = "0.1"
+sm3 = "0.4"
+# Node's crypto and zlib for scripts (L-29), pure Rust (RustCrypto, the
+# 0.11 digest generation): RSA, ECDSA and ECDH on P-256/384/521, Ed25519,
+# Ed448, X25519, X448, DSA and finite-field Diffie-Hellman (num-bigint,
+# crypto-primes), AES (CBC, CTR, ECB, GCM from GHASH, key wrap), DES-EDE3,
+# ChaCha20(-Poly1305), scrypt, PKCS#1/#8, SPKI and SEC1 keys
+# (encrypted too); Brotli.
+rsa = { version = "0.10", features = ["sha1", "pkcs1v15", "hazmat"] }
+p256 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
+p521 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
+ecdsa = { version = "0.17", features = ["der", "algorithm", "std"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+aes = "0.9"
+cipher = { version = "0.5", features = ["alloc", "block-padding"] }
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+ctr = "0.10"
+ecb = { version = "0.2", features = ["alloc", "block-padding"] }
+ghash = "0.6"
+chacha20 = "0.10"
+poly1305 = "0.9"
+des = "0.9"
+x25519-dalek = "3"
+x448 = "=0.14.0-pre.12"
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
+crypto-bigint = { version = "0.7", features = ["alloc"] }
+crypto-primes = "0.7"
+num-bigint = "0.4"
+scrypt = { version = "0.12", default-features = false }
+pkcs8 = { version = "0.11", features = ["pem", "encryption", "pkcs5", "std", "3des", "des-insecure"] }
+sha2_11 = { package = "sha2", version = "0.11", features = ["oid"] }
+sha1_11 = { package = "sha1", version = "0.11", features = ["oid"] }
+rand_core_10 = { package = "rand_core", version = "0.10" }
+getrandom4 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+
 # HTTP/2 (L-22): the IDE's own framing on the blocking connection, with
 # HPACK from a crate. HTTP/3: QUIC (quinn, rustls with ring) and h3, on a
 # small tokio runtime inside the transport.
@@ -37,14 +81,16 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 # Client certificates (L-23): PEM keys protected by a passphrase (PKCS#8
 # encrypted, and OpenSSL's traditional form with its MD5-derived key and
 # AES or 3DES in CBC mode); PKCS#12/PFX files.
-pkcs8 = { version = "0.11", features = ["encryption", "pkcs5", "std"] }
 md-5 = "0.10"
-aes = "0.8"
-cbc = { version = "0.1", features = ["std"] }
-des = "0.8"
+# (the older RustCrypto generation, under other names: the scripts use
+# aes 0.9, cbc 0.2 and des 0.9)
+aes08 = { package = "aes", version = "0.8" }
+cbc01 = { package = "cbc", version = "0.1", features = ["std"] }
+des08 = { package = "des", version = "0.8" }
 p12-keystore = "0.4"
 # Bodies larger than memory go to a temporary file (L-26).
 tempfile = "3"
+
 
 [dev-dependencies]
 # Certificates for the TLS tests (servers asking for a client certificate),

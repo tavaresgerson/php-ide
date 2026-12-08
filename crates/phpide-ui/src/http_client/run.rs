@@ -98,10 +98,11 @@ impl PhpIdeApp {
             only: requests.iter().map(|r| root.join(r)).collect(),
             collection: root,
         };
-        let jar = self.http.cookies.clone();
+        // The collection's jar and "Verify TLS" (kept by the IDE).
+        let jar = self.http.jar(&plan.collection);
         let session = self.http.session.clone();
         let secrets = self.http.secrets.clone();
-        let verify_tls = self.http.verify_tls;
+        let verify_tls = self.http.verify_tls(&plan.collection);
         let prefs = self.http.prefs.clone();
         let spill_after = self.http.spill_after;
         let description = format!("HTTP run: {}", config.name);

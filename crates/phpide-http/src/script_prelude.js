@@ -1,8 +1,43 @@
-// Bruno's script API for the IDE (Phase 20): req, res, bru, test, expect,
-// console — the parts that work without Node. Rust puts the input in
+// Bruno's script API for the IDE (Phase 20, L-29): req, res, bru, test,
+// expect (with Chai's plugin API), console, timers. Rust puts the input in
 // `__input` (JSON) and the scripts' sources in it; `__run()` runs them in
-// order and `__output()` gives back what they did (JSON).
+// order and `__output()` gives back what they did (JSON). Node's side —
+// require, Buffer, the built-in modules, fetch and axios — is
+// script_node.js, evaluated after this file.
 "use strict";
+
+// QuickJS rejects a "-" outside a class under the `v` flag: a pattern with
+// `v` but none of its own syntax (class set operations, nested classes,
+// \q{}) means the same with `u`. Literals are rewritten before they run
+// (script_node.rs); `new RegExp(src, "v")` goes through here.
+(function () {
+  const Native = RegExp;
+  const vSyntax = (src) => {
+    let inClass = false;
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      if (c === "\\") {
+        if (inClass && src[i + 1] === "q") return true;
+        i++;
+      } else if (c === "[") {
+        if (inClass) return true;
+        inClass = true;
+      } else if (c === "]") inClass = false;
+      else if (inClass && (c === "-" || c === "&") && src[i + 1] === c) return true;
+    }
+    return false;
+  };
+  const fix = (args) => {
+    const flags = args[1];
+    if (typeof flags !== "string" || !flags.includes("v") || flags.includes("u")) return args;
+    const src = args[0] instanceof Native ? args[0].source : String(args[0] === undefined ? "" : args[0]);
+    return vSyntax(src) ? args : [args[0], flags.replace("v", "u")];
+  };
+  globalThis.RegExp = new Proxy(Native, {
+    construct: (target, args, newTarget) => Reflect.construct(target, fix(args), newTarget === globalThis.RegExp ? target : newTarget),
+    apply: (target, self, args) => Reflect.apply(target, self, fix(args)),
+  });
+})();
 
 const __in = JSON.parse(__input);
 const __out = {
@@ -15,9 +50,11 @@ const __out = {
   stop: false,
   resBody: undefined,
   resBodySet: false,
+  // Environment variables set with `{ persist: true }`.
+  persist: [],
 };
 const __vars = Object.assign(
-  { runtime: {}, request: {}, folder: {}, env: {}, collection: {}, process: {} },
+  { runtime: {}, request: {}, folder: {}, env: {}, collection: {}, global: {}, process: {} },
   __in.vars || {},
 );
 const __has = (o, k) => o !== null && o !== undefined && Object.prototype.hasOwnProperty.call(o, k);
@@ -78,7 +115,7 @@ function __line(e) {
 
 function __lookup(name) {
   if (name.startsWith("process.env.")) return __vars.process[name.slice(12)];
-  for (const layer of [__vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection]) {
+  for (const layer of [__vars.runtime, __vars.request, __vars.folder, __vars.env, __vars.collection, __vars.global]) {
     if (__has(layer, name)) return layer[name];
   }
   return undefined;
@@ -112,9 +149,10 @@ const __validName = (key) => /^[\w\-.]+$/.test(key);
 // startWith/endWith)
 
 class AssertionError extends Error {
-  constructor(message) {
+  constructor(message, props) {
     super(message);
     this.name = "AssertionError";
+    if (props) Object.assign(this, props);
   }
 }
 
@@ -158,24 +196,36 @@ function __isNumberLike(v) {
   return typeof v === "number" || v instanceof Date;
 }
 
+// The flags live in `__flags`, as Chai's (`object` is the subject,
+// `message` the custom message), so Chai plugins' `utils.flag` work.
 class Assertion {
   constructor(obj, message) {
-    this._obj = obj;
-    this._message = message;
-    this._flags = {};
+    Object.defineProperty(this, "__flags", { value: { object: obj, message }, writable: true, configurable: true });
   }
 
+  get _obj() { return this.__flags.object; }
+  set _obj(v) { this.__flags.object = v; }
+  get _message() { return this.__flags.message; }
+  set _message(v) { this.__flags.message = v; }
+  get _flags() { return this.__flags; }
+
   _assert(ok, positive, negative, expected, actual) {
-    const negate = !!this._flags.negate;
+    const negate = !!this.__flags.negate;
     if (negate ? ok : !ok) {
       let m = negate ? negative : positive;
-      m = m
+      if (typeof m === "function") m = m();
+      m = String(m === undefined ? "" : m)
         .replace(/#\{this\}/g, () => __inspect(this._obj))
         .replace(/#\{exp\}/g, () => __inspect(expected))
         .replace(/#\{act\}/g, () => __inspect(actual === undefined ? this._obj : actual));
-      throw new AssertionError(this._message ? this._message + ": " + m : m);
+      throw new AssertionError(this._message ? this._message + ": " + m : m, { actual: actual === undefined ? this._obj : actual, expected });
     }
     return this;
+  }
+
+  // Chai's name for it (plugins call this.assert).
+  assert(ok, positive, negative, expected, actual) {
+    return this._assert(!!ok, positive, negative, expected, actual);
   }
 
   // Language chains.
@@ -428,6 +478,348 @@ assert.isUndefined = (v, m) => expect(v, m).to.be.undefined;
 assert.isNull = (v, m) => expect(v, m).to.be.null;
 assert.include = (a, b, m) => expect(a, m).to.include(b);
 assert.fail = (m) => { throw new AssertionError(m || "assert.fail()"); };
+assert.isOk = assert.ok;
+assert.isNotOk = (v, m) => expect(v, m).to.not.be.ok;
+assert.notOk = assert.isNotOk;
+assert.deepStrictEqual = assert.deepEqual;
+assert.notDeepEqual = (a, b, m) => expect(a, m).to.not.eql(b);
+assert.exists = (v, m) => expect(v, m).to.exist;
+assert.notExists = (v, m) => expect(v, m).to.not.exist;
+assert.isNotNull = (v, m) => expect(v, m).to.not.be.null;
+assert.isNaN = (v, m) => expect(v, m).to.be.NaN;
+assert.isNotNaN = (v, m) => expect(v, m).to.not.be.NaN;
+assert.isEmpty = (v, m) => expect(v, m).to.be.empty;
+assert.isNotEmpty = (v, m) => expect(v, m).to.not.be.empty;
+for (const [name, type] of [["Object", "object"], ["Array", "array"], ["String", "string"], ["Number", "number"], ["Boolean", "boolean"], ["Function", "function"]]) {
+  assert["is" + name] = (v, m) => expect(v, m).to.be.a(type);
+  assert["isNot" + name] = (v, m) => expect(v, m).to.not.be.a(type);
+}
+assert.typeOf = (v, t, m) => expect(v, m).to.be.a(t);
+assert.notTypeOf = (v, t, m) => expect(v, m).to.not.be.a(t);
+assert.instanceOf = (v, c, m) => expect(v, m).to.be.instanceOf(c);
+assert.notInstanceOf = (v, c, m) => expect(v, m).to.not.be.instanceOf(c);
+assert.notInclude = (a, b, m) => expect(a, m).to.not.include(b);
+assert.deepInclude = (a, b, m) => expect(a, m).to.deep.include(b);
+assert.match = (v, re, m) => expect(v, m).to.match(re);
+assert.notMatch = (v, re, m) => expect(v, m).to.not.match(re);
+assert.property = (o, p, m) => expect(o, m).to.have.property(p);
+assert.notProperty = (o, p, m) => expect(o, m).to.not.have.property(p);
+assert.propertyVal = (o, p, v, m) => expect(o, m).to.have.property(p, v);
+assert.deepPropertyVal = (o, p, v, m) => expect(o, m).to.have.deep.property(p, v);
+assert.nestedProperty = (o, p, m) => expect(o, m).to.have.nested.property(p);
+assert.nestedPropertyVal = (o, p, v, m) => expect(o, m).to.have.nested.property(p, v);
+assert.lengthOf = (o, n, m) => expect(o, m).to.have.lengthOf(n);
+assert.isAbove = (a, b, m) => expect(a, m).to.be.above(b);
+assert.isAtLeast = (a, b, m) => expect(a, m).to.be.at.least(b);
+assert.isBelow = (a, b, m) => expect(a, m).to.be.below(b);
+assert.isAtMost = (a, b, m) => expect(a, m).to.be.at.most(b);
+assert.closeTo = (a, b, d, m) => expect(a, m).to.be.closeTo(b, d);
+assert.approximately = assert.closeTo;
+assert.oneOf = (v, list, m) => expect(v, m).to.be.oneOf(list);
+assert.sameMembers = (a, b, m) => expect(a, m).to.have.members(b);
+assert.sameDeepMembers = (a, b, m) => expect(a, m).to.have.deep.members(b);
+assert.includeMembers = (a, b, m) => expect(a, m).to.include.members(b);
+assert.hasAllKeys = (o, k, m) => expect(o, m).to.have.all.keys(k);
+assert.hasAnyKeys = (o, k, m) => expect(o, m).to.have.any.keys(k);
+assert.containsAllKeys = (o, k, m) => expect(o, m).to.contain.all.keys(k);
+assert.throws = (fn, e, m) => expect(fn, m).to.throw(e);
+assert.throw = assert.throws;
+assert.doesNotThrow = (fn, e, m) => expect(fn, m).to.not.throw(e);
+assert.isTrue = assert.isTrue || ((v, m) => expect(v, m).to.be.true);
+assert.jsonSchema = (v, schema, m) => expect(v, m).to.have.jsonSchema(schema);
+
+// ---------------------------------------------------------------------------
+// Chai's plugin API (chai.use): plugins such as chai-json-schema add
+// assertions with Assertion.addMethod/addProperty/addChainableMethod and
+// read flags with utils.flag.
+
+const __chaiOwn = (fn) => function (...args) {
+  const r = fn.apply(this, args);
+  return r === undefined ? this : r;
+};
+Assertion.addMethod = (name, fn) => {
+  Object.defineProperty(Assertion.prototype, name, { value: __chaiOwn(fn), writable: true, configurable: true });
+};
+Assertion.addProperty = (name, getter) => {
+  Object.defineProperty(Assertion.prototype, name, {
+    get() { const r = (getter || function () {}).call(this); return r === undefined ? this : r; },
+    configurable: true,
+  });
+};
+Assertion.addChainableMethod = (name, method, chaining) => {
+  Object.defineProperty(Assertion.prototype, name, {
+    get() {
+      if (typeof chaining === "function") chaining.call(this);
+      const self = this;
+      const fn = function (...args) { const r = method.apply(self, args); return r === undefined ? self : r; };
+      Object.setPrototypeOf(fn, self);
+      return fn;
+    },
+    configurable: true,
+  });
+};
+Assertion.overwriteMethod = (name, fn) => {
+  const desc = Object.getOwnPropertyDescriptor(Assertion.prototype, name);
+  const original = desc && typeof desc.value === "function" ? desc.value : desc && desc.get ? function (...args) { const v = desc.get.call(this); return typeof v === "function" ? v(...args) : v; } : function () { return this; };
+  const impl = fn(function (...args) { return original.apply(this, args); });
+  Object.defineProperty(Assertion.prototype, name, { value: __chaiOwn(impl), writable: true, configurable: true });
+};
+Assertion.overwriteProperty = (name, fn) => {
+  const desc = Object.getOwnPropertyDescriptor(Assertion.prototype, name);
+  const original = desc && desc.get ? desc.get : function () {};
+  const impl = fn(function () { return original.call(this); });
+  Object.defineProperty(Assertion.prototype, name, {
+    get() { const r = impl.call(this); return r === undefined ? this : r; },
+    configurable: true,
+  });
+};
+Assertion.overwriteChainableMethod = (name, method, chaining) => {
+  const desc = Object.getOwnPropertyDescriptor(Assertion.prototype, name);
+  const callOld = function (...args) { const v = desc && desc.get ? desc.get.call(this) : undefined; return typeof v === "function" ? v(...args) : this; };
+  const chainOld = function () { if (desc && desc.get) desc.get.call(this); };
+  Assertion.addChainableMethod(name, method(callOld), chaining ? chaining(chainOld) : chainOld);
+};
+
+function __typeDetect(v) {
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  const t = typeof v;
+  if (t !== "object" && t !== "function") return t;
+  if (t === "function") return "function";
+  return Object.prototype.toString.call(v).slice(8, -1);
+}
+
+const __chaiUtils = {
+  flag(obj, key, value) {
+    const flags = obj.__flags || (Object.defineProperty(obj, "__flags", { value: {}, writable: true, configurable: true }), obj.__flags);
+    if (arguments.length === 3) {
+      flags[key] = value;
+      return undefined;
+    }
+    return flags[key];
+  },
+  test: (obj, args) => (obj.__flags.negate ? !args[0] : !!args[0]),
+  type: __typeDetect,
+  inspect: (v) => __inspect(v),
+  objDisplay: (v) => __inspect(v),
+  getActual: (obj, args) => (args.length > 4 ? args[4] : obj._obj),
+  getMessage(obj, args) {
+    const negate = obj.__flags.negate;
+    let msg = negate ? args[2] : args[1];
+    if (typeof msg === "function") msg = msg();
+    const flagMsg = obj.__flags.message;
+    msg = String(msg || "").replace(/#\{this\}/g, () => __inspect(obj._obj)).replace(/#\{act\}/g, () => __inspect(__chaiUtils.getActual(obj, args))).replace(/#\{exp\}/g, () => __inspect(args[3]));
+    return flagMsg ? flagMsg + ": " + msg : msg;
+  },
+  transferFlags(assertion, object, includeAll) {
+    const flags = assertion.__flags || {};
+    if (!object.__flags) Object.defineProperty(object, "__flags", { value: {}, writable: true, configurable: true });
+    for (const k of Object.keys(flags)) {
+      if (includeAll || !["object", "ssfi", "lockSsfi", "message"].includes(k)) object.__flags[k] = flags[k];
+    }
+  },
+  expectTypes(obj, types) {
+    const t = __type(obj._obj);
+    if (!types.map((x) => x.toLowerCase()).includes(t)) {
+      throw new AssertionError("object tested must be " + types.join(" or ") + ", but " + t + " given");
+    }
+  },
+  hasProperty: (obj, name) => obj !== null && obj !== undefined && name in Object(obj),
+  getPathInfo: (obj, p) => {
+    const value = __query(obj, p);
+    return { value, exists: value !== undefined, name: String(p).split(".").pop(), parent: undefined };
+  },
+  getProperties: (obj) => {
+    const out = new Set();
+    for (let o = obj; o; o = Object.getPrototypeOf(o)) Object.getOwnPropertyNames(o).forEach((k) => out.add(k));
+    return [...out];
+  },
+  getOwnEnumerableProperties: (obj) => Object.keys(obj).concat(Object.getOwnPropertySymbols(obj).filter((s) => Object.getOwnPropertyDescriptor(obj, s).enumerable)),
+  eql: (a, b) => __deepEqual(a, b),
+  isProxyEnabled: () => false,
+  proxify: (v) => v,
+  addMethod: (ctx, name, fn) => (ctx === Assertion.prototype ? Assertion.addMethod(name, fn) : Object.defineProperty(ctx, name, { value: __chaiOwn(fn), writable: true, configurable: true })),
+  addProperty: (ctx, name, fn) => Assertion.addProperty(name, fn),
+  addChainableMethod: (ctx, name, m, c) => Assertion.addChainableMethod(name, m, c),
+  overwriteMethod: (ctx, name, fn) => Assertion.overwriteMethod(name, fn),
+  overwriteProperty: (ctx, name, fn) => Assertion.overwriteProperty(name, fn),
+  overwriteChainableMethod: (ctx, name, m, c) => Assertion.overwriteChainableMethod(name, m, c),
+  compareByInspect: (a, b) => (__inspect(a) < __inspect(b) ? -1 : 1),
+  isNaN: Number.isNaN,
+  checkError: {
+    compatibleInstance: (thrown, e) => e instanceof Error && thrown === e,
+    compatibleConstructor: (thrown, c) => (c instanceof Error ? thrown.constructor === c.constructor : thrown instanceof c),
+    compatibleMessage: (thrown, m) => { const msg = typeof thrown === "string" ? thrown : thrown.message; return m instanceof RegExp ? m.test(msg) : msg.includes(m); },
+    getMessage: (e) => (typeof e === "string" ? e : (e && e.message) || ""),
+    getConstructorName: (c) => (c && c.name) || "",
+  },
+};
+
+const __chaiPlugins = [];
+const __chai = {
+  expect,
+  assert,
+  AssertionError,
+  Assertion,
+  util: __chaiUtils,
+  config: { includeStack: false, showDiff: true, truncateThreshold: 40, useProxy: false, proxyExcludedKeys: [] },
+  version: "4.3.10",
+  use(fn) {
+    if (!__chaiPlugins.includes(fn)) {
+      __chaiPlugins.push(fn);
+      fn(__chai, __chaiUtils);
+    }
+    return __chai;
+  },
+  should() {
+    if (!Object.prototype.hasOwnProperty("should")) {
+      Object.defineProperty(Object.prototype, "should", {
+        get() { return new Assertion(this instanceof String || this instanceof Number || this instanceof Boolean ? this.valueOf() : this); },
+        set(v) { Object.defineProperty(this, "should", { value: v, enumerable: true, configurable: true, writable: true }); },
+        configurable: true,
+      });
+    }
+    return { fail: expect.fail, exist: (v, m) => new Assertion(v, m).to.exist, not: { exist: (v, m) => new Assertion(v, m).to.not.exist } };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// JSON Schema (draft-07): Bruno's `expect(x).to.have.jsonSchema(schema)`,
+// with errors shaped like Ajv's.
+
+function __schemaErrors(schema, data) {
+  const errors = [];
+  const root = schema;
+  const fmt = {
+    "date-time": /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:?\d{2})$/,
+    date: /^\d{4}-\d{2}-\d{2}$/,
+    time: /^\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:?\d{2})?$/,
+    email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+    hostname: /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/,
+    ipv4: /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/,
+    ipv6: /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$/,
+    uri: /^[A-Za-z][A-Za-z0-9+.-]*:[^\s]*$/,
+    "uri-reference": /^[^\s]*$/,
+    uuid: /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
+    regex: { test: (s) => { try { new RegExp(s); return true; } catch (e) { return false; } } },
+  };
+  const typeOf = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : Number.isInteger(v) ? "integer" : typeof v);
+  const isType = (v, t) => (t === "number" ? typeof v === "number" : t === "integer" ? Number.isInteger(v) : typeOf(v) === t || (t === "object" && typeOf(v) === "object"));
+  const ref = (r) => {
+    if (r === "#") return root;
+    if (!r.startsWith("#/")) throw new Error("can't resolve reference " + r);
+    return r.slice(2).split("/").reduce((o, k) => (o === undefined ? o : o[k.replace(/~1/g, "/").replace(/~0/g, "~")]), root);
+  };
+  const add = (at, schemaPath, keyword, params, message) => errors.push({ instancePath: at, schemaPath, keyword, params, message });
+  const check = (s, v, at, sp) => {
+    if (s === true || s === undefined) return true;
+    if (s === false) { add(at, sp, "false schema", {}, "boolean schema is false"); return false; }
+    const before = errors.length;
+    if (s.$ref !== undefined) return check(ref(s.$ref), v, at, s.$ref);
+    if (s.type !== undefined) {
+      const types = [].concat(s.type);
+      if (!types.some((t) => isType(v, t))) add(at, sp + "/type", "type", { type: s.type }, "must be " + types.join(","));
+    }
+    if (s.enum !== undefined && !s.enum.some((e) => __deepEqual(e, v))) add(at, sp + "/enum", "enum", { allowedValues: s.enum }, "must be equal to one of the allowed values");
+    if (s.const !== undefined && !__deepEqual(s.const, v)) add(at, sp + "/const", "const", { allowedValue: s.const }, "must be equal to constant");
+    if (typeof v === "string") {
+      const len = [...v].length;
+      if (s.minLength !== undefined && len < s.minLength) add(at, sp + "/minLength", "minLength", { limit: s.minLength }, "must NOT have fewer than " + s.minLength + " characters");
+      if (s.maxLength !== undefined && len > s.maxLength) add(at, sp + "/maxLength", "maxLength", { limit: s.maxLength }, "must NOT have more than " + s.maxLength + " characters");
+      if (s.pattern !== undefined && !new RegExp(s.pattern, "u").test(v)) add(at, sp + "/pattern", "pattern", { pattern: s.pattern }, "must match pattern \"" + s.pattern + "\"");
+      if (s.format !== undefined && fmt[s.format] && !fmt[s.format].test(v)) add(at, sp + "/format", "format", { format: s.format }, "must match format \"" + s.format + "\"");
+    }
+    if (typeof v === "number") {
+      if (s.minimum !== undefined && v < s.minimum) add(at, sp + "/minimum", "minimum", { comparison: ">=", limit: s.minimum }, "must be >= " + s.minimum);
+      if (s.maximum !== undefined && v > s.maximum) add(at, sp + "/maximum", "maximum", { comparison: "<=", limit: s.maximum }, "must be <= " + s.maximum);
+      if (s.exclusiveMinimum !== undefined && v <= s.exclusiveMinimum) add(at, sp + "/exclusiveMinimum", "exclusiveMinimum", { comparison: ">", limit: s.exclusiveMinimum }, "must be > " + s.exclusiveMinimum);
+      if (s.exclusiveMaximum !== undefined && v >= s.exclusiveMaximum) add(at, sp + "/exclusiveMaximum", "exclusiveMaximum", { comparison: "<", limit: s.exclusiveMaximum }, "must be < " + s.exclusiveMaximum);
+      if (s.multipleOf !== undefined && Math.abs(v / s.multipleOf - Math.round(v / s.multipleOf)) > 1e-9) add(at, sp + "/multipleOf", "multipleOf", { multipleOf: s.multipleOf }, "must be multiple of " + s.multipleOf);
+    }
+    if (Array.isArray(v)) {
+      if (s.minItems !== undefined && v.length < s.minItems) add(at, sp + "/minItems", "minItems", { limit: s.minItems }, "must NOT have fewer than " + s.minItems + " items");
+      if (s.maxItems !== undefined && v.length > s.maxItems) add(at, sp + "/maxItems", "maxItems", { limit: s.maxItems }, "must NOT have more than " + s.maxItems + " items");
+      if (s.uniqueItems) {
+        for (let i = 0; i < v.length; i++) for (let j = i + 1; j < v.length; j++) {
+          if (__deepEqual(v[i], v[j])) { add(at, sp + "/uniqueItems", "uniqueItems", { i: j, j: i }, "must NOT have duplicate items (items ## " + i + " and " + j + " are identical)"); i = v.length; break; }
+        }
+      }
+      if (Array.isArray(s.items)) {
+        s.items.forEach((item, i) => { if (i < v.length) check(item, v[i], at + "/" + i, sp + "/items/" + i); });
+        if (s.additionalItems !== undefined) for (let i = s.items.length; i < v.length; i++) check(s.additionalItems, v[i], at + "/" + i, sp + "/additionalItems");
+      } else if (s.items !== undefined) v.forEach((x, i) => check(s.items, x, at + "/" + i, sp + "/items"));
+      if (s.contains !== undefined) {
+        const saved = errors.length;
+        const any = v.some((x, i) => { const n = errors.length; const ok = check(s.contains, x, at + "/" + i, sp + "/contains"); errors.length = n; return ok; });
+        errors.length = saved;
+        if (!any) add(at, sp + "/contains", "contains", { minContains: 1 }, "must contain at least 1 valid item(s)");
+      }
+    }
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const keys = Object.keys(v);
+      if (s.minProperties !== undefined && keys.length < s.minProperties) add(at, sp + "/minProperties", "minProperties", { limit: s.minProperties }, "must NOT have fewer than " + s.minProperties + " properties");
+      if (s.maxProperties !== undefined && keys.length > s.maxProperties) add(at, sp + "/maxProperties", "maxProperties", { limit: s.maxProperties }, "must NOT have more than " + s.maxProperties + " properties");
+      for (const r of s.required || []) if (!__has(v, r)) add(at, sp + "/required", "required", { missingProperty: r }, "must have required property '" + r + "'");
+      const props = s.properties || {};
+      const patterns = Object.keys(s.patternProperties || {});
+      for (const k of keys) {
+        const child = at + "/" + k.replace(/~/g, "~0").replace(/\//g, "~1");
+        let matched = false;
+        if (__has(props, k)) { matched = true; check(props[k], v[k], child, sp + "/properties/" + k); }
+        for (const p of patterns) if (new RegExp(p, "u").test(k)) { matched = true; check(s.patternProperties[p], v[k], child, sp + "/patternProperties/" + p); }
+        if (!matched && s.additionalProperties !== undefined) {
+          if (s.additionalProperties === false) add(at, sp + "/additionalProperties", "additionalProperties", { additionalProperty: k }, "must NOT have additional properties");
+          else check(s.additionalProperties, v[k], child, sp + "/additionalProperties");
+        }
+        if (s.propertyNames !== undefined) check(s.propertyNames, k, child, sp + "/propertyNames");
+      }
+      for (const [k, dep] of Object.entries(s.dependencies || {})) {
+        if (!__has(v, k)) continue;
+        if (Array.isArray(dep)) { for (const d of dep) if (!__has(v, d)) add(at, sp + "/dependencies", "dependencies", { property: k, missingProperty: d, depsCount: dep.length, deps: dep.join(", ") }, "must have property " + d + " when property " + k + " is present"); }
+        else check(dep, v, at, sp + "/dependencies/" + k);
+      }
+    }
+    const quiet = (sub, path) => { const n = errors.length; const ok = check(sub, v, at, path) && errors.length === n; errors.length = n; return ok; };
+    (s.allOf || []).forEach((sub, i) => check(sub, v, at, sp + "/allOf/" + i));
+    if (s.anyOf && !s.anyOf.some((sub, i) => quiet(sub, sp + "/anyOf/" + i))) add(at, sp + "/anyOf", "anyOf", {}, "must match a schema in anyOf");
+    if (s.oneOf) {
+      const passing = s.oneOf.map((sub, i) => quiet(sub, sp + "/oneOf/" + i)).filter(Boolean).length;
+      if (passing !== 1) add(at, sp + "/oneOf", "oneOf", { passingSchemas: null }, "must match exactly one schema in oneOf");
+    }
+    if (s.not !== undefined && quiet(s.not, sp + "/not")) add(at, sp + "/not", "not", {}, "must NOT be valid");
+    if (s.if !== undefined) {
+      if (quiet(s.if, sp + "/if")) { if (s.then !== undefined) check(s.then, v, at, sp + "/then"); }
+      else if (s.else !== undefined) check(s.else, v, at, sp + "/else");
+    }
+    return errors.length === before;
+  };
+  check(schema, data, "", "#");
+  return errors;
+}
+
+const __DRAFT_07 = ["http://json-schema.org/draft-07/schema#", "http://json-schema.org/draft-07/schema"];
+Assertion.addMethod("jsonSchema", function (schema) {
+  if (schema && schema.$schema && !__DRAFT_07.includes(schema.$schema)) {
+    this.assert(
+      false,
+      "Unsupported JSON Schema version: \"" + schema.$schema + "\". Bruno currently only supports Draft-07 (http://json-schema.org/draft-07/schema#). Please update your schema to be Draft-07 compatible and remove the $schema property.",
+      "Unsupported JSON Schema version: \"" + schema.$schema + "\".",
+    );
+  }
+  let errors;
+  try {
+    errors = __schemaErrors(schema, this._obj);
+  } catch (e) {
+    this.assert(false, "JSON schema compile error: " + __message(e), "JSON schema compile error: " + __message(e));
+  }
+  let data;
+  try { data = JSON.stringify(this._obj); } catch (e) { data = "[unserializable value]"; }
+  this.assert(
+    errors.length === 0,
+    "expected " + data + " to match JSON schema, validation errors: " + (errors.length ? JSON.stringify(errors) : "none"),
+    "expected " + data + " to not match JSON schema",
+  );
+});
 
 // ---------------------------------------------------------------------------
 // res, req, bru
@@ -562,17 +954,27 @@ const bru = {
   getProcessEnv: (key) => __vars.process[key],
   hasEnvVar: (key) => __has(__vars.env, key),
   getEnvVar: (key) => __interpolate(__vars.env[key]),
-  setEnvVar: (key, value) => {
+  // `{ persist: true }` also writes the value to the environment's file
+  // (Bruno 2/3; Bruno 4 writes every change and ignores the option).
+  setEnvVar: (key, value, options) => {
     if (!key) throw new Error("Creating a env variable without specifying a name is not allowed.");
-    __setVar("env", key, value, false);
+    __setVar("env", key, value, true);
+    if (options && options.persist && !__out.persist.includes(key)) __out.persist.push(key);
   },
   deleteEnvVar: (key) => { delete __vars.env[key]; (__out.changed = __out.changed || {}).env = true; },
   getAllEnvVars: () => Object.assign({}, __vars.env),
   deleteAllEnvVars: () => { __vars.env = {}; (__out.changed = __out.changed || {}).env = true; },
-  getGlobalEnvVar: () => undefined,
-  hasGlobalEnvVar: () => false,
-  setGlobalEnvVar: () => {},
-  getAllGlobalEnvVars: () => ({}),
+  getGlobalEnvName: () => __in.globalEnvName || undefined,
+  getGlobalEnvVar: (key) => (key === "__name__" ? undefined : __interpolate(__vars.global[key])),
+  hasGlobalEnvVar: (key) => key !== "__name__" && __has(__vars.global, key),
+  setGlobalEnvVar: (key, value) => {
+    if (!key) throw new Error("Creating a env variable without specifying a name is not allowed.");
+    if (key === "__name__") return;
+    __setVar("global", key, value, true);
+  },
+  deleteGlobalEnvVar: (key) => { delete __vars.global[key]; (__out.changed = __out.changed || {}).global = true; },
+  getAllGlobalEnvVars: () => Object.assign({}, __vars.global),
+  deleteAllGlobalEnvVars: () => { __vars.global = {}; (__out.changed = __out.changed || {}).global = true; },
   hasVar: (key) => __has(__vars.runtime, key),
   getVar: (key) => {
     if (!__validName(key)) {
@@ -592,9 +994,25 @@ const bru = {
   setCollectionVar: (key, value) => { __vars.collection[key] = value; },
   deleteCollectionVar: (key) => { delete __vars.collection[key]; },
   deleteAllCollectionVars: () => { __vars.collection = {}; },
+  getAllCollectionVars: () => Object.assign({}, __vars.collection),
   getFolderVar: (key) => __interpolate(__vars.folder[key]),
   getRequestVar: (key) => __interpolate(__vars.request[key]),
-  getSecretVar: () => undefined,
+  // The secret variables of the environment (and the global one): `name`,
+  // or `name.key` for a field of a secret holding JSON.
+  getSecretVar: (key) => {
+    const secrets = __in.secrets || {};
+    const name = String(key);
+    if (__has(secrets, name)) return secrets[name];
+    const dot = name.indexOf(".");
+    if (dot > 0 && __has(secrets, name.slice(0, dot))) {
+      try {
+        return __query(JSON.parse(secrets[name.slice(0, dot)]), name.slice(dot + 1));
+      } catch (e) {
+        return undefined;
+      }
+    }
+    return undefined;
+  },
   interpolate: (text) => __interpolate(text),
   isSafeMode: () => true,
   sleep: (ms) => new Promise((resolve) => { __sleep(Number(ms) || 0); resolve(); }),
@@ -606,8 +1024,129 @@ const bru = {
   },
   getTestResults: () => __out.tests.slice(),
   getAssertionResults: () => __out.asserts.slice(),
-  sendRequest: () => { throw new Error("bru.sendRequest is not supported by the IDE yet"); },
-  runRequest: () => { throw new Error("bru.runRequest is not supported by the IDE yet"); },
+  // A request from the script (axios options) through the IDE's
+  // transport; with a callback, `(error, response)` (error.status set).
+  sendRequest: async (options, callback) => {
+    const config = typeof options === "string" ? { url: options } : Object.assign({}, options);
+    if (!callback) return await __ideAxios(config);
+    let response;
+    try {
+      response = await __ideAxios(config);
+    } catch (error) {
+      if (error && error.response && typeof error.response.status === "number") error.status = error.response.status;
+      await callback(error, null);
+      return undefined;
+    }
+    await callback(null, response);
+    return response;
+  },
+  // Runs another request of the collection (its path from the collection's
+  // folder, with or without the extension) with its own scripts; what it
+  // changes in the variables shows here.
+  runRequest: async (requestPath) => {
+    let result;
+    try {
+      result = __ideHost("runRequest", {
+        path: String(requestPath),
+        vars: { runtime: __vars.runtime, env: __vars.env, global: __vars.global },
+      });
+    } catch (e) {
+      return { message: __message(e) };
+    }
+    __vars.runtime = result.vars.runtime || {};
+    __vars.env = result.vars.env || {};
+    __vars.global = result.vars.global || {};
+    __out.changed = Object.assign(__out.changed || {}, { runtime: true, env: true, global: true });
+    if (result.error) return { message: result.error };
+    const r = result.response;
+    let data = r.body;
+    try { data = JSON.parse(r.body); } catch (e) { /* text */ }
+    return { status: r.status, statusText: r.statusText, headers: r.headers, data, duration: r.duration, size: r.size };
+  },
+  utils: {
+    minifyJson: (json) => {
+      if (json === null || json === undefined) throw new Error("Failed to minify");
+      if (typeof json === "object") return JSON.stringify(json);
+      if (typeof json !== "string") throw new TypeError("minifyJson expects a string or object");
+      const t = json.trim();
+      if (t === "") return t;
+      try { return JSON.stringify(JSON.parse(t)); } catch (e) { throw new Error("Failed to minify: " + __message(e)); }
+    },
+    minifyXml: (xml) => {
+      if (xml === null || xml === undefined) throw new Error("Failed to minify");
+      if (typeof xml !== "string") throw new TypeError("minifyXml expects a string");
+      return xml.replace(/>\s+</g, "><").trim();
+    },
+  },
+};
+
+// bru.cookies: the cookies the request sends (read from the jar each
+// time), and jar() for any URL. Every write returns a promise, or calls
+// the callback.
+function __cookieUrl() {
+  const url = __interpolate(req.getUrl() || "");
+  return /^https?:\/\//i.test(url) ? url : "";
+}
+function __cookies(op, arg) {
+  return __ideHost("cookies", Object.assign({ op }, arg));
+}
+function __cb(work, callback) {
+  let result;
+  let error = null;
+  try { result = work(); } catch (e) { error = e; }
+  if (typeof callback === "function") {
+    callback(error === null ? null : error, result);
+    return undefined;
+  }
+  return error === null ? Promise.resolve(result) : Promise.reject(error);
+}
+function __cookieJar() {
+  const url = (u) => __interpolate(String(u || ""));
+  return {
+    getCookie: (u, name, cb) => __cb(() => __cookies("list", { url: url(u) }).find((c) => c.key === name) || null, cb),
+    getCookies: (u, cb) => __cb(() => __cookies("list", { url: url(u) }), cb),
+    setCookie: (u, nameOrCookie, value, cb) => {
+      if (typeof value === "function") { cb = value; value = undefined; }
+      const cookie = typeof nameOrCookie === "object" && nameOrCookie !== null ? nameOrCookie : { key: String(nameOrCookie), value: String(value) };
+      return __cb(() => {
+        if (!cookie.key) throw new Error("cookieObj must have a key");
+        __cookies("set", { url: url(u), cookie });
+      }, cb);
+    },
+    setCookies: (u, list, cb) => __cb(() => { for (const cookie of list || []) __cookies("set", { url: url(u), cookie }); }, cb),
+    hasCookie: (u, name, cb) => __cb(() => __cookies("list", { url: url(u) }).some((c) => c.key === name), cb),
+    deleteCookie: (u, name, cb) => __cb(() => { __cookies("delete", { url: url(u), name: String(name) }); }, cb),
+    deleteCookies: (u, cb) => __cb(() => { __cookies("deleteAll", { url: url(u) }); }, cb),
+    clear: (cb) => __cb(() => { __cookies("clear", {}); }, cb),
+  };
+}
+bru.cookies = {
+  all: () => (__cookieUrl() ? __cookies("list", { url: __cookieUrl() }) : []),
+  get: (name) => { const c = bru.cookies.one(name); return c ? c.value : undefined; },
+  one: (name) => bru.cookies.all().find((c) => c.key === name),
+  idx: (i) => bru.cookies.all()[i],
+  count: () => bru.cookies.all().length,
+  has: (name, value) => bru.cookies.all().some((c) => c.key === name && (value === undefined || c.value === value)),
+  find: (fn, self) => bru.cookies.all().find(fn, self),
+  filter: (fn, self) => bru.cookies.all().filter(fn, self),
+  indexOf: (item) => bru.cookies.all().findIndex((c) => (typeof item === "string" ? c.key === item : __deepEqual(c, item))),
+  each: (fn, self) => bru.cookies.all().forEach(fn, self),
+  map: (fn, self) => bru.cookies.all().map(fn, self),
+  reduce: (fn, initial, self) => bru.cookies.all().reduce((acc, c, i) => fn.call(self, acc, c, i), initial),
+  toObject: () => Object.fromEntries(bru.cookies.all().map((c) => [c.key, c.value])),
+  toString: () => bru.cookies.all().map((c) => c.key + "=" + c.value).join("; "),
+  toJSON: () => bru.cookies.all(),
+  upsert: (cookie, cb) => {
+    if (!cookie || typeof cookie !== "object") return __cb(() => { throw new Error("cookieObj must be a non-null object"); }, cb);
+    const url = __cookieUrl();
+    return __cb(() => { if (url) __cookies("set", { url, cookie }); }, cb);
+  },
+  add: (cookie, cb) => bru.cookies.upsert(cookie, cb),
+  append: (cookie, cb) => bru.cookies.upsert(cookie, cb),
+  remove: (name, cb) => { const url = __cookieUrl(); return __cb(() => { if (url && name) __cookies("delete", { url, name: String(name) }); }, cb); },
+  delete: (name, cb) => bru.cookies.remove(name, cb),
+  clear: (cb) => { const url = __cookieUrl(); return __cb(() => { if (url) __cookies("deleteAll", { url }); }, cb); },
+  jar: () => __cookieJar(),
 };
 
 const __log = (level) => (...args) => {
@@ -724,28 +1263,57 @@ function __check(lhs, op, rhs) {
 }
 
 // ---------------------------------------------------------------------------
-// Timers, base64 and require: what scripts expect from Node and browsers
+// Timers and base64: what scripts expect from Node and browsers. The
+// timers run when the scripts wait (script.rs calls __tick); after the
+// last script, the pending timeouts still run (not intervals, nor
+// unref'd timers), within the phase's time.
 
 const __timers = [];
 let __timerId = 0;
-function setTimeout(fn, ms, ...args) {
-  const id = ++__timerId;
-  __timers.push({ id, at: Date.now() + (Number(ms) || 0), fn, args });
-  return id;
+// Node's Timeout: a number where one is expected (clearTimeout(id)).
+class __Timeout {
+  constructor(id) { this._id = id; }
+  ref() { const t = __timers.find((x) => x.id === this._id); if (t) t.unref = false; return this; }
+  unref() { const t = __timers.find((x) => x.id === this._id); if (t) t.unref = true; return this; }
+  hasRef() { const t = __timers.find((x) => x.id === this._id); return !!t && !t.unref; }
+  refresh() { const t = __timers.find((x) => x.id === this._id); if (t) t.at = Date.now() + t.ms; return this; }
+  close() { clearTimeout(this); return this; }
+  [Symbol.toPrimitive]() { return this._id; }
 }
-function clearTimeout(id) {
+function __schedule(fn, ms, args, interval) {
+  const id = ++__timerId;
+  const wait = Math.max(0, Number(ms) || 0);
+  __timers.push({ id, at: Date.now() + wait, ms: wait, fn, args, interval, unref: false });
+  return new __Timeout(id);
+}
+function setTimeout(fn, ms, ...args) {
+  return __schedule(fn, ms, args, false);
+}
+function setInterval(fn, ms, ...args) {
+  return __schedule(fn, Math.max(1, Number(ms) || 0), args, true);
+}
+function clearTimeout(timer) {
+  const id = timer instanceof __Timeout ? timer._id : Number(timer);
   const i = __timers.findIndex((t) => t.id === id);
   if (i >= 0) __timers.splice(i, 1);
 }
+const clearInterval = clearTimeout;
 const setImmediate = (fn, ...args) => setTimeout(fn, 0, ...args);
 const clearImmediate = clearTimeout;
-// Runs the next timer (waiting for it); false when there is none.
-function __tick() {
-  if (__timers.length === 0) return false;
-  __timers.sort((a, b) => a.at - b.at || a.id - b.id);
-  const t = __timers.shift();
+// Runs the next timer (waiting for it); false when there is none. `last`:
+// the scripts are done, only timeouts that keep Node alive still run.
+function __tick(last) {
+  const due = last ? __timers.filter((t) => !t.interval && !t.unref) : __timers;
+  if (due.length === 0) return false;
+  due.sort((a, b) => a.at - b.at || a.id - b.id);
+  const t = due[0];
+  __timers.splice(__timers.indexOf(t), 1);
   const wait = t.at - Date.now();
   if (wait > 0) __sleep(wait);
+  if (t.interval) {
+    t.at = Date.now() + t.ms;
+    __timers.push(t);
+  }
   if (typeof t.fn === "function") t.fn(...t.args);
   return true;
 }
@@ -780,11 +1348,6 @@ function atob(text) {
     }
   }
   return out;
-}
-
-function require(name) {
-  if (name === "chai") return { expect, assert, AssertionError };
-  throw new Error("require('" + name + "') is not available: the IDE runs scripts without Node.js (only Bruno's script API, test, expect and assert)");
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +1404,6 @@ async function __run() {
 
 function __output() {
   __out.req = __reqIn;
-  __out.vars = { runtime: __vars.runtime, env: __vars.env };
+  __out.vars = { runtime: __vars.runtime, env: __vars.env, global: __vars.global };
   return JSON.stringify(__out, (k, v) => (typeof v === "bigint" ? Number(v) : v === undefined ? null : v));
 }

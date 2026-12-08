@@ -28,6 +28,11 @@ pub(crate) enum ViewAction {
     Copy(CopyAs),
     Environment(Option<String>),
     Environments,
+    /// The active global environment (`None`: none).
+    GlobalEnvironment(Option<String>),
+    GlobalEnvironments,
+    /// "Verify TLS" of the request's collection.
+    VerifyTls(bool),
     GetToken,
     ClearToken,
     Reveal,
@@ -543,15 +548,33 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         })
         .unwrap_or_default();
     let secrets = app.http.secrets.clone();
-    let verify_tls = &mut app.http.verify_tls;
     let session = app.http.session.clone();
     let tokens = session.lock().map(|s| s.tokens.clone()).unwrap_or_default();
-    let root = collection.as_ref().map(|c| c.root.clone());
-    let jar: Vec<phpide_http::cookies::Cookie> = app
-        .http
-        .cookies
+    let (global_names, global) = session
         .lock()
-        .map(|j| j.cookies().into_iter().cloned().collect())
+        .map(|s| {
+            (
+                s.globals
+                    .environments
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect::<Vec<_>>(),
+                s.globals.active.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let root = collection.as_ref().map(|c| c.root.clone());
+    let verify_before = root.as_deref().is_none_or(|r| app.http.verify_tls(r));
+    let mut verify_tls = verify_before;
+    // The collection's jar (kept between runs of the IDE).
+    let jar: Vec<phpide_http::cookies::Cookie> = root
+        .as_deref()
+        .map(|r| app.http.jar(r))
+        .and_then(|jar| {
+            jar.lock()
+                .ok()
+                .map(|j| j.cookies().into_iter().cloned().collect())
+        })
         .unwrap_or_default();
     let fetching_token = app.http.token_job.is_some();
     let tab = &mut app.http.tabs.tabs[index];
@@ -589,6 +612,29 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(space::S4);
+            if IconButton::new(IconId::Variable, "Global Environments…")
+                .show(ui)
+                .clicked()
+            {
+                actions.push(ViewAction::GlobalEnvironments);
+            }
+            if !global_names.is_empty() {
+                let mut labels: Vec<&str> = vec!["No Global Environment"];
+                labels.extend(global_names.iter().map(String::as_str));
+                let mut selected = global
+                    .as_ref()
+                    .and_then(|g| global_names.iter().position(|n| n == g))
+                    .map_or(0, |i| i + 1);
+                let response = Select::new(("http-global-env", tab.id), &mut selected, &labels)
+                    .width(170.0)
+                    .show(ui);
+                name(ui, &response, "Global environment");
+                if response.changed() {
+                    actions.push(ViewAction::GlobalEnvironment(
+                        global_names.get(selected.wrapping_sub(1)).cloned(),
+                    ));
+                }
+            }
             if IconButton::new(IconId::Settings, "Environments…")
                 .show(ui)
                 .clicked()
@@ -827,7 +873,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     Section::Script => scripts(ui, tab),
                     Section::Assert => assertions(ui, tab),
                     Section::Tests => tests(ui, tab),
-                    Section::Settings => settings(ui, tab, verify_tls, &mut actions),
+                    Section::Settings => settings(ui, tab, &mut verify_tls, &mut actions),
                     Section::Examples => examples(ui, tab, &mut actions),
                     Section::Docs => {
                         label(ui, "Documentation (Markdown) kept in the request file");
@@ -845,6 +891,9 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         });
     if fetching_token || tab.running.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if verify_tls != verify_before {
+        actions.push(ViewAction::VerifyTls(verify_tls));
     }
     for action in actions {
         apply(app, &ctx, index, action);
@@ -1449,7 +1498,7 @@ pub(crate) fn script_help(ui: &mut egui::Ui) {
     ui.add_space(space::S2);
     ui.label(
         egui::RichText::new(
-            "Bruno's script API: req, res, bru (getVar/setVar, getEnvVar/setEnvVar, runner…), test, expect (Chai), assert and console. Node.js modules (require) are not available.",
+            "Bruno's script API: req, res, bru (getVar/setVar, getEnvVar/setEnvVar, sendRequest, runRequest, cookies, runner…), test, expect (Chai, with chai.use plugins), assert and console. require() loads npm packages from the collection's node_modules, its own .js files and Node's built-in modules (fs kept to the collection's folder); axios and fetch use the IDE's connection settings.",
         )
         .size(typography::SMALL)
         .color(p.text_muted),
@@ -1876,7 +1925,10 @@ fn settings(
         }
     });
     ui.add_space(space::S5);
-    label(ui, "IDE settings (every request, this session)");
+    label(
+        ui,
+        "The collection's (every request of it, kept by the IDE)",
+    );
     field(ui, "Verify TLS certificates", |ui| {
         tick(ui, verify_tls, "Verify TLS certificates");
     });
@@ -1991,10 +2043,46 @@ fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, action: ViewAct
             }
         }
         ViewAction::ClearCookies => {
-            if let Ok(mut jar) = app.http.cookies.lock() {
-                jar.clear();
+            let root = app
+                .http
+                .tabs
+                .tabs
+                .get(index)
+                .and_then(|t| app.http.collection_of(&t.path))
+                .map(|c| c.root.clone());
+            if let Some(root) = root {
+                if let Ok(mut jar) = app.http.jar(&root).lock() {
+                    jar.clear();
+                }
+                if let Ok(mut session) = app.http.session.lock() {
+                    let _ = session.save(&root);
+                }
             }
         }
+        ViewAction::VerifyTls(on) => {
+            let root = app
+                .http
+                .tabs
+                .tabs
+                .get(index)
+                .and_then(|t| app.http.collection_of(&t.path))
+                .map(|c| c.root.clone());
+            if let (Some(root), Ok(mut session)) = (root, app.http.session.lock()) {
+                session.set_verify_tls(&root, on);
+            }
+        }
+        ViewAction::GlobalEnvironment(name) => {
+            if let Ok(mut session) = app.http.session.lock() {
+                session.globals.active = name;
+                if let Err(e) = session.save_globals() {
+                    app.http.status = e;
+                }
+            }
+            for tab in &mut app.http.tabs.tabs {
+                tab.forget_context();
+            }
+        }
+        ViewAction::GlobalEnvironments => super::open_globals(app),
         ViewAction::FetchSchema => super::fetch_schema(app, index),
         ViewAction::Preferences => super::transport::open(app),
         ViewAction::ClearRuntime => {

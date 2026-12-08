@@ -1,6 +1,8 @@
 //! A cookie jar for the HTTP Client (RFC 6265, the parts browsers use):
 //! `Set-Cookie` with Domain, Path, Expires, Max-Age, Secure, HttpOnly and
-//! SameSite; host-only cookies; expiry.
+//! SameSite; host-only cookies; expiry. Scripts reach it through
+//! `bru.cookies` (L-29) and it is saved with the collection's session
+//! (L-27, [`crate::store`]): session cookies too, as Bruno keeps them.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -121,6 +123,238 @@ impl CookieJar {
             .retain(|c| !(c.domain == domain && c.name == name));
     }
 
+    /// Keeps `cookie` (replacing one with its name, domain and path).
+    pub fn insert(&mut self, cookie: Cookie) {
+        self.cookies.retain(|c| {
+            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+        });
+        if !cookie.expired(SystemTime::now()) {
+            self.cookies.push(cookie);
+        }
+    }
+
+    /// The cookies `url` gets, longer paths first.
+    pub fn for_url(&self, url: &Url) -> Vec<&Cookie> {
+        let now = SystemTime::now();
+        let mut matching: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|c| c.matches(url, now))
+            .collect();
+        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        matching
+    }
+
+    /// Deletes the cookie called `name` that `url` gets: the one whose path
+    /// is the URL's, or else the one with the longest path (Bruno's).
+    pub fn delete_for_url(&mut self, url: &Url, name: &str) {
+        let target = {
+            let matching: Vec<&Cookie> = self
+                .for_url(url)
+                .into_iter()
+                .filter(|c| c.name == name)
+                .collect();
+            matching
+                .iter()
+                .find(|c| c.path == url.path())
+                .or(matching.first())
+                .map(|c| (c.domain.clone(), c.path.clone()))
+        };
+        if let Some((domain, path)) = target {
+            self.cookies
+                .retain(|c| !(c.name == name && c.domain == domain && c.path == path));
+        }
+    }
+
+    /// Deletes every cookie `url` gets.
+    pub fn delete_all_for_url(&mut self, url: &Url) {
+        let now = SystemTime::now();
+        self.cookies.retain(|c| !c.matches(url, now));
+    }
+}
+
+impl Cookie {
+    /// A cookie from a script (`{key, value, domain, path, expires, maxAge,
+    /// secure, httpOnly, sameSite}`) for `url`; `None` when it names another
+    /// site or has no key.
+    pub fn from_script(url: &Url, v: &serde_json::Value) -> Option<Cookie> {
+        let name = v.get("key").or_else(|| v.get("name"))?.as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        };
+        let value = match v.get("value") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        let host = url.host_str()?.to_lowercase();
+        let domain = text("domain").trim_start_matches('.').to_lowercase();
+        let host_only = domain.is_empty() || name.starts_with("__Host-");
+        if !host_only && host != domain && !host.ends_with(&format!(".{domain}")) {
+            return None;
+        }
+        let path = Some(text("path"))
+            .filter(|p| p.starts_with('/'))
+            .map(str::to_string)
+            .unwrap_or_else(|| default_path(url));
+        let expires = match (
+            v.get("maxAge").and_then(serde_json::Value::as_f64),
+            v.get("expires"),
+        ) {
+            (Some(seconds), _) => Some(if seconds <= 0.0 {
+                UNIX_EPOCH
+            } else {
+                SystemTime::now() + Duration::from_secs_f64(seconds)
+            }),
+            (None, Some(serde_json::Value::Number(n))) => n
+                .as_f64()
+                .map(|ms| UNIX_EPOCH + Duration::from_secs_f64(ms.max(0.0) / 1000.0)),
+            (None, Some(serde_json::Value::String(s))) => {
+                parse_http_date(s).or_else(|| parse_iso_date(s))
+            }
+            _ => None,
+        };
+        Some(Cookie {
+            name: name.to_string(),
+            value,
+            domain: if host_only { host } else { domain },
+            host_only,
+            path,
+            secure: v
+                .get("secure")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            http_only: v
+                .get("httpOnly")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            same_site: text("sameSite").to_string(),
+            expires,
+        })
+    }
+
+    /// The cookie as scripts see it (`bru.cookies`): Bruno's shape, the
+    /// expiry as an ISO date or `"Infinity"` for a session cookie.
+    pub fn to_script(&self) -> serde_json::Value {
+        serde_json::json!({
+            "key": self.name,
+            "value": self.value,
+            "domain": self.domain,
+            "path": self.path,
+            "secure": self.secure,
+            "httpOnly": self.http_only,
+            "sameSite": self.same_site,
+            "hostOnly": self.host_only,
+            "expires": self.expires.map(iso_date).unwrap_or_else(|| "Infinity".into()),
+        })
+    }
+
+    /// As the session file keeps it.
+    pub fn to_saved(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "value": self.value,
+            "domain": self.domain,
+            "hostOnly": self.host_only,
+            "path": self.path,
+            "secure": self.secure,
+            "httpOnly": self.http_only,
+            "sameSite": self.same_site,
+            "expires": self.expires.and_then(|e| e.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+        })
+    }
+
+    pub fn from_saved(v: &serde_json::Value) -> Option<Cookie> {
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        Some(Cookie {
+            name: text("name")?,
+            value: text("value").unwrap_or_default(),
+            domain: text("domain")?,
+            host_only: v
+                .get("hostOnly")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            path: text("path").unwrap_or_else(|| "/".into()),
+            secure: v
+                .get("secure")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            http_only: v
+                .get("httpOnly")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            same_site: text("sameSite").unwrap_or_default(),
+            expires: v
+                .get("expires")
+                .and_then(serde_json::Value::as_u64)
+                .map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+        })
+    }
+}
+
+/// `2026-01-02T03:04:05.000Z`.
+pub fn iso_date(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// `2026-01-02T03:04:05Z` (and with milliseconds or an offset).
+fn parse_iso_date(text: &str) -> Option<SystemTime> {
+    let t = text.trim();
+    let (date, time) = t.split_once(['T', ' '])?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let (clock, offset) = match time.find(['Z', 'z', '+', '-']) {
+        Some(i) => (&time[..i], &time[i..]),
+        None => (time, "Z"),
+    };
+    let mut c = clock.split(':');
+    let h: i64 = c.next()?.parse().ok()?;
+    let mi: i64 = c.next()?.parse().ok()?;
+    let s: f64 = c.next().unwrap_or("0").parse().ok()?;
+    let off = match offset.chars().next() {
+        Some('+') | Some('-') => {
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let digits: String = offset[1..].chars().filter(char::is_ascii_digit).collect();
+            let oh: i64 = digits.get(..2)?.parse().ok()?;
+            let om: i64 = digits.get(2..4).unwrap_or("0").parse().ok()?;
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => 0,
+    };
+    let secs = days_from_civil(y, m, day) * 86_400 + h * 3600 + mi * 60 + s as i64 - off;
+    (secs >= 0).then(|| UNIX_EPOCH + Duration::from_secs(secs as u64))
+}
+
+impl CookieJar {
     pub fn clear(&mut self) {
         self.cookies.clear();
     }
@@ -307,5 +541,59 @@ mod tests {
         jar.remove("api.example.com", "here");
         jar.clear();
         assert!(jar.cookies().is_empty());
+    }
+
+    #[test]
+    fn scripts_set_and_delete_cookies_and_they_save() {
+        let mut jar = CookieJar::default();
+        let api = url("https://api.example.com/v1/users");
+        let set = |jar: &mut CookieJar, v: serde_json::Value| {
+            jar.insert(Cookie::from_script(&api, &v).unwrap());
+        };
+        set(
+            &mut jar,
+            serde_json::json!({"key": "sid", "value": "1", "path": "/"}),
+        );
+        set(
+            &mut jar,
+            serde_json::json!({"key": "sid", "value": "2", "path": "/v1"}),
+        );
+        set(
+            &mut jar,
+            serde_json::json!({"key": "lang", "value": "en", "domain": "example.com", "maxAge": 3600}),
+        );
+        assert!(Cookie::from_script(
+            &api,
+            &serde_json::json!({"key": "x", "domain": "other.com"})
+        )
+        .is_none());
+        let names: Vec<(&str, &str)> = jar
+            .for_url(&api)
+            .iter()
+            .map(|c| (c.name.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(names, [("sid", "2"), ("lang", "en"), ("sid", "1")]);
+        assert_eq!(jar.for_url(&api)[0].to_script()["expires"], "Infinity");
+        // The one with the longest path goes first.
+        jar.delete_for_url(&api, "sid");
+        assert_eq!(jar.header_for(&api).as_deref(), Some("lang=en; sid=1"));
+        // Saved and read back, expiry included.
+        let saved: Vec<serde_json::Value> = jar.cookies().iter().map(|c| c.to_saved()).collect();
+        let mut back = CookieJar::default();
+        for v in &saved {
+            back.insert(Cookie::from_saved(v).unwrap());
+        }
+        assert_eq!(back.header_for(&api), jar.header_for(&api));
+        assert!(back.cookies().iter().any(|c| c.expires.is_some()));
+        back.delete_all_for_url(&api);
+        assert!(back.cookies().is_empty());
+    }
+
+    #[test]
+    fn iso_dates() {
+        let t = UNIX_EPOCH + Duration::from_secs(1_445_412_480);
+        assert_eq!(iso_date(t), "2015-10-21T07:28:00.000Z");
+        assert_eq!(parse_iso_date("2015-10-21T07:28:00.000Z"), Some(t));
+        assert_eq!(parse_iso_date("2015-10-21T09:28:00+02:00"), Some(t));
     }
 }

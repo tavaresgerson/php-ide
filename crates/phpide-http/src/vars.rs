@@ -16,6 +16,8 @@ pub enum Scope {
     Folder,
     Environment,
     Collection,
+    /// The active global environment (L-29).
+    Global,
     ProcessEnv,
     Dynamic,
 }
@@ -28,6 +30,7 @@ impl Scope {
             Scope::Folder => "folder",
             Scope::Environment => "environment",
             Scope::Collection => "collection",
+            Scope::Global => "global",
             Scope::ProcessEnv => "process.env",
             Scope::Dynamic => "dynamic",
         }

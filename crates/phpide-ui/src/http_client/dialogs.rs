@@ -254,7 +254,7 @@ fn save_env(app: &mut PhpIdeApp, dialog: &mut EnvDialog) -> Result<(), String> {
     Ok(())
 }
 
-fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
+pub(crate) fn env_vars(ui: &mut egui::Ui, env: &mut Environment) -> bool {
     let mut changed = false;
     let mut remove = None;
     let columns = Columns::new(ui, 220.0, 0.0, 2);
@@ -1266,6 +1266,7 @@ fn export_docs(app: &mut PhpIdeApp, ctx: &egui::Context) {
 /// tool window shows).
 pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     environments(app, ctx);
+    super::session::show(app, ctx);
     import(app, ctx);
     save_response(app, ctx);
     export_docs(app, ctx);

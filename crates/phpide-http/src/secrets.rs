@@ -1,7 +1,9 @@
 //! Values of secret environment variables (D18): in the project's
 //! `.phpide/http.local.json` — this machine only, 0600, added to
 //! `.gitignore` — and never in the collection's files, which keep only the
-//! variable's name (as Bruno does).
+//! variable's name (as Bruno does). The same file keeps the collections'
+//! OAuth 2 tokens between runs of the IDE (L-27, [`crate::store`]); each
+//! part is written without touching the others.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -59,7 +61,8 @@ impl Secrets {
             .unwrap_or_default()
     }
 
-    /// Sets (`Some`) or removes (`None`) a value and writes the file.
+    /// Sets (`Some`) or removes (`None`) a value and writes the file
+    /// (over what is in it now: a script may have written one too).
     pub fn set(
         &mut self,
         collection: &Path,
@@ -67,6 +70,9 @@ impl Secrets {
         var: &str,
         value: Option<&str>,
     ) -> io::Result<()> {
+        if self.project.join(LOCAL_FILE).is_file() {
+            self.values = Secrets::load(&self.project).values;
+        }
         let key = self.key(collection);
         let envs = self.values.entry(key.clone()).or_default();
         match value {
@@ -114,29 +120,53 @@ impl Secrets {
     }
 
     fn save(&self) -> io::Result<()> {
-        let path = self.project.join(LOCAL_FILE);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        ensure_ignored(&self.project)?;
-        let text = serde_json::to_string_pretty(&serde_json::json!({
-            "version": 1,
-            "secrets": self.values,
-        }))
-        .unwrap_or_default();
-        phpide_core::fsutil::write_atomic(&path, format!("{text}\n").as_bytes())?;
-        owner_only(&path)
+        let values = serde_json::to_value(&self.values).unwrap_or_default();
+        update_local(&self.project, |doc| {
+            doc.insert("secrets".into(), values);
+        })
     }
 }
 
+/// The project's local file as JSON (empty when missing).
+pub fn read_local(project: &Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(project.join(LOCAL_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Changes the project's local file (its other parts stay), 0600 and out
+/// of Git.
+pub fn update_local(
+    project: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> io::Result<()> {
+    let path = project.join(LOCAL_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    ensure_ignored(project)?;
+    let mut doc = read_local(project);
+    change(&mut doc);
+    doc.insert("version".into(), serde_json::json!(1));
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(doc)).unwrap_or_default();
+    phpide_core::fsutil::write_atomic(&path, format!("{text}\n").as_bytes())?;
+    owner_only(&path)
+}
+
+/// Readable and writable by its owner only (Unix).
 #[cfg(unix)]
-fn owner_only(path: &Path) -> io::Result<()> {
+pub fn owner_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn owner_only(_path: &Path) -> io::Result<()> {
+pub fn owner_only(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

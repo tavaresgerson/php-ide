@@ -90,6 +90,10 @@ pub(crate) enum Action {
     Refresh,
     /// The Environments dialog of a collection.
     Environments(PathBuf),
+    /// The Session dialog of a collection (cookies, tokens, variables kept
+    /// by the IDE, its limits).
+    Session(PathBuf),
+    GlobalEnvironments,
     ImportPostman,
     /// New request from a curl command, in this folder.
     CurlRequest(PathBuf),
@@ -357,6 +361,23 @@ fn context_menu(app: &PhpIdeApp, ui: &mut egui::Ui, row: &Row, actions: &mut Vec
         && menu_item(ui, Some(IconId::Variable), "Environments…", "", true).clicked()
     {
         push(ui, actions, Action::Environments(path.clone()));
+    }
+    if row.kind == Kind::Collection
+        && menu_item(ui, Some(IconId::Variable), "Global Environments…", "", true).clicked()
+    {
+        push(ui, actions, Action::GlobalEnvironments);
+    }
+    if row.kind == Kind::Collection
+        && menu_item(
+            ui,
+            Some(IconId::Cookie),
+            "Session (Cookies, Tokens)…",
+            "",
+            true,
+        )
+        .clicked()
+    {
+        push(ui, actions, Action::Session(path.clone()));
     }
     if matches!(row.kind, Kind::Collection | Kind::Folder)
         && menu_item(ui, Some(IconId::Book), "Export Documentation…", "", true).clicked()
@@ -1053,6 +1074,8 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             app.http.status.clear();
         }
         Action::Environments(root) => super::open_environments(app, &root),
+        Action::Session(root) => super::open_session(app, &root),
+        Action::GlobalEnvironments => super::open_globals(app),
         Action::ImportPostman => {
             app.http.import_dialog = Some(super::dialogs::ImportDialog::new(
                 super::dialogs::ImportKind::Postman,
