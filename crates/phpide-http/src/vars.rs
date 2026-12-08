@@ -168,7 +168,7 @@ pub fn references(text: &str) -> Vec<(Range<usize>, String)> {
     out
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     if getrandom::fill(&mut bytes).is_err() {
         // A clock-based fallback; good enough for test data.

@@ -20,8 +20,15 @@ percent-encoding = "2"
 base64 = "0.22"
 # PKCE (S256) and random values ($guid, boundaries, OAuth 2 state);
 # Digest authentication.
-sha2 = "0.10"
+sha2 = { version = "0.11", features = ["oid"] }
 getrandom = "0.3"
+# The auth modes that sign (L-25): NTLMv2 (MD4, HMAC-MD5), AWS Signature
+# v4, OAuth 1.0a (HMAC-SHA1/256/512, RSA-SHA1/256/512), WSSE, Akamai
+# EdgeGrid — RustCrypto, pure Rust.
+hmac = "0.13"
+md4 = "0.11"
+sha1 = { version = "0.11", features = ["oid"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 # Scripts, assertions and tests (Phase 20, D15 a): QuickJS, embedded.
 rquickjs = "0.15"
 # HTTP/2 (L-22): the IDE's own framing on the blocking connection, with
@@ -38,7 +45,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 # encrypted, and OpenSSL's traditional form with its MD5-derived key and
 # AES or 3DES in CBC mode); PKCS#12/PFX files.
 pkcs8 = { version = "0.11", features = ["encryption", "pkcs5", "std"] }
-md-5 = "0.10"
+md-5 = "0.11"
 aes = "0.8"
 cbc = { version = "0.1", features = ["std"] }
 des = "0.8"

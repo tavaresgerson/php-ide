@@ -13,6 +13,9 @@
 //! - [`vars`], [`secrets`] and [`prepare`]: variables by Bruno's
 //!   precedence, secret values kept out of Git, and a request turned into
 //!   the bytes to send; [`oauth2`] gets the tokens.
+//! - [`sign`]: the auth modes that sign or answer a challenge besides
+//!   Digest and OAuth 2 — [`ntlm`], [`aws`] (Signature v4), [`oauth1`],
+//!   [`wsse`] and [`edgegrid`] (L-25).
 //! - [`client`], [`cookies`] and [`digest`]: the HTTP transport, with
 //!   [`h2`] (HTTP/2) and [`h3`] (HTTP/3), [`tls`] (CA and client
 //!   certificates), [`proxy`] (HTTP, HTTPS, SOCKS) and [`body`] (bodies
@@ -26,6 +29,9 @@
 //!   [`runner`]'s collection and folder runs.
 //! - [`testing`]: an HTTP server for tests.
 
+#[cfg(test)]
+mod auth_tests;
+pub mod aws;
 pub mod body;
 pub mod bru;
 pub mod bru_example;
@@ -37,12 +43,15 @@ pub mod convert;
 pub mod cookies;
 pub mod digest;
 pub mod docs;
+pub mod edgegrid;
 pub mod exec;
 pub mod graphql;
 pub mod h2;
 pub mod h3;
 pub mod json;
 pub mod model;
+pub mod ntlm;
+pub mod oauth1;
 pub mod oauth2;
 pub mod ops;
 pub mod postman;
@@ -51,6 +60,7 @@ pub mod proxy;
 pub mod runner;
 pub mod script;
 pub mod secrets;
+pub mod sign;
 #[doc(hidden)]
 pub mod testing;
 pub mod tls;
@@ -58,5 +68,6 @@ pub mod tls;
 mod transport_tests;
 pub mod vars;
 mod wire;
+pub mod wsse;
 pub mod yaml;
 pub mod yaml_map;

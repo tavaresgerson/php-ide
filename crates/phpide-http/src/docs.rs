@@ -136,7 +136,12 @@ fn auth_label(auth: &Auth) -> &'static str {
         AuthMode::Digest => "Digest",
         AuthMode::ApiKey => "API key",
         AuthMode::OAuth2 => "OAuth 2.0",
-        _ => "Other",
+        AuthMode::OAuth1 => "OAuth 1.0",
+        AuthMode::AwsV4 => "AWS Signature v4",
+        AuthMode::Ntlm => "NTLM",
+        AuthMode::Wsse => "WSSE",
+        AuthMode::EdgeGrid => "Akamai EdgeGrid",
+        AuthMode::Other(_) => "Other",
     }
 }
 

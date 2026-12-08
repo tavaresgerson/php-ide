@@ -462,7 +462,91 @@ fn read_auth(doc: &BruDoc, mode: AuthMode) -> Auth {
                 auto_refresh_token: flag("auto_refresh_token", false),
             }
         }),
+        ntlm: doc.has("auth:ntlm").then(|| Ntlm {
+            username: get(doc, "auth:ntlm", "username"),
+            password: get(doc, "auth:ntlm", "password"),
+            domain: get(doc, "auth:ntlm", "domain"),
+        }),
+        awsv4: doc.has("auth:awsv4").then(|| {
+            let g = |key: &str| get(doc, "auth:awsv4", key);
+            AwsV4 {
+                access_key_id: g("accessKeyId"),
+                secret_access_key: g("secretAccessKey"),
+                session_token: g("sessionToken"),
+                service: g("service"),
+                region: g("region"),
+                profile_name: g("profileName"),
+            }
+        }),
+        oauth1: doc.has("auth:oauth1").then(|| {
+            let g = |key: &str| get(doc, "auth:oauth1", key);
+            let key = g("private_key");
+            let file = key
+                .strip_prefix("@file(")
+                .and_then(|k| k.strip_suffix(')'))
+                .map(str::to_string);
+            OAuth1 {
+                consumer_key: g("consumer_key"),
+                consumer_secret: g("consumer_secret"),
+                access_token: g("access_token"),
+                token_secret: g("token_secret"),
+                callback_url: g("callback_url"),
+                verifier: g("verifier"),
+                signature_method: g("signature_method"),
+                private_key_file: file.is_some(),
+                private_key: file.unwrap_or(key),
+                timestamp: g("timestamp"),
+                nonce: g("nonce"),
+                version: g("version"),
+                realm: g("realm"),
+                placement: g("placement"),
+                include_body_hash: g("include_body_hash") == "true",
+            }
+        }),
+        wsse: creds("auth:wsse"),
+        edgegrid: doc.has("auth:akamai-edgegrid").then(|| {
+            let g = |key: &str| get(doc, "auth:akamai-edgegrid", key);
+            EdgeGrid {
+                access_token: g("accessToken"),
+                client_token: g("clientToken"),
+                client_secret: g("clientSecret"),
+                nonce: g("nonce"),
+                timestamp: g("timestamp"),
+                base_url: g("baseURL"),
+                headers_to_sign: g("headersToSign"),
+                max_body_size: g("maxBodySize"),
+            }
+        }),
     }
+}
+
+/// `auth:oauth1` as Bruno writes it (`jsonToBru`).
+fn oauth1_block(o: &OAuth1) -> String {
+    let key = if o.private_key_file {
+        format!("@file({})", o.private_key)
+    } else {
+        o.private_key.clone()
+    };
+    let body_hash = o.include_body_hash.to_string();
+    fixed_block(
+        "auth:oauth1",
+        &[
+            ("consumer_key", &o.consumer_key),
+            ("consumer_secret", &o.consumer_secret),
+            ("access_token", &o.access_token),
+            ("token_secret", &o.token_secret),
+            ("callback_url", &o.callback_url),
+            ("verifier", &o.verifier),
+            ("signature_method", &o.signature_method),
+            ("private_key", &key),
+            ("timestamp", &o.timestamp),
+            ("nonce", &o.nonce),
+            ("version", &o.version),
+            ("realm", &o.realm),
+            ("placement", &o.placement),
+            ("include_body_hash", &body_hash),
+        ],
+    )
 }
 
 fn fixed_block(name: &str, fields: &[(&str, &str)]) -> String {
@@ -596,6 +680,65 @@ fn write_auth(doc: &mut BruDoc, old: &Auth, new: &Auth, order: &[&str]) {
     }
     if old.oauth2 != new.oauth2 {
         doc.put("auth:oauth2", new.oauth2.as_ref().map(oauth2_block), order);
+    }
+    if old.ntlm != new.ntlm {
+        let block = new.ntlm.as_ref().map(|n| {
+            fixed_block(
+                "auth:ntlm",
+                &[
+                    ("username", &n.username),
+                    ("password", &n.password),
+                    ("domain", &n.domain),
+                ],
+            )
+        });
+        doc.put("auth:ntlm", block, order);
+    }
+    if old.awsv4 != new.awsv4 {
+        let block = new.awsv4.as_ref().map(|a| {
+            fixed_block(
+                "auth:awsv4",
+                &[
+                    ("accessKeyId", &a.access_key_id),
+                    ("secretAccessKey", &a.secret_access_key),
+                    ("sessionToken", &a.session_token),
+                    ("service", &a.service),
+                    ("region", &a.region),
+                    ("profileName", &a.profile_name),
+                ],
+            )
+        });
+        doc.put("auth:awsv4", block, order);
+    }
+    if old.oauth1 != new.oauth1 {
+        doc.put("auth:oauth1", new.oauth1.as_ref().map(oauth1_block), order);
+    }
+    if old.wsse != new.wsse {
+        let block = new.wsse.as_ref().map(|c| {
+            fixed_block(
+                "auth:wsse",
+                &[("username", &c.username), ("password", &c.password)],
+            )
+        });
+        doc.put("auth:wsse", block, order);
+    }
+    if old.edgegrid != new.edgegrid {
+        let block = new.edgegrid.as_ref().map(|e| {
+            fixed_block(
+                "auth:akamai-edgegrid",
+                &[
+                    ("accessToken", &e.access_token),
+                    ("clientToken", &e.client_token),
+                    ("clientSecret", &e.client_secret),
+                    ("nonce", &e.nonce),
+                    ("timestamp", &e.timestamp),
+                    ("baseURL", &e.base_url),
+                    ("headersToSign", &e.headers_to_sign),
+                    ("maxBodySize", &e.max_body_size),
+                ],
+            )
+        });
+        doc.put("auth:akamai-edgegrid", block, order);
     }
 }
 

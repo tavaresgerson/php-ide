@@ -10,7 +10,9 @@
 //! TLS, wait for the first byte, download).
 //!
 //! One connection per request (`Connection: close`): the IDE sends one
-//! request at a time, and a fresh connection measures every stage.
+//! request at a time, and a fresh connection measures every stage. NTLM is
+//! the exception (L-25): its handshake keeps the connection alive between
+//! its messages, over HTTP/1.1 ([`crate::ntlm`]).
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -147,6 +149,11 @@ pub struct Options {
     /// Bodies larger than this go to a temporary file
     /// ([`Response::body_file`]); `None` keeps them in memory.
     pub spill_after: Option<usize>,
+    /// NTLM credentials: the server's `401` with an NTLM challenge is
+    /// answered on the same connection (HTTP/1.1 whatever
+    /// [`Options::http_version`] says; redirects to another host go
+    /// without them).
+    pub ntlm: Option<crate::ntlm::Credentials>,
 }
 
 impl Default for Options {
@@ -162,6 +169,7 @@ impl Default for Options {
             user_agent: "phpide-http".into(),
             max_body: Some(512 << 20),
             spill_after: None,
+            ntlm: None,
         }
     }
 }
@@ -365,7 +373,12 @@ pub fn send(
             return Err(Error::Cancelled);
         }
         let url = Url::parse(&current.url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
-        let mut response = exchange(&current, &url, options, jar, cancel, deadline)?;
+        // NTLM stays with the host it was meant for, as Authorization does.
+        let ntlm = options
+            .ntlm
+            .as_ref()
+            .filter(|_| url.host_str().map(str::to_string) == first_host);
+        let mut response = exchange(&current, &url, options, ntlm, jar, cancel, deadline)?;
         if let Some(jar) = jar {
             if let Ok(mut jar) = jar.lock() {
                 for cookie in response.set_cookies() {
@@ -717,6 +730,7 @@ fn exchange(
     request: &WireRequest,
     url: &Url,
     options: &Options,
+    ntlm: Option<&crate::ntlm::Credentials>,
     jar: Option<&Mutex<CookieJar>>,
     cancel: &CancelToken,
     deadline: Option<Instant>,
@@ -736,7 +750,12 @@ fn exchange(
         .port_or_known_default()
         .unwrap_or(if https { 443 } else { 80 });
     let proxy = options.proxy.try_for_url(url)?;
-    let version = options.http_version;
+    // NTLM authenticates a connection: HTTP/1.1 only (see crate::ntlm).
+    let version = if ntlm.is_some() {
+        HttpVersion::Http1
+    } else {
+        options.http_version
+    };
     let headers = common_headers(request, url, options, jar);
     let head_only = request.method == "HEAD";
 
@@ -784,19 +803,33 @@ fn exchange(
     };
     let prior_knowledge = !https && version == HttpVersion::Http2;
     let mut timings = Timings::default();
-    let conn = open(
-        url,
-        &host,
-        port,
-        https,
-        proxy.as_ref(),
-        prior_knowledge,
-        alpn,
-        options,
-        cancel,
-        deadline,
-        &mut timings,
-    )?;
+    let proxy_ntlm_before = proxy.as_ref().is_some_and(crate::ntlm::proxy_wants_ntlm);
+    let connect = |timings: &mut Timings| {
+        open(
+            url,
+            &host,
+            port,
+            https,
+            proxy.as_ref(),
+            prior_knowledge,
+            alpn,
+            options,
+            cancel,
+            deadline,
+            timings,
+        )
+    };
+    let conn = match connect(&mut timings) {
+        // The proxy asked for NTLM on the CONNECT (and may have closed the
+        // connection), or no longer does: once more, the other way.
+        Err(Error::Proxy(_))
+            if proxy_ntlm_before != proxy.as_ref().is_some_and(crate::ntlm::proxy_wants_ntlm) =>
+        {
+            timings = Timings::default();
+            connect(&mut timings)?
+        }
+        other => other?,
+    };
     let use_h2 = if https {
         if version == HttpVersion::Http2 {
             // Asked for: HTTP/2 even without ALPN, but not against a
@@ -829,18 +862,55 @@ fn exchange(
         )?
     } else {
         let upgrade = !https && version == HttpVersion::Http2Upgrade && conn.absolute.is_none();
-        exchange_h1(
+        let absolute = conn.absolute.clone();
+        let response = exchange_h1(
             request,
             url,
             conn,
-            headers,
+            headers.clone(),
             options,
+            ntlm,
             head_only,
             upgrade,
             cancel,
             deadline,
             &mut timings,
-        )?
+        )?;
+        // The proxy wants NTLM for plain HTTP (or no longer does): a new
+        // connection, the other way (a 407 after it is the proxy's last
+        // word).
+        let switch = absolute.as_ref().filter(|p| {
+            response.status == 407 && !p.username().is_empty() && {
+                let wants = crate::ntlm::proxy_wants_ntlm(p);
+                let offered = crate::ntlm::is_offered(&response.headers, "proxy-authenticate");
+                if !wants && offered {
+                    crate::ntlm::remember_ntlm_proxy(p);
+                }
+                if wants && !offered {
+                    crate::ntlm::forget_ntlm_proxy(p);
+                }
+                wants != offered
+            }
+        });
+        if switch.is_some() {
+            timings = Timings::default();
+            let conn = connect(&mut timings)?;
+            exchange_h1(
+                request,
+                url,
+                conn,
+                headers,
+                options,
+                ntlm,
+                head_only,
+                false,
+                cancel,
+                deadline,
+                &mut timings,
+            )?
+        } else {
+            response
+        }
     };
     response.timings.total = started.elapsed();
     if https {
@@ -897,13 +967,133 @@ fn response(
     })
 }
 
+/// An NTLM handshake on the connection: with the server (`401`,
+/// `Authorization`) or with a proxy that takes plain HTTP (`407`,
+/// `Proxy-Authorization`).
+struct NtlmHandshake {
+    credentials: crate::ntlm::Credentials,
+    /// `Authorization` or `Proxy-Authorization`.
+    header: &'static str,
+    /// `WWW-Authenticate` or `Proxy-Authenticate`.
+    challenge_header: &'static str,
+    status: u16,
+    stage: Stage,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Stage {
+    /// NEGOTIATE goes with the next request.
+    Start,
+    /// NEGOTIATE sent: the answer should be the challenge.
+    Negotiated,
+    /// AUTHENTICATE goes with the next request.
+    Challenged(crate::ntlm::Challenge),
+    Done,
+}
+
+impl NtlmHandshake {
+    fn server(credentials: &crate::ntlm::Credentials) -> NtlmHandshake {
+        NtlmHandshake {
+            credentials: credentials.clone(),
+            header: "Authorization",
+            challenge_header: "www-authenticate",
+            status: 401,
+            stage: Stage::Start,
+        }
+    }
+
+    fn proxy(credentials: crate::ntlm::Credentials) -> NtlmHandshake {
+        NtlmHandshake {
+            credentials,
+            header: "Proxy-Authorization",
+            challenge_header: "proxy-authenticate",
+            status: 407,
+            stage: Stage::Start,
+        }
+    }
+
+    /// The header for the next request, and the stage after it.
+    fn next(&mut self, headers: &mut Vec<(String, String)>) {
+        let message = match &self.stage {
+            Stage::Start => {
+                self.stage = Stage::Negotiated;
+                crate::ntlm::negotiate()
+            }
+            Stage::Challenged(challenge) => {
+                let m = crate::ntlm::authenticate(&self.credentials, challenge);
+                self.stage = Stage::Done;
+                m
+            }
+            Stage::Negotiated | Stage::Done => return,
+        };
+        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(self.header));
+        headers.push((self.header.into(), crate::ntlm::header_value(&message)));
+    }
+
+    /// Whether `status`/`headers` is the challenge awaited; if so the next
+    /// request carries the answer.
+    fn challenged(&mut self, status: u16, headers: &[(String, String)]) -> bool {
+        if self.stage != Stage::Negotiated || status != self.status {
+            return false;
+        }
+        match crate::ntlm::challenge_in(headers, self.challenge_header) {
+            Some(c) => {
+                self.stage = Stage::Challenged(c);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Whether the server keeps the connection open after this response.
+pub(crate) fn persistent(version: &str, headers: &[(String, String)]) -> bool {
+    let says = |name: &str, what: &str| {
+        header(headers, name)
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(what)))
+    };
+    if says("connection", "close") || says("proxy-connection", "close") {
+        return false;
+    }
+    version != "HTTP/1.0" || says("connection", "keep-alive")
+}
+
+/// Reads and drops a body (a challenge's), leaving the connection at the
+/// next response; `false` when the body runs until the connection closes.
+pub(crate) fn skip_body<R: std::io::Read>(
+    input: &mut Input<R>,
+    status: u16,
+    headers: &[(String, String)],
+    head_only: bool,
+    cancel: &CancelToken,
+) -> Result<bool, Error> {
+    let mut sink = Sink::new(None, Some(16 << 20));
+    if head_only || status == 204 || status == 304 || (100..200).contains(&status) {
+        return Ok(true);
+    }
+    if header(headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        input.chunked(&mut sink, cancel)?;
+        return Ok(true);
+    }
+    match header(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(length) => {
+            input.exact(length, &mut sink, cancel)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exchange_h1(
     request: &WireRequest,
     url: &Url,
     conn: Connection,
-    mut headers: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
     options: &Options,
+    ntlm: Option<&crate::ntlm::Credentials>,
     head_only: bool,
     upgrade: bool,
     cancel: &CancelToken,
@@ -911,7 +1101,7 @@ fn exchange_h1(
     timings: &mut Timings,
 ) -> Result<Response, Error> {
     let Connection {
-        mut io,
+        io,
         tcp,
         remote,
         tls,
@@ -930,55 +1120,111 @@ fn exchange_h1(
         }
         target
     };
+    let mut base = headers;
+    // A proxy that takes plain HTTP: Basic, or NTLM once it asked for it.
+    let mut proxy_ntlm = None;
     if let Some(p) = &absolute {
         if !p.username().is_empty() {
-            headers.push((
-                "Proxy-Authorization".into(),
-                crate::proxy::basic(p.username(), p.password().unwrap_or("")),
-            ));
+            match crate::ntlm::Credentials::from_url(p).filter(|_| crate::ntlm::proxy_wants_ntlm(p))
+            {
+                Some(credentials) => proxy_ntlm = Some(NtlmHandshake::proxy(credentials)),
+                None => base.push((
+                    "Proxy-Authorization".into(),
+                    crate::proxy::basic(p.username(), p.password().unwrap_or("")),
+                )),
+            }
         }
     }
-    if wants_length(request) {
-        headers.push(("Content-Length".into(), request.body.len().to_string()));
-    }
-    if upgrade {
-        use base64::Engine;
-        headers.push(("Connection".into(), "Upgrade, HTTP2-Settings".into()));
-        headers.push(("Upgrade".into(), "h2c".into()));
-        headers.push((
-            "HTTP2-Settings".into(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::h2::settings_payload()),
-        ));
-    } else {
-        headers.push(("Connection".into(), "close".into()));
-    }
-    let mut head = format!("{} {target} HTTP/1.1\r\n", request.method);
-    for (name, value) in &headers {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
-    arm(&tcp, deadline, "sending")?;
-    let mut out = Vec::with_capacity(head.len() + request.body.len());
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(&request.body);
-    send_all(&mut *io, &out, cancel, "sending")?;
-    let sent = Instant::now();
-
-    // The response.
-    arm(&tcp, deadline, "waiting")?;
+    let mut server_ntlm = ntlm.map(NtlmHandshake::server);
     let mut input = Input::new(io);
+    let mut headers;
     let (mut status, mut reason, mut version, mut response_headers, mut head_size);
+    let mut sent;
     loop {
-        (status, reason, version, response_headers, head_size) = input.head(cancel)?;
-        if timings.wait.is_zero() {
-            timings.wait = input.first_byte.unwrap_or_else(Instant::now) - sent;
+        headers = base.clone();
+        let proxy_ready = match &mut proxy_ntlm {
+            Some(h) => {
+                h.next(&mut headers);
+                h.stage == Stage::Done
+            }
+            None => true,
+        };
+        if proxy_ready {
+            if let Some(h) = &mut server_ntlm {
+                h.next(&mut headers);
+            }
         }
-        // 100 Continue and other informational answers come before it.
-        if !(100..200).contains(&status) || status == 101 {
+        // Another request follows when a NEGOTIATE went with this one.
+        let more = [&proxy_ntlm, &server_ntlm]
+            .iter()
+            .any(|h| h.as_ref().is_some_and(|h| h.stage == Stage::Negotiated));
+        if wants_length(request) {
+            headers.push(("Content-Length".into(), request.body.len().to_string()));
+        }
+        if more {
+            headers.push(("Connection".into(), "keep-alive".into()));
+            if proxy_ntlm.is_some() {
+                headers.push(("Proxy-Connection".into(), "keep-alive".into()));
+            }
+        } else if upgrade && server_ntlm.is_none() {
+            use base64::Engine;
+            headers.push(("Connection".into(), "Upgrade, HTTP2-Settings".into()));
+            headers.push(("Upgrade".into(), "h2c".into()));
+            headers.push((
+                "HTTP2-Settings".into(),
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(crate::h2::settings_payload()),
+            ));
+        } else {
+            headers.push(("Connection".into(), "close".into()));
+        }
+        let mut head = format!("{} {target} HTTP/1.1\r\n", request.method);
+        for (name, value) in &headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        arm(&tcp, deadline, "sending")?;
+        let mut out = Vec::with_capacity(head.len() + request.body.len());
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(&request.body);
+        send_all(&mut *input.inner, &out, cancel, "sending")?;
+        sent = Instant::now();
+        input.first_byte = None;
+
+        // The response.
+        arm(&tcp, deadline, "waiting")?;
+        loop {
+            (status, reason, version, response_headers, head_size) = input.head(cancel)?;
+            timings.wait = input.first_byte.unwrap_or_else(Instant::now) - sent;
+            // 100 Continue and other informational answers come before it.
+            if !(100..200).contains(&status) || status == 101 {
+                break;
+            }
+        }
+        if !more {
             break;
+        }
+        // A challenge: its body read, the answer on the same connection.
+        let challenged = proxy_ntlm
+            .as_mut()
+            .is_some_and(|h| h.challenged(status, &response_headers))
+            || server_ntlm
+                .as_mut()
+                .is_some_and(|h| h.challenged(status, &response_headers));
+        if !challenged {
+            break;
+        }
+        arm(&tcp, deadline, "download")?;
+        let delimited = skip_body(&mut input, status, &response_headers, head_only, cancel)?;
+        if !delimited || !persistent(&version, &response_headers) {
+            return Err(Error::Protocol(
+                "the server closed the connection in the middle of the NTLM handshake \
+                 (NTLM needs the connection kept alive)"
+                    .into(),
+            ));
         }
     }
     let mut sink = Sink::new(options.spill_after, options.max_body);
