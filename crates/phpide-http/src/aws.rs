@@ -354,9 +354,7 @@ impl std::fmt::Debug for ProfileKeys {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 fn file(var: &str, default: &str) -> Option<PathBuf> {
@@ -1318,16 +1316,10 @@ pub(crate) fn profile_from(
 /// Runs a profile's `credential_process` (its JSON: `AccessKeyId`,
 /// `SecretAccessKey`, `SessionToken`).
 fn credential_process(command: &str) -> Result<(String, String, String), String> {
-    let output = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", command])
-            .output()
-    } else {
-        std::process::Command::new("sh")
-            .args(["-c", command])
-            .output()
-    }
-    .map_err(|e| format!("credential_process: {e}"))?;
+    let output = std::process::Command::new("sh")
+        .args(["-c", command])
+        .output()
+        .map_err(|e| format!("credential_process: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "credential_process failed: {}",

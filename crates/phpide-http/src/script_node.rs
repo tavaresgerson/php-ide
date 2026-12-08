@@ -737,13 +737,10 @@ pub fn stat(path: &Path, follow: bool) -> serde_json::Value {
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
     };
-    #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode()
     };
-    #[cfg(not(unix))]
-    let mode = if meta.is_dir() { 0o40755 } else { 0o100644 };
     serde_json::json!({
         "file": meta.is_file(),
         "dir": meta.is_dir(),
