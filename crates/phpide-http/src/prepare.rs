@@ -160,6 +160,8 @@ pub struct Prepared {
     pub digest: Option<(String, String)>,
     /// NTLM: the credentials for the handshake the transport does.
     pub ntlm: Option<crate::ntlm::Credentials>,
+    /// AWS v4: the keys the request was signed with (Copy as cURL).
+    pub aws: Option<crate::aws::Config>,
     /// What the IDE could not do (an auth or body it does not support).
     pub warnings: Vec<String>,
     /// The request's own HTTP version (its `httpVersion` setting).
@@ -520,7 +522,8 @@ pub fn prepare(request: &Request, ctx: &Context, vars: &Vars) -> Result<Prepared
         vars,
         root: &ctx.root,
     };
-    prepared.ntlm = crate::sign::apply(auth, &signing, &mut prepared.wire, &mut prepared.warnings)?;
+    let signed = crate::sign::apply(auth, &signing, &mut prepared.wire, &mut prepared.warnings)?;
+    (prepared.ntlm, prepared.aws) = (signed.ntlm, signed.aws);
     Ok(prepared)
 }
 

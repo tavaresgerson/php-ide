@@ -428,11 +428,65 @@ pub struct NtlmProxy {
     /// `CONNECT host:port`, `GET http://…`, `407 Basic`, `NTLM 1`, `NTLM 3`.
     pub seen: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
+    /// An HTTPS proxy (`server.pem`), which wants NTLM bound to its
+    /// certificate.
+    tls: bool,
 }
 
 impl NtlmProxy {
     pub fn start() -> NtlmProxy {
         NtlmProxy::start_with(NtlmSetup::default())
+    }
+
+    /// An HTTPS proxy: TLS with `server.pem` (for `localhost`), NTLM with
+    /// the channel bindings of that certificate required.
+    pub fn start_tls(setup: NtlmSetup) -> NtlmProxy {
+        let config = super::net::server_config(
+            &super::net::TlsSetup {
+                alpn: vec![b"http/1.1".to_vec()],
+                client_auth: false,
+            },
+            false,
+        );
+        let certs = crate::tls::read_certificates(&super::net::tls_dir().join("server.pem"))
+            .expect("server.pem");
+        let channel = ntlm::tls_server_end_point(certs[0].as_ref());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a proxy port");
+        let addr = listener.local_addr().expect("proxy port");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen2, stop2) = (seen.clone(), stop.clone());
+        let ids = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
+                let seen = seen2.clone();
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let mut stream = rustls::StreamOwned::new(conn, stream);
+                    while stream.conn.is_handshaking() {
+                        if stream.conn.complete_io(&mut stream.sock).is_err() {
+                            return;
+                        }
+                    }
+                    proxy_connection(stream, id, &seen, setup, Some(channel))
+                });
+            }
+        });
+        NtlmProxy {
+            addr,
+            seen,
+            stop,
+            tls: true,
+        }
     }
 
     pub fn start_with(setup: NtlmSetup) -> NtlmProxy {
@@ -450,19 +504,33 @@ impl NtlmProxy {
                 let Ok(stream) = stream else { continue };
                 let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
                 let seen = seen2.clone();
-                std::thread::spawn(move || proxy_connection(stream, id, &seen, setup));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                std::thread::spawn(move || proxy_connection(stream, id, &seen, setup, None));
             }
         });
-        NtlmProxy { addr, seen, stop }
+        NtlmProxy {
+            addr,
+            seen,
+            stop,
+            tls: false,
+        }
     }
 
-    /// `http://DOMAIN%5Cuser:password@127.0.0.1:<port>`.
+    /// `http://DOMAIN%5Cuser:password@127.0.0.1:<port>`
+    /// (`https://…@localhost:<port>` for the HTTPS proxy).
     pub fn url(&self) -> String {
-        format!(
-            "http://{NTLM_DOMAIN}%5C{NTLM_USER}:{}@{}",
-            crate::sign::encode_rfc3986(NTLM_PASSWORD),
-            self.addr
-        )
+        let password = crate::sign::encode_rfc3986(NTLM_PASSWORD);
+        if self.tls {
+            format!(
+                "https://{NTLM_DOMAIN}%5C{NTLM_USER}:{password}@localhost:{}",
+                self.addr.port()
+            )
+        } else {
+            format!(
+                "http://{NTLM_DOMAIN}%5C{NTLM_USER}:{password}@{}",
+                self.addr
+            )
+        }
     }
 
     pub fn seen(&self) -> Vec<String> {
@@ -490,6 +558,72 @@ fn tunnel(client: TcpStream, server: TcpStream) {
     let _ = std::io::copy(&mut server, &mut client);
     let _ = client.shutdown(std::net::Shutdown::Write);
     let _ = up.join();
+}
+
+/// The proxy's client connection: plain or TLS.
+trait ProxyClient: Read + Write + Sized {
+    /// Joins it to `server` until one side closes.
+    fn splice(self, server: TcpStream);
+}
+
+impl ProxyClient for TcpStream {
+    fn splice(self, server: TcpStream) {
+        tunnel(self, server)
+    }
+}
+
+impl ProxyClient for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    /// One thread, both ways, with short read timeouts (the TLS stream is
+    /// not shared between threads).
+    fn splice(mut self, mut server: TcpStream) {
+        let tick = Some(Duration::from_millis(20));
+        let _ = self.sock.set_read_timeout(tick);
+        let _ = server.set_read_timeout(tick);
+        let waiting = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        };
+        let mut buf = [0u8; 16384];
+        let mut last = std::time::Instant::now();
+        loop {
+            let mut moved = false;
+            match self.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if server.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    moved = true;
+                }
+                Err(e) if waiting(&e) => {}
+                Err(_) => break,
+            }
+            match server.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if self
+                        .write_all(&buf[..n])
+                        .and_then(|_| self.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    moved = true;
+                }
+                Err(e) if waiting(&e) => {}
+                Err(_) => break,
+            }
+            if moved {
+                last = std::time::Instant::now();
+            } else if last.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+        }
+        self.conn.send_close_notify();
+        let _ = self.flush();
+    }
 }
 
 /// Reads one response (head and a Content-Length or chunked body) from
@@ -529,8 +663,13 @@ fn read_response(server: &mut TcpStream) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn proxy_connection(mut client: TcpStream, id: usize, seen: &Mutex<Vec<String>>, setup: NtlmSetup) {
-    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+fn proxy_connection<C: ProxyClient>(
+    mut client: C,
+    id: usize,
+    seen: &Mutex<Vec<String>>,
+    setup: NtlmSetup,
+    channel: Option<[u8; 16]>,
+) {
     let note = |s: String| {
         if let Ok(mut seen) = seen.lock() {
             seen.push(s);
@@ -561,7 +700,7 @@ fn proxy_connection(mut client: TcpStream, id: usize, seen: &Mutex<Vec<String>>,
                 407,
                 "Proxy-Authenticate",
                 setup,
-                None,
+                channel,
             );
             note(format!("{} {kind}", value.split(' ').next().unwrap_or("")));
             if let Err(reply) = answer {
@@ -581,7 +720,7 @@ fn proxy_connection(mut client: TcpStream, id: usize, seen: &Mutex<Vec<String>>,
             };
             let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
             let _ = server.write_all(&rest);
-            tunnel(client, server);
+            client.splice(server);
             return;
         }
         note(format!("{} {}", request.method, request.target));

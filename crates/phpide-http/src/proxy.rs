@@ -237,7 +237,9 @@ pub(crate) fn default_port(kind: Kind) -> u16 {
 /// A `CONNECT` tunnel to `host:port`; returns what came after the proxy's
 /// answer (the start of the tunnel's bytes). The proxy's credentials go as
 /// Basic; a proxy that asks for NTLM (or Negotiate, L-25) is remembered,
-/// and the transport connects again to do the handshake on the `CONNECT`.
+/// and the transport connects again to do the handshake on the `CONNECT`
+/// (bound to an HTTPS proxy's certificate, `channel`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_tunnel(
     io: &mut dyn Io,
     proxy: &Url,
@@ -245,6 +247,7 @@ pub(crate) fn connect_tunnel(
     port: u16,
     user_agent: &str,
     allow_ntlm_v1: bool,
+    channel: Option<[u8; 16]>,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
     let authority = if host.contains(':') {
@@ -263,7 +266,7 @@ pub(crate) fn connect_tunnel(
                 scheme,
                 crate::ntlm::Binding {
                     spn: proxy.host_str().map(|h| format!("HTTP/{h}")),
-                    channel: None,
+                    channel,
                 },
             )
         });

@@ -104,6 +104,7 @@ impl PhpIdeApp {
         let verify_tls = self.http.verify_tls;
         let prefs = self.http.prefs.clone();
         let spill_after = self.http.spill_after;
+        let asks = self.http.mfa.asks.clone();
         let description = format!("HTTP run: {}", config.name);
         let label = description.clone();
         let starter: TaskStarter = Arc::new(move || {
@@ -114,6 +115,7 @@ impl PhpIdeApp {
                 secrets.clone(),
                 prefs.clone(),
             );
+            let asks = asks.clone();
             phpide_exec::spawn_task(label.clone(), move |out| {
                 let cancel = CancelToken::new();
                 let stop = cancel.clone();
@@ -127,7 +129,11 @@ impl PhpIdeApp {
                     cancel: &cancel,
                     open_url: &open,
                 };
-                match runner::run(&plan, &shared, &mut |line| out.line(line)) {
+                let mfa = asks.prompt(cancel.clone());
+                let report = phpide_http::aws::with_mfa_prompt(mfa, || {
+                    runner::run(&plan, &shared, &mut |line| out.line(line))
+                });
+                match report {
                     Ok(report) => i32::from(report.failed() > 0),
                     Err(e) => {
                         out.err_line(e);

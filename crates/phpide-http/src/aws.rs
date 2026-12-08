@@ -175,15 +175,9 @@ fn canonical_path(path: &str, s3: bool) -> String {
     out
 }
 
-/// Signs `wire` in place: the `X-Amz-*` headers and `Authorization`.
-/// `datetime` (`20150830T123600Z`) is for tests; without it the request's
-/// `X-Amz-Date`, or now.
-pub fn sign(config: &Config, wire: &mut WireRequest, datetime: Option<&str>) -> Result<(), String> {
-    if config.access_key_id.trim().is_empty() || config.secret_access_key.trim().is_empty() {
-        return Err("the access key ID and the secret access key are required".into());
-    }
-    let url = url::Url::parse(&wire.url).map_err(|e| format!("invalid URL: {e}"))?;
-    let host = crate::sign::host_header(&url);
+/// The service and the region a request is signed for: the configured
+/// ones, or `aws4`'s guesses from the host (`us-east-1` at last).
+pub fn scope_of(config: &Config, url: &url::Url) -> (String, String) {
     let (host_service, host_region) = from_host(url.host_str().unwrap_or_default());
     let service = match config.service.trim() {
         "" => host_service,
@@ -199,6 +193,19 @@ pub fn sign(config: &Config, wire: &mut WireRequest, datetime: Option<&str>) -> 
     } else {
         service
     };
+    (service, region)
+}
+
+/// Signs `wire` in place: the `X-Amz-*` headers and `Authorization`.
+/// `datetime` (`20150830T123600Z`) is for tests; without it the request's
+/// `X-Amz-Date`, or now.
+pub fn sign(config: &Config, wire: &mut WireRequest, datetime: Option<&str>) -> Result<(), String> {
+    if config.access_key_id.trim().is_empty() || config.secret_access_key.trim().is_empty() {
+        return Err("the access key ID and the secret access key are required".into());
+    }
+    let url = url::Url::parse(&wire.url).map_err(|e| format!("invalid URL: {e}"))?;
+    let host = crate::sign::host_header(&url);
+    let (service, region) = scope_of(config, &url);
     let s3 = service == "s3";
     wire.headers
         .retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
@@ -390,9 +397,68 @@ pub struct Profiles {
     pub sso_cache: Option<PathBuf>,
     pub sts_endpoint: Option<String>,
     pub sso_endpoint: Option<String>,
-    /// `credential_source = Environment`: these variables (the process's
-    /// when `None`).
+    /// SSO-OIDC, where an expired SSO token is renewed.
+    pub oidc_endpoint: Option<String>,
+    /// The environment's variables (`AWS_ACCESS_KEY_ID`, the container's
+    /// and the instance metadata's): these, or the process's when `None`.
     pub environment: Option<HashMap<String, String>>,
+}
+
+/// Profiles the IDE uses instead of the standard ones (the gates').
+static OVERRIDE: std::sync::Mutex<Option<Profiles>> = std::sync::Mutex::new(None);
+
+/// Replaces (or with `None`, restores) the standard profiles for
+/// [`profile`] and [`default_chain`] — for tests.
+#[doc(hidden)]
+pub fn override_profiles(profiles: Option<Profiles>) {
+    if let Ok(mut o) = OVERRIDE.lock() {
+        *o = profiles;
+    }
+}
+
+fn current() -> Profiles {
+    OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|o| o.clone())
+        .unwrap_or_else(|| {
+            if cfg!(test) {
+                // The crate's tests never read the machine's AWS setup.
+                Profiles {
+                    credentials: None,
+                    config: None,
+                    sso_cache: None,
+                    environment: Some(
+                        [("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string())].into(),
+                    ),
+                    ..Profiles::standard()
+                }
+            } else {
+                Profiles::standard()
+            }
+        })
+}
+
+/// What asks the user for an MFA code (the IDE's dialog), for the
+/// requests sent on this thread.
+pub type MfaPrompt = dyn Fn(&str) -> Option<String>;
+
+thread_local! {
+    static MFA_PROMPT: std::cell::RefCell<Option<std::rc::Rc<MfaPrompt>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `prompt` asking for MFA codes on this thread.
+pub fn with_mfa_prompt<R>(prompt: std::rc::Rc<MfaPrompt>, f: impl FnOnce() -> R) -> R {
+    let before = MFA_PROMPT.with(|p| p.replace(Some(prompt)));
+    let out = f();
+    MFA_PROMPT.with(|p| *p.borrow_mut() = before);
+    out
+}
+
+fn ask_mfa(text: &str) -> Option<Option<String>> {
+    let prompt = MFA_PROMPT.with(|p| p.borrow().clone())?;
+    Some(prompt(text))
 }
 
 type Sections = HashMap<String, HashMap<String, String>>;
@@ -463,14 +529,45 @@ fn xml_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn http(wire: &WireRequest) -> Result<crate::client::Response, String> {
+    http_with(wire, 30, true)
+}
+
+/// A call to AWS (or to the metadata services, `proxy` off).
+fn http_with(
+    wire: &WireRequest,
+    seconds: u64,
+    proxy: bool,
+) -> Result<crate::client::Response, String> {
     let options = crate::client::Options {
-        timeout: Some(std::time::Duration::from_secs(30)),
-        proxy: crate::client::Proxy::from_env(),
+        timeout: Some(std::time::Duration::from_secs(seconds)),
+        proxy: if proxy {
+            crate::client::Proxy::from_env()
+        } else {
+            crate::client::Proxy::none()
+        },
         ..crate::client::Options::default()
     };
     crate::client::send(wire, &options, None, &crate::client::CancelToken::new())
         .map_err(|e| e.to_string())
 }
+
+/// `AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration` (the container
+/// and instance metadata services' JSON).
+fn metadata_keys(json: &serde_json::Value) -> Option<ProfileKeys> {
+    let text = |k: &str| json[k].as_str().unwrap_or_default().to_string();
+    let keys = ProfileKeys {
+        access_key_id: text("AccessKeyId"),
+        secret_access_key: text("SecretAccessKey"),
+        session_token: text("Token"),
+        region: String::new(),
+        expiration: json["Expiration"].as_str().and_then(parse_time),
+    };
+    (!keys.access_key_id.is_empty()).then_some(keys)
+}
+
+/// The instance metadata service did not answer (until then: no second
+/// wait for it).
+static IMDS_DOWN: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
 
 impl Profiles {
     /// The files and endpoints the AWS CLI and SDKs use.
@@ -482,8 +579,147 @@ impl Profiles {
             sso_cache: home().map(|h| h.join(".aws").join("sso").join("cache")),
             sts_endpoint: env("AWS_ENDPOINT_URL_STS").or_else(|| env("AWS_ENDPOINT_URL")),
             sso_endpoint: env("AWS_ENDPOINT_URL_SSO").or_else(|| env("AWS_ENDPOINT_URL")),
+            oidc_endpoint: env("AWS_ENDPOINT_URL_SSO_OIDC").or_else(|| env("AWS_ENDPOINT_URL")),
             environment: None,
         }
+    }
+
+    fn env(&self, k: &str) -> String {
+        match &self.environment {
+            Some(env) => env.get(k).cloned().unwrap_or_default(),
+            None => std::env::var(k).unwrap_or_default(),
+        }
+    }
+
+    /// The SDKs' default chain, for an AWS auth without keys or profile:
+    /// the environment's keys, `AWS_PROFILE` (or `default`) from the
+    /// shared files, the container's credentials, the instance metadata.
+    pub fn default_chain(&self) -> Result<Option<ProfileKeys>, String> {
+        if let Ok(keys) = self.environment_keys() {
+            return Ok(Some(keys));
+        }
+        let named = self.env("AWS_PROFILE");
+        let name = if named.is_empty() { "default" } else { &named };
+        let credentials = Profiles::read(&self.credentials);
+        let config = Profiles::read(&self.config);
+        match self.resolve_in(name, &credentials, &config, 0) {
+            Ok(keys) => return Ok(Some(keys)),
+            Err(e) if !named.is_empty() => return Err(e),
+            Err(_) => {}
+        }
+        if !self
+            .env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+            .is_empty()
+            || !self.env("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_empty()
+        {
+            return self.container_keys().map(Some);
+        }
+        Ok(self.imds_keys().ok())
+    }
+
+    /// The container's credentials (ECS, EKS Pod Identity):
+    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `…_FULL_URI`, with
+    /// `AWS_CONTAINER_AUTHORIZATION_TOKEN` (or the `…_TOKEN_FILE`'s).
+    pub fn container_keys(&self) -> Result<ProfileKeys, String> {
+        let relative = self.env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+        let url = if relative.is_empty() {
+            self.env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+        } else {
+            format!("http://169.254.170.2{relative}")
+        };
+        if url.is_empty() {
+            return Err("credential_source = EcsContainer, but neither \
+                        AWS_CONTAINER_CREDENTIALS_RELATIVE_URI nor …_FULL_URI is set"
+                .into());
+        }
+        let mut wire = WireRequest::new("GET", &url);
+        let file = self.env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+        let token = if file.is_empty() {
+            self.env("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+        } else {
+            std::fs::read_to_string(&file)
+                .map_err(|e| format!("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE {file}: {e}"))?
+                .trim()
+                .to_string()
+        };
+        if !token.is_empty() {
+            wire.set_header("Authorization", token);
+        }
+        let response = http_with(&wire, 5, false)
+            .map_err(|e| format!("container credentials ({url}): {e}"))?;
+        if response.status != 200 {
+            return Err(format!(
+                "container credentials ({url}) answered {}",
+                response.status
+            ));
+        }
+        let json: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        metadata_keys(&json).ok_or_else(|| format!("container credentials ({url}): no keys"))
+    }
+
+    /// The instance's role credentials from the metadata service
+    /// (IMDSv2: a session token first), at
+    /// `AWS_EC2_METADATA_SERVICE_ENDPOINT` or `http://169.254.169.254`.
+    pub fn imds_keys(&self) -> Result<ProfileKeys, String> {
+        if self
+            .env("AWS_EC2_METADATA_DISABLED")
+            .eq_ignore_ascii_case("true")
+        {
+            return Err("the instance metadata service is off (AWS_EC2_METADATA_DISABLED)".into());
+        }
+        let endpoint = match self.env("AWS_EC2_METADATA_SERVICE_ENDPOINT") {
+            e if e.is_empty() => "http://169.254.169.254".to_string(),
+            e => e.trim_end_matches('/').to_string(),
+        };
+        let now = crate::sign::now().0;
+        if IMDS_DOWN
+            .lock()
+            .ok()
+            .and_then(|d| d.clone())
+            .is_some_and(|(e, until)| e == endpoint && until > now)
+        {
+            return Err(format!(
+                "the instance metadata service ({endpoint}) does not answer"
+            ));
+        }
+        let down = |e: String| {
+            if let Ok(mut d) = IMDS_DOWN.lock() {
+                *d = Some((endpoint.clone(), now + 300));
+            }
+            format!("the instance metadata service ({endpoint}): {e}")
+        };
+        let mut put = WireRequest::new("PUT", &format!("{endpoint}/latest/api/token"));
+        put.set_header("X-aws-ec2-metadata-token-ttl-seconds", "21600");
+        let token = http_with(&put, 1, false).map_err(down)?;
+        if token.status != 200 {
+            return Err(format!(
+                "the instance metadata service answered {} to the token",
+                token.status
+            ));
+        }
+        let token = String::from_utf8_lossy(&token.body).trim().to_string();
+        let get = |path: &str| {
+            let mut w = WireRequest::new(
+                "GET",
+                &format!("{endpoint}/latest/meta-data/iam/security-credentials/{path}"),
+            );
+            w.set_header("X-aws-ec2-metadata-token", token.clone());
+            http_with(&w, 2, false)
+        };
+        let roles = get("").map_err(|e| format!("instance metadata: {e}"))?;
+        let role = String::from_utf8_lossy(&roles.body)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if roles.status != 200 || role.is_empty() {
+            return Err("the instance has no role (instance metadata)".into());
+        }
+        let creds = get(&role).map_err(|e| format!("instance metadata: {e}"))?;
+        let json: serde_json::Value = serde_json::from_slice(&creds.body).unwrap_or_default();
+        metadata_keys(&json)
+            .ok_or_else(|| format!("instance metadata: no keys for the role {role}"))
     }
 
     fn read(path: &Option<PathBuf>) -> Sections {
@@ -533,10 +769,12 @@ impl Profiles {
                 }
                 (p, _) if !p.is_empty() => self.resolve_in(&p, credentials, config, depth + 1)?,
                 (_, c) if c.eq_ignore_ascii_case("Environment") => self.environment_keys()?,
+                (_, c) if c.eq_ignore_ascii_case("EcsContainer") => self.container_keys()?,
+                (_, c) if c.eq_ignore_ascii_case("Ec2InstanceMetadata") => self.imds_keys()?,
                 (_, c) if !c.is_empty() => {
                     return Err(format!(
-                        "the profile \"{name}\" takes its keys from {c}, which only exists on \
-                         AWS: use source_profile or credential_source = Environment"
+                        "the profile \"{name}\" has an unknown credential_source {c} \
+                         (Environment, EcsContainer or Ec2InstanceMetadata)"
                     ))
                 }
                 _ => {
@@ -576,10 +814,7 @@ impl Profiles {
     }
 
     fn environment_keys(&self) -> Result<ProfileKeys, String> {
-        let get = |k: &str| match &self.environment {
-            Some(env) => env.get(k).cloned().unwrap_or_default(),
-            None => std::env::var(k).unwrap_or_default(),
-        };
+        let get = |k: &str| self.env(k);
         let keys = ProfileKeys {
             access_key_id: get("AWS_ACCESS_KEY_ID"),
             secret_access_key: get("AWS_SECRET_ACCESS_KEY"),
@@ -604,20 +839,14 @@ impl Profiles {
         source: &ProfileKeys,
     ) -> Result<ProfileKeys, String> {
         let get = |k: &str| values.get(k).cloned().unwrap_or_default();
-        if !get("mfa_serial").is_empty() {
-            return Err(format!(
-                "the profile \"{name}\" asks for an MFA code (mfa_serial), which the IDE cannot \
-                 ask for: put temporary keys in a profile (aws sts get-session-token \
-                 --serial-number … --token-code …) or use a profile without MFA"
-            ));
-        }
+        let serial = get("mfa_serial");
         let role = get("role_arn");
         let session = match get("role_session_name") {
             s if s.is_empty() => format!("phpide-{}", crate::sign::now().0),
             s => s,
         };
         let cache_key = format!(
-            "role|{role}|{session}|{}|{}|{}",
+            "role|{role}|{session}|{}|{}|{}|{serial}",
             source.access_key_id,
             get("external_id"),
             get("duration_seconds")
@@ -625,6 +854,24 @@ impl Profiles {
         if let Some(keys) = cached(&cache_key) {
             return Ok(keys);
         }
+        // The MFA code, asked for (the IDE's dialog) when the role needs
+        // one.
+        let code = if serial.is_empty() {
+            None
+        } else {
+            match ask_mfa(&format!(
+                "The profile \"{name}\" assumes {role} with MFA: the code of {serial}"
+            )) {
+                Some(Some(code)) if !code.trim().is_empty() => Some(code.trim().to_string()),
+                Some(_) => return Err(format!("no MFA code for the profile \"{name}\"")),
+                None => {
+                    return Err(format!(
+                        "the profile \"{name}\" asks for an MFA code (mfa_serial) and nothing \
+                         can ask for it here: send the request, which asks for the code"
+                    ))
+                }
+            }
+        };
         let region = match get("region") {
             r if r.is_empty() => match &source.region {
                 r if r.is_empty() => "us-east-1".to_string(),
@@ -647,6 +894,10 @@ impl Profiles {
         }
         if !get("external_id").is_empty() {
             form.append_pair("ExternalId", &get("external_id"));
+        }
+        if let Some(code) = &code {
+            form.append_pair("SerialNumber", &serial)
+                .append_pair("TokenCode", code);
         }
         let mut wire = WireRequest::new("POST", &format!("{}/", endpoint.trim_end_matches('/')));
         wire.set_header(
@@ -720,22 +971,50 @@ impl Profiles {
                 "{}.json",
                 crate::sign::hex(&crate::sign::sha1(cache_name.as_bytes()))
             ));
-        let token: serde_json::Value = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .ok_or(format!("no SSO token for {start_url}: {login}"))?;
-        let access = token["accessToken"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut token: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| format!("no SSO token for {start_url}: {login}"))?;
         let expires = token["expiresAt"]
             .as_str()
             .and_then(parse_time)
             .unwrap_or(0);
-        if access.is_empty() || expires <= crate::sign::now().0 {
-            return Err(format!(
-                "the SSO token for {start_url} has expired: {login}"
-            ));
+        let now = crate::sign::now().0;
+        // Expired (or in its last 15 minutes): renewed with the refresh
+        // token, as the AWS CLI does with an sso-session; `aws sso login`
+        // only if that fails and the token has expired.
+        if expires <= now + 900 {
+            let oidc = self
+                .oidc_endpoint
+                .clone()
+                .or_else(|| Some(get("endpoint_url")).filter(|e| !e.is_empty()))
+                .unwrap_or_else(|| format!("https://oidc.{region}.amazonaws.com"));
+            match refresh_sso_token(&token, &oidc, now) {
+                Ok(renewed) => {
+                    token = renewed;
+                    let written = rewrite_cache(&text, &token);
+                    phpide_core::fsutil::write_atomic(&file, written.as_bytes())
+                        .map_err(|e| format!("the SSO cache {}: {e}", file.display()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+                Err(_) if expires > now => {}
+                Err(why) => {
+                    return Err(format!(
+                        "the SSO token for {start_url} has expired ({why}): {login}"
+                    ))
+                }
+            }
+        }
+        let access = token["accessToken"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if access.is_empty() {
+            return Err(format!("no SSO token for {start_url}: {login}"));
         }
         let cache_key = format!(
             "sso|{start_url}|{account}|{role}|{}",
@@ -791,6 +1070,136 @@ impl Profiles {
     }
 }
 
+/// JSON as Python's `json.dumps` writes it (`", "` and `": "`), as the AWS
+/// CLI writes its caches.
+fn python_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}: {}",
+                        serde_json::Value::from(k.as_str()),
+                        python_json(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(python_json).collect();
+            format!("[{}]", items.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The cache file `text` with `token`'s values, its fields in their order
+/// (new ones at the end), as the AWS CLI rewrites it.
+fn rewrite_cache(text: &str, token: &serde_json::Value) -> String {
+    struct Ordered(Vec<(String, serde_json::Value)>);
+    impl<'de> serde::Deserialize<'de> for Ordered {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Ordered, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Ordered;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Ordered, A::Error> {
+                    let mut fields = Vec::new();
+                    while let Some(field) = map.next_entry::<String, serde_json::Value>()? {
+                        fields.push(field);
+                    }
+                    Ok(Ordered(fields))
+                }
+            }
+            d.deserialize_map(Visitor)
+        }
+    }
+    let mut fields = serde_json::from_str::<Ordered>(text)
+        .map(|o| o.0)
+        .unwrap_or_default();
+    if let Some(map) = token.as_object() {
+        for (k, v) in map {
+            match fields.iter_mut().find(|(n, _)| n == k) {
+                Some(field) => field.1 = v.clone(),
+                None => fields.push((k.clone(), v.clone())),
+            }
+        }
+    }
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}: {}",
+                serde_json::Value::from(k.as_str()),
+                python_json(v)
+            )
+        })
+        .collect();
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// SSO-OIDC CreateToken with `grant_type=refresh_token` and the client
+/// registered in the cache; the token with its new fields (as the AWS CLI
+/// writes them back).
+fn refresh_sso_token(
+    token: &serde_json::Value,
+    oidc: &str,
+    now: u64,
+) -> Result<serde_json::Value, String> {
+    let text = |k: &str| token[k].as_str().unwrap_or_default().to_string();
+    let (refresh, client, secret) = (text("refreshToken"), text("clientId"), text("clientSecret"));
+    if refresh.is_empty() || client.is_empty() || secret.is_empty() {
+        return Err("no refresh token in the cache".into());
+    }
+    if token["registrationExpiresAt"]
+        .as_str()
+        .and_then(parse_time)
+        .is_some_and(|t| t <= now)
+    {
+        return Err("the client registration has expired".into());
+    }
+    let mut wire = WireRequest::new("POST", &format!("{}/token", oidc.trim_end_matches('/')));
+    wire.set_header("Content-Type", "application/json");
+    wire.body = serde_json::json!({
+        "grantType": "refresh_token",
+        "clientId": client,
+        "clientSecret": secret,
+        "refreshToken": refresh,
+    })
+    .to_string()
+    .into_bytes();
+    let response = http(&wire).map_err(|e| format!("SSO-OIDC ({oidc}): {e}"))?;
+    let json: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
+    let access = json["accessToken"].as_str().unwrap_or_default();
+    if response.status != 200 || access.is_empty() {
+        return Err(format!(
+            "SSO-OIDC answered {}: {}",
+            response.status,
+            json["error_description"]
+                .as_str()
+                .or(json["error"].as_str())
+                .unwrap_or_default()
+        ));
+    }
+    let mut renewed = token.clone();
+    renewed["accessToken"] = access.into();
+    let expires_in = json["expiresIn"].as_u64().unwrap_or(3600);
+    let iso = crate::vars::iso_time(now + expires_in, 0);
+    // `2026-12-08T16:00:00Z`, as the CLI writes it.
+    renewed["expiresAt"] = format!("{}Z", &iso[..19]).into();
+    if let Some(r) = json["refreshToken"].as_str().filter(|r| !r.is_empty()) {
+        renewed["refreshToken"] = r.into();
+    }
+    Ok(renewed)
+}
+
 /// The values of profile `name`: `[name]` in the credentials file over
 /// `[profile name]` (`[default]`) in the config file.
 fn profile_values(
@@ -822,7 +1231,12 @@ fn profile_values(
 /// Center (`sso_session`, `sso_start_url`); temporary keys are kept until
 /// they expire.
 pub fn profile(name: &str) -> Result<ProfileKeys, String> {
-    Profiles::standard().resolve(name)
+    current().resolve(name)
+}
+
+/// [`Profiles::default_chain`] of the standard profiles.
+pub fn default_chain() -> Result<Option<ProfileKeys>, String> {
+    current().default_chain()
 }
 
 /// [`profile`] from these two files (missing ones count as empty).

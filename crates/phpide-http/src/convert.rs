@@ -431,16 +431,95 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// What curl does by itself (with its flags) instead of the ready-made
+/// headers: the auths that answer a challenge or sign, and the proxy.
+#[derive(Debug, Clone, Default)]
+pub struct CurlAuth {
+    /// `--digest --user user:password`.
+    pub digest: Option<(String, String)>,
+    /// `--ntlm --user 'DOMAIN\user:password'`.
+    pub ntlm: Option<crate::ntlm::Credentials>,
+    /// `--aws-sigv4 aws:amz:<region>:<service> --user key:secret` (the
+    /// session token stays as `x-amz-security-token`).
+    pub aws: Option<crate::aws::Config>,
+    /// `--proxy <url>`, with `--proxy-ntlm` when the proxy asked for NTLM.
+    pub proxy: Option<url::Url>,
+}
+
+impl CurlAuth {
+    /// What `prepared` leaves to curl, and the proxy `proxy` picks for its
+    /// URL.
+    pub fn of(prepared: &crate::prepare::Prepared, proxy: &crate::client::Proxy) -> CurlAuth {
+        CurlAuth {
+            digest: prepared.digest.clone(),
+            ntlm: prepared.ntlm.clone(),
+            aws: prepared.aws.clone(),
+            proxy: url::Url::parse(&prepared.wire.url)
+                .ok()
+                .and_then(|url| proxy.for_url(&url)),
+        }
+    }
+}
+
 /// A `curl` command for the request as it would be sent; `form` replaces
 /// a multipart body by its fields.
 pub fn to_curl(wire: &WireRequest, form: Option<&[FormPart]>) -> String {
+    to_curl_with(wire, form, &CurlAuth::default())
+}
+
+/// [`to_curl`], with curl's own flags for `auth` (Digest, NTLM, AWS v4,
+/// the proxy) in place of what the IDE computed.
+pub fn to_curl_with(wire: &WireRequest, form: Option<&[FormPart]>, auth: &CurlAuth) -> String {
     let mut lines = vec![format!(
         "curl --request {} {}",
         wire.method,
         sh_quote(&wire.url)
     )];
+    if let Some((user, password)) = &auth.digest {
+        lines.push("--digest".into());
+        lines.push(format!(
+            "--user {}",
+            sh_quote(&format!("{user}:{password}"))
+        ));
+    } else if let Some(n) = &auth.ntlm {
+        let user = if n.domain.is_empty() {
+            n.user.clone()
+        } else {
+            format!("{}\\{}", n.domain, n.user)
+        };
+        lines.push("--ntlm".into());
+        lines.push(format!(
+            "--user {}",
+            sh_quote(&format!("{user}:{}", n.password))
+        ));
+    } else if let Some(a) = &auth.aws {
+        let (service, region) = url::Url::parse(&wire.url)
+            .map(|u| crate::aws::scope_of(a, &u))
+            .unwrap_or_default();
+        lines.push(format!(
+            "--aws-sigv4 {}",
+            sh_quote(&format!("aws:amz:{region}:{service}"))
+        ));
+        lines.push(format!(
+            "--user {}",
+            sh_quote(&format!("{}:{}", a.access_key_id, a.secret_access_key))
+        ));
+    }
+    if let Some(proxy) = &auth.proxy {
+        lines.push(format!("--proxy {}", sh_quote(proxy.as_str())));
+        if crate::ntlm::proxy_wants_ntlm(proxy) {
+            lines.push("--proxy-ntlm".into());
+        }
+    }
     for (name, value) in &wire.headers {
         if form.is_some() && name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        // curl signs: its own Authorization and X-Amz-Date.
+        if auth.aws.is_some()
+            && (name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("x-amz-date"))
+        {
             continue;
         }
         lines.push(format!(

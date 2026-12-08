@@ -329,3 +329,162 @@ fn gate_http_auth_modes_that_sign() {
     let (status, body) = send(&mut h);
     assert_eq!((status, body["version"].as_u64()), (200, Some(1)));
 }
+
+/// The standard AWS profiles again when the test ends.
+struct Profiles;
+
+impl Drop for Profiles {
+    fn drop(&mut self) {
+        phpide_http::aws::override_profiles(None);
+    }
+}
+
+/// The request in front once it has finished: its status, or the error.
+fn finished(h: &mut H) -> Result<u16, String> {
+    step_until(h, "the request to finish", |h| {
+        h.state()
+            .http
+            .tabs
+            .active_tab()
+            .is_some_and(|t| t.running.is_none() && t.outcome.is_some())
+    });
+    h.run_steps(3);
+    match &h.state().http.tabs.active_tab().unwrap().outcome {
+        Some(Outcome::Done(exchange)) => Ok(exchange.response.status),
+        Some(Outcome::Failed(e)) => Err(e.clone()),
+        None => Err("no outcome".into()),
+    }
+}
+
+/// Send, then the MFA dialog, with the request waiting and the UI drawing.
+fn send_until_mfa(h: &mut H) {
+    button(h, "Send");
+    step_until(h, "the MFA dialog", |h| {
+        h.state().http.mfa.asks.waiting() && h.query_by_label("MFA Code").is_some()
+    });
+    h.run_steps(10);
+    assert!(
+        h.state()
+            .http
+            .tabs
+            .active_tab()
+            .is_some_and(|t| t.running.is_some()),
+        "the request waits for the code"
+    );
+}
+
+/// A profile whose role asks for MFA (`mfa_serial`): the code is asked
+/// in a dialog while the request waits — Cancel, the request cancelled,
+/// then the code, sent to STS with the serial; the role's keys are kept,
+/// so the next request asks nothing.
+#[test]
+fn gate_http_auth_aws_mfa_dialog() {
+    use std::sync::{Arc, Mutex};
+    let codes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = codes.clone();
+    let sts = TestServer::start(move |req| {
+        let host = req.header("host").unwrap_or_default().to_string();
+        let checked = aws_verify(req, &format!("http://{host}{}", req.target), |id| {
+            (id == "AKIDMFASOURCE").then(|| "mfa-source-secret".to_string())
+        });
+        let form = req.form();
+        let f = |k: &str| {
+            form.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        if checked.is_err() || f("SerialNumber") != "arn:aws:iam::1:mfa/gate" {
+            return phpide_http::testing::Reply::text(403, "<Error><Message>no</Message></Error>");
+        }
+        seen.lock().unwrap().push(f("TokenCode"));
+        if f("TokenCode") != "123456" {
+            return phpide_http::testing::Reply::text(
+                403,
+                "<Error><Message>bad code</Message></Error>",
+            );
+        }
+        phpide_http::testing::Reply::text(
+            200,
+            &format!(
+                "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>{AWS_ACCESS_KEY}</AccessKeyId><SecretAccessKey>{AWS_SECRET_KEY}</SecretAccessKey><SessionToken>mfa-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+            ),
+        )
+    });
+    let server = TestServer::api();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("aws-config"),
+        "[profile gate-source]\naws_access_key_id = AKIDMFASOURCE\naws_secret_access_key = mfa-source-secret\n\n\
+         [profile gate-mfa]\nrole_arn = arn:aws:iam::1:role/Gate\nsource_profile = gate-source\nmfa_serial = arn:aws:iam::1:mfa/gate\nrole_session_name = gate-mfa-dialog\n",
+    )
+    .unwrap();
+    phpide_http::aws::override_profiles(Some(phpide_http::aws::Profiles {
+        credentials: None,
+        config: Some(dir.path().join("aws-config")),
+        sso_cache: None,
+        sts_endpoint: Some(sts.url("")),
+        sso_endpoint: None,
+        oidc_endpoint: None,
+        environment: Some(Default::default()),
+    }));
+    let _restore = Profiles;
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("index.php"), "<?php\n").unwrap();
+    let mut h = harness(&root);
+    h.state_mut().tw.set_visible(ToolWindow::Project, false);
+    h.state_mut().tw.set_visible(ToolWindow::HttpClient, true);
+    step_until(&mut h, "the scan", |h| h.state().http.scanned);
+    h.run_steps(3);
+    new_item(&mut h, "Collection…");
+    fill(&mut h, "Name", "MFA API");
+    button(&mut h, "Create");
+    new_request(&mut h, "With MFA", "GET", &server.url("/auth/aws/mfa"));
+    choose(&mut h, "No Auth", "AWS Sig v4");
+    fill(&mut h, "Service", "s3");
+    fill(&mut h, "Region", "eu-west-1");
+    fill(&mut h, "Profile Name", "gate-mfa");
+
+    // Cancel in the dialog: the request fails, STS is not called.
+    send_until_mfa(&mut h);
+    assert!(h
+        .query_all_by_label_contains("arn:aws:iam::1:mfa/gate")
+        .next()
+        .is_some());
+    no_unnamed_controls(&h, "the MFA dialog");
+    button(&mut h, "Cancel");
+    let e = finished(&mut h).unwrap_err();
+    assert!(e.contains("no MFA code"), "{e}");
+    assert!(!h.state().http.mfa.asks.waiting());
+
+    // The request cancelled while the dialog is open: the dialog goes.
+    send_until_mfa(&mut h);
+    let cancel = h
+        .state()
+        .http
+        .tabs
+        .active_tab()
+        .and_then(|t| t.running.as_ref())
+        .map(|r| r.cancel.clone())
+        .unwrap();
+    cancel.cancel();
+    step_until(&mut h, "the dialog to go", |h| {
+        !h.state().http.mfa.asks.waiting() && h.query_by_label("MFA Code").is_none()
+    });
+    let _ = finished(&mut h);
+    assert!(codes.lock().unwrap().is_empty());
+
+    // The code: STS gets it, the request is signed with the role's keys.
+    send_until_mfa(&mut h);
+    fill(&mut h, "MFA Code", "123456");
+    button(&mut h, "OK");
+    assert_eq!(finished(&mut h), Ok(200));
+    assert_eq!(codes.lock().unwrap().clone(), ["123456"]);
+
+    // Kept: the next request asks nothing.
+    button(&mut h, "Send");
+    assert_eq!(finished(&mut h), Ok(200));
+    assert!(h.query_by_label("MFA Code").is_none());
+    assert_eq!(codes.lock().unwrap().len(), 1);
+}

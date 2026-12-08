@@ -1480,7 +1480,9 @@ pub(crate) fn auth_editor(
             note(
                 ui,
                 "With a profile, the keys come from ~/.aws: its keys, a credential_process, \
-                 a role assumed with STS or SSO (after aws sso login).",
+                 a role assumed with STS (the MFA code asked for), SSO (after aws sso login), \
+                 the container's or the instance's. Without keys nor profile: the environment, \
+                 AWS_PROFILE, the container, the instance (as the AWS SDKs).",
             );
         }
         AuthMode::Ntlm => {
@@ -1571,7 +1573,7 @@ pub(crate) fn auth_editor(
 }
 
 /// A muted line under a form.
-fn note(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn note(ui: &mut egui::Ui, text: &str) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.horizontal(|ui| {
         ui.add_space(150.0);

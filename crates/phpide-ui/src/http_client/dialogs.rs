@@ -1272,4 +1272,5 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     super::confirm_delete_example(app, ctx);
     super::settings::show(app, ctx);
     super::transport::show(app, ctx);
+    super::mfa::show(app, ctx);
 }

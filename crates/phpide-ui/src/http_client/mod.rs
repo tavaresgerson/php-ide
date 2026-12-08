@@ -10,6 +10,7 @@ pub(crate) mod body_view;
 pub(crate) mod dialogs;
 mod graphql_editor;
 pub(crate) mod highlight;
+pub(crate) mod mfa;
 mod panel;
 pub(crate) mod request_view;
 mod response_view;
@@ -119,6 +120,8 @@ pub(crate) struct HttpState {
     /// config folder): HTTP version, proxy, CA, client certificates.
     pub prefs: phpide_http::config::Preferences,
     pub prefs_dialog: Option<transport::PreferencesDialog>,
+    /// The MFA codes the requests wait for (AWS roles with `mfa_serial`).
+    pub mfa: mfa::Mfa,
     /// Bodies larger than this go to a temporary file (L-26).
     pub spill_after: usize,
     pub env_dialog: Option<dialogs::EnvDialog>,
@@ -155,6 +158,7 @@ impl HttpState {
             verify_tls: true,
             prefs: transport::load_preferences(),
             prefs_dialog: None,
+            mfa: mfa::Mfa::default(),
             spill_after: tabs::SPILL_AFTER,
             env_dialog: None,
             import_dialog: None,
@@ -573,6 +577,7 @@ fn setup(app: &PhpIdeApp, index: usize) -> Option<tabs::SendSetup> {
         verify_tls: app.http.verify_tls,
         prefs: app.http.prefs.clone(),
         spill_after: app.http.spill_after,
+        mfa: app.http.mfa.asks.clone(),
         collection,
     })
 }
@@ -779,6 +784,11 @@ pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result
         .get_mut(index)
         .ok_or("The request was closed")?;
     let (prepared, vars) = tabs::prepare_tab(tab, &setup)?;
+    // curl's own flags for Digest, NTLM, AWS v4 and the proxy.
+    let proxy = tabs::transport(&setup, &vars, prepared.http_version)
+        .map(|o| o.proxy)
+        .unwrap_or_default();
+    let curl_auth = convert::CurlAuth::of(&prepared, &proxy);
     let mut wire = prepared.wire;
     if let Some(cfg) = &prepared.oauth2 {
         let key = oauth2::cache_key(&setup.collection.root, cfg);
@@ -824,7 +834,7 @@ pub(crate) fn copy_as(app: &mut PhpIdeApp, index: usize, kind: CopyAs) -> Result
             .collect()
     });
     Ok(match kind {
-        CopyAs::Curl => convert::to_curl(&wire, form.as_deref()),
+        CopyAs::Curl => convert::to_curl_with(&wire, form.as_deref(), &curl_auth),
         CopyAs::Guzzle => convert::to_guzzle(&wire, form.as_deref()),
         CopyAs::PhpCurl => convert::to_php_curl(&wire, form.as_deref()),
         CopyAs::Fetch => convert::to_fetch(&wire, form.as_deref()),

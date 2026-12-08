@@ -1046,7 +1046,9 @@ pub(crate) fn proxy_scheme(proxy: &url::Url) -> Option<Scheme> {
         .and_then(|s| s.as_ref()?.get(&proxy_key(proxy)).copied())
 }
 
-pub(crate) fn proxy_wants_ntlm(proxy: &url::Url) -> bool {
+/// Whether the proxy asked for NTLM or Negotiate (a 407 the transport
+/// remembers): Copy as cURL says `--proxy-ntlm`.
+pub fn proxy_wants_ntlm(proxy: &url::Url) -> bool {
     proxy_scheme(proxy).is_some()
 }
 

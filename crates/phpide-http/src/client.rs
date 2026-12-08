@@ -577,6 +577,8 @@ struct Connection {
     absolute: Option<Url>,
     /// The server's TLS certificate (DER).
     certificate: Option<Vec<u8>>,
+    /// An HTTPS proxy's channel binding (NTLM with the proxy binds to it).
+    proxy_channel: Option<[u8; 16]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,6 +608,7 @@ fn open(
     let remote = tcp.peer_addr().ok();
     let mut io: Box<dyn Io> = Box::new(tcp.try_clone().map_err(|e| Error::Io(e.to_string()))?);
     let mut absolute = None;
+    let mut proxy_channel = None;
     if let (Some(p), Some(kind)) = (proxy, kind) {
         arm(&tcp, deadline, "proxy")?;
         match kind {
@@ -617,7 +620,7 @@ fn open(
                         None,
                         &[b"http/1.1"],
                     )?;
-                    let (stream, _, _, _) =
+                    let (stream, _, _, proxy_cert) =
                         handshake(io, &connect_host, config, cancel, options.verify_tls).map_err(
                             |e| match e {
                                 Error::Tls(e) => Error::Proxy(format!("TLS with the proxy: {e}")),
@@ -625,6 +628,7 @@ fn open(
                             },
                         )?;
                     io = Box::new(stream);
+                    proxy_channel = proxy_cert.as_deref().map(crate::ntlm::tls_server_end_point);
                 }
                 if https || tunnel {
                     let rest = crate::proxy::connect_tunnel(
@@ -634,6 +638,7 @@ fn open(
                         port,
                         &options.user_agent,
                         options.allow_ntlm_v1,
+                        proxy_channel,
                         cancel,
                     )?;
                     if !rest.is_empty() {
@@ -669,6 +674,7 @@ fn open(
         alpn: chosen,
         absolute,
         certificate,
+        proxy_channel,
     })
 }
 
@@ -1049,6 +1055,7 @@ fn exchange_h1(
         tls,
         absolute,
         certificate,
+        proxy_channel,
         ..
     } = conn;
     let target = if absolute.is_some() {
@@ -1075,7 +1082,7 @@ fn exchange_h1(
                         scheme,
                         crate::ntlm::Binding {
                             spn: p.host_str().map(|h| format!("HTTP/{h}")),
-                            channel: None,
+                            channel: proxy_channel,
                         },
                     ))
                 }

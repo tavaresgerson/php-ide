@@ -879,6 +879,72 @@ fn ntlm_over_tls_with_channel_bindings_and_mic() {
     }
 }
 
+/// An HTTPS proxy that wants NTLM bound to its own certificate (EPA): the
+/// handshake on the `CONNECT` and in the absolute form carries the channel
+/// bindings of the TLS connection to the proxy (without them, as curl
+/// sends it, the proxy refuses).
+#[test]
+fn ntlm_to_an_https_proxy_is_bound_to_its_certificate() {
+    let proxy = NtlmProxy::start_tls(NtlmSetup::default());
+    let secure = TestServer::tls(TlsSetup::default(), TestServer::api_reply);
+    let plain = TestServer::api();
+    let cancel = CancelToken::new();
+    let options = Options {
+        proxy: Proxy::manual(&proxy.url(), "", false),
+        tls: ca(),
+        ..Options::default()
+    };
+    let r = send(
+        &WireRequest::new("GET", &secure.https_url("/echo")),
+        &options,
+        None,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let seen = proxy.seen();
+    assert_eq!(seen[..3], ["407 Basic", "NTLM 1", "NTLM 3"], "{seen:?}");
+    assert!(seen[3].starts_with("CONNECT localhost:"), "{seen:?}");
+    let r = send(
+        &WireRequest::new("GET", &plain.url("/echo?x=1")),
+        &options,
+        None,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json(&r.body)["query"]["x"], "1");
+    let seen = proxy.seen();
+    assert_eq!(seen[4..6], ["NTLM 1", "NTLM 3"], "{seen:?}");
+    assert!(seen[6].starts_with("GET http://127.0.0.1:"), "{seen:?}");
+
+    // curl's NTLM to a proxy has no channel bindings: refused.
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "--proxy-ntlm",
+            ])
+            .args(["--proxy", &proxy.url()])
+            .args([
+                "--proxy-cacert",
+                &tls_dir().join("ca.pem").display().to_string(),
+            ])
+            .arg(plain.url("/echo"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "407");
+    }
+}
+
 #[test]
 fn a_server_that_offers_only_negotiate_gets_ntlm_in_spnego() {
     let server = NtlmServer::start_with(NtlmSetup {
@@ -1083,10 +1149,12 @@ fn aws_profiles_with_roles_and_sso() {
         sso_cache: Some(cache_dir.clone()),
         sts_endpoint: None,
         sso_endpoint: None,
+        oidc_endpoint: None,
         environment: Some(
             [
                 ("AWS_ACCESS_KEY_ID", "AKIDENV"),
                 ("AWS_SECRET_ACCESS_KEY", "env-secret"),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1127,7 +1195,7 @@ fn aws_profiles_with_roles_and_sso() {
     assert!(profiles
         .resolve("ec2")
         .unwrap_err()
-        .contains("only exists on AWS"));
+        .contains("AWS_EC2_METADATA_DISABLED"));
     assert!(profiles.resolve("loop").unwrap_err().contains("loop"));
     // SSO: the cached token, GetRoleCredentials.
     let dev = profiles.resolve("dev").unwrap();
@@ -1182,4 +1250,499 @@ fn aws_profiles_with_roles_and_sso() {
         Some(1_796_745_600)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A role with MFA (the code asked for and sent to STS), an expired SSO
+/// token renewed with the cached refresh token, the container's and the
+/// instance's credentials (IMDSv2) and the default chain, against fake
+/// servers.
+#[test]
+fn aws_mfa_sso_refresh_container_and_instance() {
+    use std::sync::Arc;
+    let expires = crate::vars::iso_time(crate::sign::now().0 + 3600, 0);
+    let codes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen = codes.clone();
+    let sts = TestServer::start(move |req| {
+        let host = req.header("host").unwrap_or_default().to_string();
+        let checked =
+            crate::testing::auth::aws_verify(req, &format!("http://{host}{}", req.target), |id| {
+                match id {
+                    "AKIDSOURCE" => Some("source-secret".into()),
+                    "ASIACONTAINER" => Some("container-secret".into()),
+                    "ASIAINSTANCE" => Some("instance-secret".into()),
+                    _ => None,
+                }
+            });
+        let form = req.form();
+        let f = |k: &str| {
+            form.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let Ok((_, _, key)) = checked else {
+            return crate::testing::Reply::text(
+                403,
+                "<Error><Message>bad signature</Message></Error>",
+            );
+        };
+        let serial = f("SerialNumber");
+        if !serial.is_empty() {
+            seen.lock().unwrap().push((serial, f("TokenCode")));
+            if f("TokenCode") != "123456" {
+                return crate::testing::Reply::text(
+                    403,
+                    "<ErrorResponse><Error><Code>AccessDenied</Code><Message>MultiFactorAuthentication failed with invalid MFA one time pass code.</Message></Error></ErrorResponse>",
+                );
+            }
+        }
+        crate::testing::Reply::text(
+            200,
+            &format!(
+                "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-{key}-{}</SessionToken><Expiration>{}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+                f("RoleSessionName"),
+                crate::vars::iso_time(crate::sign::now().0 + 3600, 0)
+            ),
+        )
+    });
+    let oidc = TestServer::start(|req| {
+        let json: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        if req.method == "POST"
+            && req.path() == "/token"
+            && json["grantType"] == "refresh_token"
+            && json["clientId"] == "client-1"
+            && json["clientSecret"] == "client-secret-1"
+            && json["refreshToken"] == "refresh-1"
+        {
+            crate::testing::Reply::json(
+                200,
+                &serde_json::json!({"accessToken": "renewed-token", "expiresIn": 28800,
+                    "refreshToken": "refresh-2", "tokenType": "Bearer"}),
+            )
+        } else {
+            crate::testing::Reply::json(
+                400,
+                &serde_json::json!({"error": "invalid_grant",
+                    "error_description": "Invalid refresh token provided"}),
+            )
+        }
+    });
+    let sso = TestServer::start(|req| {
+        if req.header("x-amz-sso_bearer_token") != Some("renewed-token") {
+            return crate::testing::Reply::json(
+                401,
+                &serde_json::json!({"message": "Session token not found or invalid"}),
+            );
+        }
+        crate::testing::Reply::json(
+            200,
+            &serde_json::json!({"roleCredentials": {
+                "accessKeyId": "ASIARENEWED",
+                "secretAccessKey": "sso-secret",
+                "sessionToken": "sso-session",
+                "expiration": (crate::sign::now().0 + 3600) * 1000,
+            }}),
+        )
+    });
+    let metadata = |id: &str, secret: &str| {
+        serde_json::json!({"Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": id,
+            "SecretAccessKey": secret, "Token": format!("{id}-token"),
+            "Expiration": crate::vars::iso_time(crate::sign::now().0 + 3600, 0)})
+    };
+    let container_json = metadata("ASIACONTAINER", "container-secret");
+    let container = TestServer::start(move |req| {
+        if req.path() == "/v2/credentials/abc"
+            && req.header("authorization") == Some("container-token")
+        {
+            crate::testing::Reply::json(200, &container_json)
+        } else {
+            crate::testing::Reply::json(403, &serde_json::json!({"message": "no"}))
+        }
+    });
+    let instance_json = metadata("ASIAINSTANCE", "instance-secret");
+    let imds_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = imds_calls.clone();
+    let imds = TestServer::start(move |req| {
+        calls
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", req.method, req.path()));
+        let token = req.header("x-aws-ec2-metadata-token");
+        match (req.method.as_str(), req.path()) {
+            ("PUT", "/latest/api/token")
+                if req.header("x-aws-ec2-metadata-token-ttl-seconds") == Some("21600") =>
+            {
+                crate::testing::Reply::text(200, "imds-token")
+            }
+            ("GET", _) if token != Some("imds-token") => crate::testing::Reply::text(401, ""),
+            ("GET", "/latest/meta-data/iam/security-credentials/") => {
+                crate::testing::Reply::text(200, "ide-role")
+            }
+            ("GET", "/latest/meta-data/iam/security-credentials/ide-role") => {
+                crate::testing::Reply::json(200, &instance_json)
+            }
+            _ => crate::testing::Reply::text(404, ""),
+        }
+    });
+
+    let dir = temp("aws-mfa");
+    std::fs::write(
+        dir.join("config"),
+        format!(
+            "[profile base]\naws_access_key_id = AKIDSOURCE\naws_secret_access_key = source-secret\nregion = eu-west-1\n\n\
+             [profile mfa]\nrole_arn = arn:aws:iam::1:role/Admin\nsource_profile = base\nmfa_serial = arn:aws:iam::1:mfa/ana\nrole_session_name = with-mfa\nendpoint_url = {sts}\n\n\
+             [profile ecs]\nrole_arn = arn:aws:iam::1:role/Task\ncredential_source = EcsContainer\nrole_session_name = ecs\nendpoint_url = {sts}\n\n\
+             [profile ec2]\nrole_arn = arn:aws:iam::1:role/Box\ncredential_source = Ec2InstanceMetadata\nrole_session_name = ec2\nendpoint_url = {sts}\n\n\
+             [sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\n\n\
+             [profile dev]\nsso_session = corp\nsso_account_id = 1\nsso_role_name = Dev\nendpoint_url = {sso}\n",
+            sts = sts.url(""),
+            sso = sso.url(""),
+        ),
+    )
+    .unwrap();
+    let cache = dir.join("sso-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let token_file = cache.join(format!(
+        "{}.json",
+        crate::sign::hex(&crate::sign::sha1(b"corp"))
+    ));
+    let expired = |refresh: &str| {
+        format!(
+            "{{\"startUrl\": \"https://corp.awsapps.com/start\", \"region\": \"us-east-1\", \"accessToken\": \"old-token\", \"expiresAt\": \"2020-01-01T00:00:00Z\", \"clientId\": \"client-1\", \"clientSecret\": \"client-secret-1\", \"registrationExpiresAt\": \"{expires}\", \"refreshToken\": \"{refresh}\"}}"
+        )
+    };
+    std::fs::write(&token_file, expired("refresh-1")).unwrap();
+    std::fs::write(dir.join("container-token"), "container-token\n").unwrap();
+    let env = |pairs: &[(&str, String)]| -> Option<std::collections::HashMap<String, String>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    };
+    let profiles = crate::aws::Profiles {
+        credentials: None,
+        config: Some(dir.join("config")),
+        sso_cache: Some(cache.clone()),
+        sts_endpoint: None,
+        sso_endpoint: None,
+        oidc_endpoint: Some(oidc.url("")),
+        environment: env(&[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                container.url("/v2/credentials/abc"),
+            ),
+            (
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                dir.join("container-token").display().to_string(),
+            ),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", imds.url("")),
+        ]),
+    };
+
+    // MFA: nothing to ask with, a refused code, a cancelled dialog, then
+    // the code (sent with the serial, cached: not asked again).
+    let e = profiles.resolve("mfa").unwrap_err();
+    assert!(e.contains("MFA") && e.contains("nothing"), "{e}");
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let answer = std::rc::Rc::new(std::cell::RefCell::new(Some("000000".to_string())));
+    let prompt: std::rc::Rc<crate::aws::MfaPrompt> = {
+        let (asked, answer) = (asked.clone(), answer.clone());
+        std::rc::Rc::new(move |text: &str| {
+            asked.borrow_mut().push(text.to_string());
+            answer.borrow().clone()
+        })
+    };
+    let e = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap_err();
+    assert!(e.contains("MultiFactorAuthentication failed"), "{e}");
+    *answer.borrow_mut() = None;
+    let e = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap_err();
+    assert!(e.contains("no MFA code"), "{e}");
+    *answer.borrow_mut() = Some(" 123456 ".to_string());
+    let keys = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap();
+    assert_eq!(keys.session_token, "role-AKIDSOURCE-with-mfa");
+    assert_eq!(
+        codes.lock().unwrap().clone(),
+        vec![
+            ("arn:aws:iam::1:mfa/ana".to_string(), "000000".to_string()),
+            ("arn:aws:iam::1:mfa/ana".to_string(), "123456".to_string()),
+        ]
+    );
+    assert_eq!(asked.borrow().len(), 3);
+    assert!(asked.borrow()[0].contains("arn:aws:iam::1:mfa/ana"));
+    let again = crate::aws::with_mfa_prompt(prompt.clone(), || profiles.resolve("mfa")).unwrap();
+    assert_eq!(again, keys);
+    assert_eq!(asked.borrow().len(), 3, "the cached role asks for nothing");
+
+    // SSO: the expired token renewed with the refresh token, the cache
+    // rewritten as the AWS CLI writes it.
+    let dev = profiles.resolve("dev").unwrap();
+    assert_eq!(dev.access_key_id, "ASIARENEWED");
+    let written = std::fs::read_to_string(&token_file).unwrap();
+    assert!(
+        written.starts_with("{\"startUrl\": \"https://corp.awsapps.com/start\", ")
+            && written.contains("\"accessToken\": \"renewed-token\"")
+            && written.contains("\"refreshToken\": \"refresh-2\"")
+            && written.contains("\"clientSecret\": \"client-secret-1\""),
+        "{written}"
+    );
+    let cached: Value = serde_json::from_str(&written).unwrap();
+    let at = cached["expiresAt"].as_str().unwrap();
+    assert!(at.ends_with('Z') && at.len() == 20, "{at}");
+    assert!(crate::aws::parse_time(at).unwrap() > crate::sign::now().0 + 28000);
+    // A refused refresh token: aws sso login.
+    std::fs::write(&token_file, expired("revoked")).unwrap();
+    let e = profiles.resolve("dev").unwrap_err();
+    assert!(
+        e.contains("Invalid refresh token") && e.contains("aws sso login --profile dev"),
+        "{e}"
+    );
+
+    // The container's credentials (the token from its file), then a role
+    // from them; the instance's (IMDSv2), then a role from them.
+    let ecs = profiles.container_keys().unwrap();
+    assert_eq!(
+        (ecs.access_key_id.as_str(), ecs.session_token.as_str()),
+        ("ASIACONTAINER", "ASIACONTAINER-token")
+    );
+    assert!(ecs.expiration.is_some());
+    assert_eq!(
+        profiles.resolve("ecs").unwrap().session_token,
+        "role-ASIACONTAINER-ecs"
+    );
+    let instance = profiles.imds_keys().unwrap();
+    assert_eq!(instance.access_key_id, "ASIAINSTANCE");
+    assert_eq!(
+        imds_calls.lock().unwrap().clone(),
+        [
+            "PUT /latest/api/token",
+            "GET /latest/meta-data/iam/security-credentials/",
+            "GET /latest/meta-data/iam/security-credentials/ide-role",
+        ]
+    );
+    assert_eq!(
+        profiles.resolve("ec2").unwrap().session_token,
+        "role-ASIAINSTANCE-ec2"
+    );
+    // A token from the variable, a refused one.
+    let with_token = |token: &str| crate::aws::Profiles {
+        environment: env(&[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                container.url("/v2/credentials/abc"),
+            ),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", token.to_string()),
+        ]),
+        ..profiles.clone()
+    };
+    assert!(with_token("container-token").container_keys().is_ok());
+    let e = with_token("wrong").container_keys().unwrap_err();
+    assert!(e.contains("answered 403"), "{e}");
+
+    // The default chain: the environment's keys; else AWS_PROFILE (or
+    // default); else the container; else the instance; else nothing.
+    let chain = |pairs: &[(&str, String)], config: Option<PathBuf>| {
+        crate::aws::Profiles {
+            config,
+            environment: env(pairs),
+            ..profiles.clone()
+        }
+        .default_chain()
+    };
+    let keys = chain(
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIDENV".into()),
+            ("AWS_SECRET_ACCESS_KEY", "s".into()),
+        ],
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(keys.access_key_id, "AKIDENV");
+    let keys = chain(&[("AWS_PROFILE", "base".into())], Some(dir.join("config")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.access_key_id, "AKIDSOURCE");
+    assert!(
+        chain(&[("AWS_PROFILE", "nope".into())], Some(dir.join("config")))
+            .unwrap_err()
+            .contains("nope")
+    );
+    let keys = chain(
+        &[
+            (
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                container.url("/v2/credentials/abc"),
+            ),
+            (
+                "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+                "container-token".into(),
+            ),
+        ],
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(keys.access_key_id, "ASIACONTAINER");
+    let keys = chain(&[("AWS_EC2_METADATA_SERVICE_ENDPOINT", imds.url(""))], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(keys.access_key_id, "ASIAINSTANCE");
+    assert_eq!(
+        chain(&[("AWS_EC2_METADATA_DISABLED", "true".into())], None).unwrap(),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copy as cURL with curl's own flags — `--digest`, `--ntlm`,
+/// `--aws-sigv4` with `--user`, `--proxy-ntlm` — instead of headers that
+/// only fit one challenge or one second; each command runs against the
+/// servers that check them (when there is a curl).
+#[test]
+fn copy_as_curl_uses_curls_own_auth_flags() {
+    use crate::convert::{to_curl_with, CurlAuth};
+    let curl = std::process::Command::new("curl")
+        .arg("-V")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    // The status and the body curl gets with `command`.
+    let run = |command: &str| -> Option<(String, Value)> {
+        curl.as_ref()?;
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{command} --silent --write-out '\\n%{{http_code}}'"
+            ))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let (body, status) = text.rsplit_once('\n').unwrap_or(("", &text));
+        Some((status.to_string(), json(body.as_bytes())))
+    };
+    let api = TestServer::api();
+
+    // Digest.
+    let wire = WireRequest::new("GET", &api.url("/digest"));
+    let auth = CurlAuth {
+        digest: Some(("ana".into(), "pw".into())),
+        ..CurlAuth::default()
+    };
+    let command = to_curl_with(&wire, None, &auth);
+    assert!(
+        command.contains("--digest \\\n  --user ana:pw"),
+        "{command}"
+    );
+    if let Some((status, _)) = run(&command) {
+        assert_eq!(status, "200", "{command}");
+    }
+
+    // NTLM (DOMAIN\user).
+    let server = NtlmServer::start(false);
+    let wire = WireRequest::new("GET", &server.url("/copied"));
+    let auth = CurlAuth {
+        ntlm: Some(NtlmCredentials::new(
+            &format!("{NTLM_DOMAIN}\\{NTLM_USER}"),
+            NTLM_PASSWORD,
+            "",
+        )),
+        ..CurlAuth::default()
+    };
+    let command = to_curl_with(&wire, None, &auth);
+    assert!(
+        command.contains(&format!(
+            "--ntlm \\\n  --user '{NTLM_DOMAIN}\\{NTLM_USER}:{NTLM_PASSWORD}'"
+        )),
+        "{command}"
+    );
+    if curl.as_ref().is_some_and(|v| v.contains(" NTLM")) {
+        let (status, body) = run(&command).unwrap();
+        assert_eq!(
+            (status.as_str(), body["user"].as_str()),
+            ("200", Some(NTLM_USER))
+        );
+    }
+
+    // AWS v4: S3 and another service, with a session token; curl signs.
+    for (service, method, body) in [("s3", "PUT", "data"), ("execute-api", "POST", "{}")] {
+        let mut wire = WireRequest::new(method, &api.url(&format!("/auth/aws/{service}?a=1")));
+        wire.body = body.as_bytes().to_vec();
+        let auth = Auth {
+            mode: AuthMode::AwsV4,
+            awsv4: Some(AwsV4 {
+                access_key_id: AWS_ACCESS_KEY.into(),
+                secret_access_key: AWS_SECRET_KEY.into(),
+                session_token: "session-token".into(),
+                service: service.into(),
+                region: "eu-west-1".into(),
+                ..AwsV4::default()
+            }),
+            ..Auth::default()
+        };
+        let vars = crate::vars::Vars::new();
+        let signing = crate::sign::Signing {
+            vars: &vars,
+            root: Path::new("."),
+        };
+        let mut warnings = Vec::new();
+        let signed = crate::sign::apply(&auth, &signing, &mut wire, &mut warnings).unwrap();
+        let config = signed.aws.expect("the keys it was signed with");
+        assert_eq!(config.access_key_id, AWS_ACCESS_KEY);
+        let command = to_curl_with(
+            &wire,
+            None,
+            &CurlAuth {
+                aws: Some(config),
+                ..CurlAuth::default()
+            },
+        );
+        assert!(
+            command.contains(&format!(
+                "--aws-sigv4 aws:amz:eu-west-1:{service} \\\n  --user {AWS_ACCESS_KEY}:"
+            )),
+            "{command}"
+        );
+        assert!(!command.contains("Authorization:"), "{command}");
+        assert!(!command.contains("X-Amz-Date:"), "{command}");
+        assert!(
+            command.contains("X-Amz-Security-Token: session-token"),
+            "{command}"
+        );
+        if curl.as_ref().is_some_and(|v| v.contains("libcurl/8")) {
+            let (status, body) = run(&command).unwrap();
+            assert_eq!(status, "200", "{command}\n{body}");
+            assert_eq!(body["service"], service);
+        }
+    }
+
+    // A proxy that asked for NTLM: --proxy-ntlm (its credentials in the URL).
+    let proxy = NtlmProxy::start();
+    let proxy_url = url::Url::parse(&proxy.url()).unwrap();
+    let wire = WireRequest::new("GET", &api.url("/echo?via=copy"));
+    let auth = CurlAuth {
+        proxy: Some(proxy_url.clone()),
+        ..CurlAuth::default()
+    };
+    let command = to_curl_with(&wire, None, &auth);
+    assert!(command.contains("--proxy http://"), "{command}");
+    assert!(
+        !command.contains("--proxy-ntlm"),
+        "not known yet: {command}"
+    );
+    crate::ntlm::remember_ntlm_proxy(&proxy_url, crate::ntlm::Scheme::Ntlm);
+    let command = to_curl_with(&wire, None, &auth);
+    assert!(command.contains("--proxy-ntlm"), "{command}");
+    if curl.as_ref().is_some_and(|v| v.contains(" NTLM")) {
+        let (status, body) = run(&command).unwrap();
+        assert_eq!(status, "200", "{command} {:?}", proxy.seen());
+        assert_eq!(body["query"]["via"], "copy");
+        assert!(
+            proxy.seen().iter().any(|s| s == "NTLM 3"),
+            "{:?}",
+            proxy.seen()
+        );
+    }
+    crate::ntlm::forget_ntlm_proxy(&proxy_url);
 }

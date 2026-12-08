@@ -104,17 +104,28 @@ pub struct Signing<'a> {
     pub root: &'a Path,
 }
 
+/// What [`apply`] leaves for the transport (and Copy as cURL).
+#[derive(Debug, Default)]
+pub struct Signed {
+    /// NTLM: the credentials the transport answers the challenge with.
+    pub ntlm: Option<crate::ntlm::Credentials>,
+    /// AWS v4: the keys (resolved) and the scope it was signed with.
+    pub aws: Option<crate::aws::Config>,
+}
+
 /// Signs `wire` with `auth` (its mode one of WSSE, OAuth 1, AWS v4,
 /// EdgeGrid); for NTLM, the credentials the transport answers the
 /// server's challenge with. Every field's variables are replaced first.
-/// AWS without keys sends the request unsigned, with a warning (as
-/// Bruno); what cannot be signed otherwise is an error.
+/// AWS without keys nor profile takes the SDKs' default chain (the
+/// environment, `AWS_PROFILE`, the container, the instance); without any,
+/// the request goes unsigned, with a warning (as Bruno); what cannot be
+/// signed otherwise is an error.
 pub fn apply(
     auth: &Auth,
     signing: &Signing,
     wire: &mut WireRequest,
     warnings: &mut Vec<String>,
-) -> Result<Option<crate::ntlm::Credentials>, String> {
+) -> Result<Signed, String> {
     let i = |s: &str| signing.vars.interpolate(s);
     match auth.mode {
         AuthMode::Wsse => {
@@ -166,8 +177,16 @@ pub fn apply(
                 region: i(&a.region),
             };
             let profile = i(&a.profile_name);
-            if !profile.trim().is_empty() {
-                let found = crate::aws::profile(profile.trim()).map_err(|e| format!("AWS: {e}"))?;
+            let no_keys = config.access_key_id.trim().is_empty()
+                && config.secret_access_key.trim().is_empty();
+            let found = if !profile.trim().is_empty() {
+                Some(crate::aws::profile(profile.trim()).map_err(|e| format!("AWS: {e}"))?)
+            } else if no_keys {
+                crate::aws::default_chain().map_err(|e| format!("AWS: {e}"))?
+            } else {
+                None
+            };
+            if let Some(found) = found {
                 config.access_key_id = found.access_key_id;
                 config.secret_access_key = found.secret_access_key;
                 config.session_token = found.session_token;
@@ -185,6 +204,10 @@ pub fn apply(
             } else {
                 crate::aws::sign(&config, wire, None)
                     .map_err(|e| format!("AWS Signature v4: {e}"))?;
+                return Ok(Signed {
+                    aws: Some(config),
+                    ..Signed::default()
+                });
             }
         }
         AuthMode::EdgeGrid => {
@@ -205,15 +228,18 @@ pub fn apply(
         }
         AuthMode::Ntlm => {
             let n = auth.ntlm.clone().unwrap_or_default();
-            return Ok(Some(crate::ntlm::Credentials::new(
-                &i(&n.username),
-                &i(&n.password),
-                &i(&n.domain),
-            )));
+            return Ok(Signed {
+                ntlm: Some(crate::ntlm::Credentials::new(
+                    &i(&n.username),
+                    &i(&n.password),
+                    &i(&n.domain),
+                )),
+                ..Signed::default()
+            });
         }
         _ => {}
     }
-    Ok(None)
+    Ok(Signed::default())
 }
 
 #[cfg(test)]
