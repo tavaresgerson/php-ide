@@ -1026,3 +1026,228 @@ fn pac_files_route_requests_with_fallback() {
     let r = send(&get(&origin.url("/via")), &missing, None, &cancel).unwrap();
     assert!(r.body.starts_with(b"HTTP/1.1 GET /via"));
 }
+
+/// gzip that decodes far past the limits: the request's limit and the
+/// expansion ratio stop it, on the wire and through the PAC fetch.
+#[test]
+fn compression_bombs_are_stopped() {
+    let bomb = crate::body::tests::bomb();
+    let served = bomb.clone();
+    let server = TestServer::start(move |_| {
+        Reply::bytes(200, "application/x-ns-proxy-autoconfig", served.clone())
+            .header("Content-Encoding", "gzip")
+    });
+    let cancel = CancelToken::new();
+    let small = Options {
+        max_body: Some(1 << 20),
+        ..Options::default()
+    };
+    assert_eq!(
+        send(&get(&server.url("/b")), &small, None, &cancel),
+        Err(Error::TooLarge(1 << 20))
+    );
+    // A request whose body may go to a file: the ratio (with a small
+    // floor here, 256 MiB in the IDE) stops it.
+    let r = send(
+        &get(&server.url("/b")),
+        &Options {
+            max_body: None,
+            spill_after: Some(1 << 20),
+            max_expansion: Some(100),
+            ..Options::default()
+        },
+        None,
+        &cancel,
+    );
+    assert!(r.is_ok(), "64 MiB decoded stays under the 256 MiB floor");
+    // The PAC file: 1 MiB at most — the bomb is no PAC, the request
+    // goes direct.
+    let origin = TestServer::start(version_echo);
+    let options = Options {
+        proxy: Proxy::pac(&server.url("/bomb.pac"), "", false),
+        ..Options::default()
+    };
+    let r = send(&get(&origin.url("/x")), &options, None, &cancel).unwrap();
+    assert!(r.body.starts_with(b"HTTP/1.1 GET /x"));
+    assert!(crate::pac::script(&server.url("/bomb.pac"))
+        .unwrap_err()
+        .contains("larger than 1 MiB"));
+}
+
+/// Requests of scripts (`bru.sendRequest`, axios, fetch) take the
+/// collection's proxy too, and get all of a body that went to a file.
+#[test]
+fn script_requests_take_the_collection_s_transport() {
+    use crate::collection::{create_collection, Collection, File, Format};
+    use crate::config::{self, CollectionConfig, CollectionProxy, ProxySettings, ProxyUse};
+    use crate::exec::{execute, script_flow, Session, Setup};
+    use crate::model::Request;
+    use crate::prepare::Context;
+
+    let big: String = "x".repeat(3 << 20);
+    let served = big.clone();
+    let origin = TestServer::start(move |req| match req.path() {
+        "/big" => Reply::text(200, &served),
+        _ => version_echo(req),
+    });
+    let proxy = TestProxy::start(ProxyKind::Http, None);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("api");
+    let collection = create_collection(&root, "API", Format::Bru).unwrap();
+    let wanted = CollectionConfig {
+        proxy: CollectionProxy {
+            mode: ProxyUse::On,
+            settings: ProxySettings {
+                hostname: "127.0.0.1".into(),
+                port: proxy.addr.port().to_string(),
+                ..ProxySettings::default()
+            },
+        },
+        ..CollectionConfig::default()
+    };
+    config::write(&root, Format::Bru, &CollectionConfig::default(), &wanted).unwrap();
+    let mut main = Request::new("Main", "GET", origin.url("/main"));
+    main.script_req = format!(
+        "const r = await bru.sendRequest({{ url: '{}' }});\n\
+         bru.setVar('scriptStatus', r.status);\n\
+         const big = await bru.sendRequest({{ url: '{}' }});\n\
+         bru.setVar('bigLength', big.data.length);",
+        origin.url("/via-script"),
+        origin.url("/big")
+    );
+    let path = crate::ops::create_request(&collection, &root, main).unwrap();
+    let collection = Collection::load(&root).unwrap();
+    let session = Mutex::new(Session::default());
+    let jar = Mutex::new(CookieJar::default());
+    let cancel = CancelToken::new();
+    let open = |_: &str| Err::<(), String>("no browser".into());
+    let request = File::<Request>::open(Format::Bru, &path).unwrap().value;
+    let ctx = Context::load(
+        &collection,
+        &path,
+        None,
+        &crate::secrets::Secrets::default(),
+    );
+    let setup = Setup {
+        collection: &collection,
+        environment: None,
+        flow: script_flow(&root, Format::Bru),
+        options: Options {
+            max_body: None,
+            spill_after: Some(1 << 20),
+            ..Options::default()
+        },
+        jar: &jar,
+        session: &session,
+        cancel: &cancel,
+        open_url: &open,
+        runner: false,
+        iteration: None,
+    };
+    let e = execute(&request, &path, &ctx, &setup);
+    assert!(e.error.is_none() && e.script_errors.is_empty(), "{e:#?}");
+    let runtime = session.lock().unwrap().runtime(&root);
+    assert_eq!(runtime["scriptStatus"], serde_json::json!(200));
+    assert_eq!(runtime["bigLength"], serde_json::json!(big.len()));
+    let seen = proxy.seen();
+    assert!(
+        seen.iter().any(|s| s.ends_with("/via-script")),
+        "the script's request went through the proxy: {seen:?}"
+    );
+}
+
+/// A redirect to another host or port, or from HTTPS down to HTTP, drops
+/// every credential header (and NTLM); an upgrade to HTTPS on the same
+/// host keeps them.
+#[test]
+fn redirects_keep_credentials_on_their_origin_only() {
+    use crate::client::keeps_credentials;
+    let u = |s: &str| url::Url::parse(s).unwrap();
+    assert!(keeps_credentials(
+        &u("http://api.test/a"),
+        &u("http://API.test/b")
+    ));
+    assert!(keeps_credentials(
+        &u("http://api.test/a"),
+        &u("https://api.test/b")
+    ));
+    assert!(keeps_credentials(
+        &u("https://api.test:8443/"),
+        &u("https://api.test:8443/x")
+    ));
+    assert!(!keeps_credentials(
+        &u("https://api.test/a"),
+        &u("http://api.test/a")
+    ));
+    assert!(!keeps_credentials(
+        &u("https://api.test:8443/"),
+        &u("http://api.test:8443/")
+    ));
+    assert!(!keeps_credentials(
+        &u("http://api.test:8080/"),
+        &u("http://api.test:8081/")
+    ));
+    assert!(!keeps_credentials(
+        &u("http://api.test/"),
+        &u("http://other.test/")
+    ));
+    assert!(!keeps_credentials(
+        &u("http://api.test/"),
+        &u("https://api.test:8443/")
+    ));
+
+    let echo = TestServer::start(|req| {
+        let seen: Vec<String> = crate::client::CREDENTIAL_HEADERS
+            .iter()
+            .filter(|h| req.header(h).is_some())
+            .map(|h| h.to_string())
+            .collect();
+        Reply::text(200, &seen.join(","))
+    });
+    let to_other_host = format!("http://localhost:{}/seen", echo.addr.port());
+    let to_same = echo.url("/seen");
+    let other_port = TestServer::start(version_echo);
+    let to_other_port = other_port.url("/x");
+    let hop = TestServer::start(move |req| match req.path() {
+        "/host" => Reply::text(302, "").header("Location", &to_other_host),
+        "/port" => Reply::text(307, "").header("Location", &to_other_port),
+        _ => Reply::text(302, "").header("Location", &to_same),
+    });
+    let mut request = get(&hop.url("/host"));
+    for (name, value) in [
+        ("Authorization", "Basic YTpi"),
+        ("Proxy-Authorization", "Basic YTpi"),
+        ("Cookie", "sid=1"),
+        ("X-Amz-Security-Token", "token"),
+        ("X-WSSE", "UsernameToken ..."),
+        ("X-Api-Key", "k"),
+    ] {
+        request.set_header(name, value);
+    }
+    let cancel = CancelToken::new();
+    // 127.0.0.1 → localhost: another host.
+    let r = send(&request, &Options::default(), None, &cancel).unwrap();
+    assert_eq!(r.body, b"", "nothing of the credentials went on");
+    // Another port: dropped too.
+    request.url = hop.url("/port");
+    let r = send(&request, &Options::default(), None, &cancel).unwrap();
+    assert!(crate::client::header(&r.sent_headers, "authorization").is_none());
+    assert!(crate::client::header(&r.sent_headers, "x-amz-security-token").is_none());
+    // The same origin: kept.
+    let same = TestServer::start(|req| match req.path() {
+        "/go" => Reply::text(302, "").header("Location", "/seen"),
+        _ => Reply::text(
+            200,
+            &format!(
+                "{}",
+                crate::client::CREDENTIAL_HEADERS
+                    .iter()
+                    .filter(|h| req.header(h).is_some())
+                    .count()
+            ),
+        ),
+    });
+    request.url = same.url("/go");
+    let r = send(&request, &Options::default(), None, &cancel).unwrap();
+    assert_eq!(r.body, b"6");
+}

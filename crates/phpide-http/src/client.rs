@@ -144,8 +144,13 @@ pub struct Options {
     pub http_version: HttpVersion,
     /// Sent when the request has no `User-Agent`.
     pub user_agent: String,
-    /// The largest body read (bigger ones fail); `None`: any size.
+    /// The largest body read (bigger ones fail) — on the wire and once
+    /// gzip/deflate is undone; `None`: any size.
     pub max_body: Option<u64>,
+    /// A gzip/deflate body may decode to at most this many times its size
+    /// on the wire (but always to 256 MiB): past it, it is taken for a
+    /// compression bomb (`None`: no ratio).
+    pub max_expansion: Option<u64>,
     /// Bodies larger than this go to a temporary file
     /// ([`Response::body_file`]); `None` keeps them in memory.
     pub spill_after: Option<usize>,
@@ -171,6 +176,9 @@ impl Default for Options {
             http_version: HttpVersion::Auto,
             user_agent: "phpide-http".into(),
             max_body: Some(512 << 20),
+            // Real bodies compress 3–20 times, repetitive JSON or logs up
+            // to some 100; bombs go past 1000.
+            max_expansion: Some(100),
             spill_after: None,
             ntlm: None,
             allow_ntlm_v1: false,
@@ -311,7 +319,12 @@ impl std::fmt::Display for Error {
             Error::Protocol(e) => write!(f, "Invalid response: {e}"),
             Error::Io(e) => write!(f, "Connection error: {e}"),
             Error::TooManyRedirects(n) => write!(f, "More than {n} redirects"),
-            Error::TooLarge(n) => write!(f, "The response is larger than {} MiB", n >> 20),
+            Error::TooLarge(n) if *n >= 1 << 20 => {
+                write!(f, "The response is larger than {} MiB", n >> 20)
+            }
+            Error::TooLarge(n) => {
+                write!(f, "The response is larger than {} KiB", n.div_ceil(1024))
+            }
         }
     }
 }
@@ -369,19 +382,15 @@ pub fn send(
     let deadline = options.timeout.map(|t| started + t);
     let mut current = request.clone();
     let mut hops = Vec::new();
-    let first_host = Url::parse(&request.url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string));
+    // Still on the origin the credentials are for.
+    let mut trusted = true;
     loop {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let url = Url::parse(&current.url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
-        // NTLM stays with the host it was meant for, as Authorization does.
-        let ntlm = options
-            .ntlm
-            .as_ref()
-            .filter(|_| url.host_str().map(str::to_string) == first_host);
+        // NTLM stays with the origin it was meant for, as Authorization does.
+        let ntlm = options.ntlm.as_ref().filter(|_| trusted);
         let mut response = exchange(&current, &url, options, ntlm, jar, cancel, deadline)?;
         if let Some(jar) = jar {
             if let Ok(mut jar) = jar.lock() {
@@ -422,11 +431,13 @@ pub fn send(
                             && !n.eq_ignore_ascii_case("content-length")
                     });
                 }
-                // Credentials stay with the host they were meant for.
-                if next.host_str().map(str::to_string) != first_host {
+                // Credentials stay with the origin they were meant for
+                // (as curl and follow-redirects): another host or port, or
+                // HTTPS to HTTP, drops them.
+                if !keeps_credentials(&url, &next) {
+                    trusted = false;
                     current.headers.retain(|(n, _)| {
-                        !n.eq_ignore_ascii_case("authorization")
-                            && !n.eq_ignore_ascii_case("cookie")
+                        !CREDENTIAL_HEADERS.iter().any(|c| n.eq_ignore_ascii_case(c))
                     });
                 }
                 current.url = next.to_string();
@@ -437,6 +448,37 @@ pub fn send(
                 return Ok(response);
             }
         }
+    }
+}
+
+/// Headers that carry credentials, dropped when a redirect leaves the
+/// origin: the auths the IDE sets (Basic, Bearer, Digest, NTLM, OAuth,
+/// AWS, EdgeGrid in `Authorization`; AWS's session token; WSSE), a proxy's,
+/// cookies, and the usual API key headers.
+pub const CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-amz-security-token",
+    "x-wsse",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+];
+
+/// Whether a redirect from `from` to `to` keeps the credentials: the same
+/// host, and the same scheme and port — or HTTP upgraded to HTTPS on their
+/// default (or the same) port. Never from HTTPS down to HTTP.
+pub fn keeps_credentials(from: &Url, to: &Url) -> bool {
+    let host = |u: &Url| u.host_str().map(str::to_ascii_lowercase);
+    if host(from) != host(to) {
+        return false;
+    }
+    let (fp, tp) = (from.port_or_known_default(), to.port_or_known_default());
+    match (from.scheme(), to.scheme()) {
+        (a, b) if a == b => fp == tp,
+        ("http", "https") => fp == tp || (from.port().is_none() && to.port().is_none()),
+        _ => false,
     }
 }
 
@@ -1007,8 +1049,17 @@ fn response(
 ) -> Result<Response, Error> {
     let raw = raw.finish()?;
     let encoding = header(&parts.headers, "content-encoding").unwrap_or("");
-    let Stored { head, file, .. } =
-        crate::body::decode(raw, encoding, options.spill_after, cancel)?;
+    let Stored { head, file, .. } = crate::body::decode(
+        raw,
+        encoding,
+        options.spill_after,
+        crate::body::DecodeLimit {
+            max: options.max_body,
+            expansion: options.max_expansion,
+            floor: crate::body::EXPANSION_FLOOR,
+        },
+        cancel,
+    )?;
     Ok(Response {
         status: parts.status,
         reason: parts.reason,

@@ -94,6 +94,9 @@ des08 = { package = "des", version = "0.8" }
 p12-keystore = "0.4"
 # Bodies larger than memory go to a temporary file (L-26).
 tempfile = "3"
+# WPAD stops at the registrable domain (the Public Suffix List): never
+# wpad.co.uk or wpad.com.br, which anyone could register.
+psl = "2"
 # Folders in the order the Bruno CLI runs them (L-30): its
 # `localeCompare`, ICU's root collation.
 icu_collator = "2"

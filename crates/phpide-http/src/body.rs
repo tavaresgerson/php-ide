@@ -265,14 +265,47 @@ impl Stored {
     }
 }
 
+/// Decoded bodies may always reach this size, whatever their ratio.
+pub const EXPANSION_FLOOR: u64 = 256 << 20;
+
+/// How far a decoded (gzip, deflate) body may grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DecodeLimit {
+    /// The largest decoded body (the request's `max_body`): beyond it,
+    /// [`Error::TooLarge`].
+    pub max: Option<u64>,
+    /// At most this many times the bytes on the wire (but always
+    /// `floor`): beyond it the body is taken for a compression bomb.
+    pub expansion: Option<u64>,
+    pub floor: u64,
+}
+
+fn human(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{} KiB", bytes.div_ceil(1024))
+    }
+}
+
 /// `raw` with its `Content-Encoding` (gzip, deflate) undone, into a body
-/// kept as `raw` was; anything else, or a broken stream, as it came.
+/// kept as `raw` was; anything else, or a broken stream, as it came. The
+/// decoded body keeps to `limit` (a small compressed body must not fill
+/// the memory or the disk).
 pub(crate) fn decode(
     raw: Stored,
     encoding: &str,
     spill_after: Option<usize>,
+    limit: DecodeLimit,
     cancel: &CancelToken,
 ) -> Result<Stored, Error> {
+    let wire = match &raw.file {
+        Some(file) => file.len(),
+        None => raw.head.len() as u64,
+    };
+    let allowed = limit
+        .expansion
+        .map(|ratio| wire.saturating_mul(ratio).max(limit.floor));
     #[derive(Clone, Copy)]
     enum Kind {
         Gzip,
@@ -296,9 +329,9 @@ pub(crate) fn decode(
     for &attempt in attempts {
         let Ok(reader) = raw.reader() else { break };
         let mut decoder = wrap(attempt, reader);
-        // Decoded sizes are not limited: a small compressed body may
-        // grow past memory, and then it goes to a file too.
-        let mut out = Sink::new(spill_after, None);
+        // Past memory the decoded body goes to a file too; it keeps to
+        // the request's limit and to its expansion ratio.
+        let mut out = Sink::new(spill_after, limit.max);
         let mut buf = vec![0u8; 64 << 10];
         let ok = loop {
             if cancel.is_cancelled() {
@@ -306,7 +339,19 @@ pub(crate) fn decode(
             }
             match decoder.read(&mut buf) {
                 Ok(0) => break true,
-                Ok(n) => out.write(&buf[..n])?,
+                Ok(n) => {
+                    out.write(&buf[..n])?;
+                    if let (Some(allowed), Some(ratio)) = (allowed, limit.expansion) {
+                        if out.len() > allowed {
+                            return Err(Error::Protocol(format!(
+                                "the {encoding} body decodes to more than {} ({ratio} times \
+                                 its {} on the wire): stopped, as a compression bomb would be",
+                                human(allowed),
+                                human(wire)
+                            )));
+                        }
+                    }
+                }
                 Err(_) => break false,
             }
         };
@@ -318,7 +363,7 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -369,7 +414,14 @@ mod tests {
                 sink.write(chunk).unwrap();
             }
             let raw = sink.finish().unwrap();
-            let decoded = decode(raw, "gzip", spill, &CancelToken::new()).unwrap();
+            let decoded = decode(
+                raw,
+                "gzip",
+                spill,
+                DecodeLimit::default(),
+                &CancelToken::new(),
+            )
+            .unwrap();
             let all = match &decoded.file {
                 Some(f) => std::fs::read(f.path()).unwrap(),
                 None => decoded.head.clone(),
@@ -379,8 +431,86 @@ mod tests {
         // Not really gzip: kept as it came.
         let mut sink = Sink::new(None, None);
         sink.write(b"plain").unwrap();
-        let kept = decode(sink.finish().unwrap(), "gzip", None, &CancelToken::new()).unwrap();
+        let kept = decode(
+            sink.finish().unwrap(),
+            "gzip",
+            None,
+            DecodeLimit::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
         assert_eq!(kept.head, b"plain");
+    }
+
+    /// Some 64 KiB of gzip that decode to 64 MiB of zeros.
+    pub(crate) fn bomb() -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..64 {
+            gz.write_all(&zeros).unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn a_decoded_body_keeps_to_the_limit_and_the_ratio() {
+        let bomb = bomb();
+        assert!(bomb.len() < 1 << 20, "{}", bomb.len());
+        let raw = || {
+            let mut sink = Sink::new(None, None);
+            sink.write(&bomb).unwrap();
+            sink.finish().unwrap()
+        };
+        // The request's limit holds for what is decoded too.
+        let limited = decode(
+            raw(),
+            "gzip",
+            None,
+            DecodeLimit {
+                max: Some(4 << 20),
+                ..DecodeLimit::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(limited.err(), Some(Error::TooLarge(4 << 20)));
+        // Without one (a body that may go to a file), the ratio stops it
+        // past the floor.
+        let bombed = decode(
+            raw(),
+            "gzip",
+            Some(1 << 20),
+            DecodeLimit {
+                max: None,
+                expansion: Some(100),
+                floor: 1 << 20,
+            },
+            &CancelToken::new(),
+        );
+        match bombed {
+            Err(Error::Protocol(e)) => assert!(e.contains("compression bomb"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // A body that compresses well but within the ratio decodes.
+        let text: Vec<u8> = (0..300_000u32)
+            .flat_map(|i| format!("{{\"id\":{i}}},").into_bytes())
+            .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&text).unwrap();
+        let mut sink = Sink::new(None, None);
+        sink.write(&gz.finish().unwrap()).unwrap();
+        let ok = decode(
+            sink.finish().unwrap(),
+            "gzip",
+            None,
+            DecodeLimit {
+                max: Some(512 << 20),
+                expansion: Some(100),
+                floor: EXPANSION_FLOOR,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(ok.head, text);
     }
 
     fn file_of(bytes: &[u8], spill: usize) -> Arc<TempBody> {

@@ -423,6 +423,7 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
         setup,
         ctx,
         deadline: Instant::now() + limits.timeout,
+        memory: limits.memory,
     };
 
     // Before the request.
@@ -622,6 +623,7 @@ fn run(request: &Request, path: &Path, ctx: &Context, setup: &Setup) -> Executio
             setup,
             ctx: original,
             deadline: Instant::now() + limits.timeout,
+            memory: limits.memory,
         };
         let out = script::run_with(&input, &limits, &host);
         absorb(&mut exec, &out, setup, &root, &env_name, &env, &global);
@@ -890,6 +892,8 @@ pub struct ExecHost<'a> {
     pub ctx: &'a Context,
     /// The phase's end: requests from scripts wait no longer.
     pub deadline: Instant,
+    /// The scripts' memory (bytes): a body read for them keeps well under.
+    pub memory: usize,
 }
 
 impl script::Host for ExecHost<'_> {
@@ -930,20 +934,45 @@ impl ExecHost<'_> {
             .map(Duration::from_millis)
             .map_or(left, |t| t.min(left));
         let redirects = arg["maxRedirects"].as_u64().unwrap_or(5);
-        let options = Options {
+        let mut options = Options {
             timeout: Some(timeout),
             follow_redirects: redirects > 0,
             max_redirects: redirects as u32,
             ..self.setup.options.clone()
         };
+        // The collection's proxy, client certificates and HTTP version, as
+        // for the request itself.
+        let root = &self.setup.collection.root;
+        let config = crate::config::read(root, self.setup.collection.format);
+        let vars = self.ctx.vars(&Request::default());
+        crate::config::apply(&mut options, &config, root, &vars, None)?;
         let started = Instant::now();
         let r = client::send(&wire, &options, Some(self.setup.jar), self.setup.cancel)
             .map_err(|e| e.to_string())?;
+        // A body kept in a file: all of it when the script can hold it
+        // (base64 and a JavaScript string take some four times its size),
+        // else a clear error rather than its first part.
+        let body = match &r.body_file {
+            None => r.body.clone(),
+            Some(file) if file.len() <= (self.memory / 4) as u64 => {
+                std::fs::read(file.path()).map_err(|e| format!("Reading the response: {e}"))?
+            }
+            Some(file) => {
+                return Err(format!(
+                    "The response to {} {} is {} bytes, more than a script can hold ({} bytes): \
+                     save it with the request instead",
+                    wire.method,
+                    wire.url,
+                    file.len(),
+                    self.memory / 4
+                ))
+            }
+        };
         Ok(json!({
             "status": r.status,
             "statusText": r.reason,
             "headers": r.headers,
-            "body": b64.encode(&r.body),
+            "body": b64.encode(&body),
             "url": r.url,
             "duration": started.elapsed().as_millis() as u64,
         }))

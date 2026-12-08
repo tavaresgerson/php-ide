@@ -29,6 +29,8 @@ pub const AUTO: &str = "auto";
 /// How long a fetched PAC file (or its failure) is kept.
 const KEEP: Duration = Duration::from_secs(300);
 const KEEP_FAILURE: Duration = Duration::from_secs(30);
+/// The largest PAC file read (decoded).
+const PAC_MAX: u64 = 1 << 20;
 /// How long `FindProxyForURL` may run.
 const RUN_LIMIT: Duration = Duration::from_secs(2);
 
@@ -280,7 +282,8 @@ fn fetch(location: &str) -> Result<String, String> {
     let options = Options {
         proxy: Proxy::none(),
         timeout: Some(Duration::from_secs(10)),
-        max_body: Some(4 << 20),
+        // A PAC file is a small script: 1 MiB, decoded or not.
+        max_body: Some(PAC_MAX),
         ..Options::default()
     };
     let r = crate::client::send(
@@ -352,16 +355,22 @@ pub fn route(location: &str, url: &Url) -> Vec<Option<Url>> {
 }
 
 /// WPAD by DNS: `http://wpad.<domain>/wpad.dat` for the machine's domain
-/// and each parent above the top level.
+/// and each parent down to the registrable domain (Public Suffix List):
+/// never under a public suffix (`wpad.co.uk`, `wpad.com.br`), where anyone
+/// could answer.
 pub fn wpad_urls(domains: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for domain in domains {
-        let labels: Vec<&str> = domain
-            .trim_matches('.')
-            .split('.')
-            .filter(|l| !l.is_empty())
-            .collect();
-        for i in 0..labels.len().saturating_sub(1) {
+        let domain = domain.trim_matches('.').to_ascii_lowercase();
+        let Some(registrable) = psl::domain_str(&domain) else {
+            continue;
+        };
+        let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
+        let keep = registrable.split('.').count();
+        for i in 0..=labels.len().saturating_sub(keep) {
+            if labels.len() - i < keep.max(2) {
+                break;
+            }
             let url = format!("http://wpad.{}/wpad.dat", labels[i..].join("."));
             if !out.contains(&url) {
                 out.push(url);
@@ -645,6 +654,27 @@ function FindProxyForURL(url, host) {
             ]
         );
         assert!(wpad_urls(&["localdomain".into()]).is_empty());
+        // Never under a public suffix.
+        assert_eq!(
+            wpad_urls(&["example.co.uk".into()]),
+            ["http://wpad.example.co.uk/wpad.dat"]
+        );
+        assert_eq!(
+            wpad_urls(&["ti.empresa.com.br".into()]),
+            [
+                "http://wpad.ti.empresa.com.br/wpad.dat",
+                "http://wpad.empresa.com.br/wpad.dat"
+            ]
+        );
+        assert_eq!(
+            wpad_urls(&["a.b.example.com".into()]),
+            [
+                "http://wpad.a.b.example.com/wpad.dat",
+                "http://wpad.b.example.com/wpad.dat",
+                "http://wpad.example.com/wpad.dat"
+            ]
+        );
+        assert!(wpad_urls(&["co.uk".into(), "com.br".into()]).is_empty());
         let manual = "org.gnome.system.proxy autoconfig-url ''\n\
 org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8', '*.corp']\n\
 org.gnome.system.proxy mode 'manual'\n\
