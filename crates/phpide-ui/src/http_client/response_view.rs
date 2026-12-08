@@ -639,9 +639,11 @@ fn cookies(ui: &mut egui::Ui, exchange: &Exchange, jar: &[Cookie], actions: &mut
     ui.add_space(space::S5);
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Cookie jar (this session, sent back to matching requests)")
-                .size(typography::SMALL)
-                .color(p.text_secondary),
+            egui::RichText::new(
+                "Cookie jar (the collection's, kept by the IDE, sent back to matching requests)",
+            )
+            .size(typography::SMALL)
+            .color(p.text_secondary),
         );
         if !jar.is_empty()
             && Button::new("Clear All")
