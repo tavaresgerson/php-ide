@@ -495,6 +495,7 @@ fn read_auth(doc: &BruDoc, mode: AuthMode) -> Auth {
                 signature_method: g("signature_method"),
                 private_key_file: file.is_some(),
                 private_key: file.unwrap_or(key),
+                private_key_passphrase: g("private_key_passphrase"),
                 timestamp: g("timestamp"),
                 nonce: g("nonce"),
                 version: g("version"),
@@ -528,25 +529,26 @@ fn oauth1_block(o: &OAuth1) -> String {
         o.private_key.clone()
     };
     let body_hash = o.include_body_hash.to_string();
-    fixed_block(
-        "auth:oauth1",
-        &[
-            ("consumer_key", &o.consumer_key),
-            ("consumer_secret", &o.consumer_secret),
-            ("access_token", &o.access_token),
-            ("token_secret", &o.token_secret),
-            ("callback_url", &o.callback_url),
-            ("verifier", &o.verifier),
-            ("signature_method", &o.signature_method),
-            ("private_key", &key),
-            ("timestamp", &o.timestamp),
-            ("nonce", &o.nonce),
-            ("version", &o.version),
-            ("realm", &o.realm),
-            ("placement", &o.placement),
-            ("include_body_hash", &body_hash),
-        ],
-    )
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("consumer_key", &o.consumer_key),
+        ("consumer_secret", &o.consumer_secret),
+        ("access_token", &o.access_token),
+        ("token_secret", &o.token_secret),
+        ("callback_url", &o.callback_url),
+        ("verifier", &o.verifier),
+        ("signature_method", &o.signature_method),
+        ("private_key", &key),
+        ("timestamp", &o.timestamp),
+        ("nonce", &o.nonce),
+        ("version", &o.version),
+        ("realm", &o.realm),
+        ("placement", &o.placement),
+        ("include_body_hash", &body_hash),
+    ];
+    if !o.private_key_passphrase.is_empty() {
+        fields.push(("private_key_passphrase", &o.private_key_passphrase));
+    }
+    fixed_block("auth:oauth1", &fields)
 }
 
 fn fixed_block(name: &str, fields: &[(&str, &str)]) -> String {

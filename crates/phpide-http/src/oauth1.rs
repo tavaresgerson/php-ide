@@ -21,6 +21,8 @@ pub struct Config {
     pub signature_method: String,
     /// The RSA key (PEM, PKCS#1 or PKCS#8), for the RSA methods.
     pub private_key: Option<String>,
+    /// For an encrypted key (PKCS#8, or OpenSSL's traditional form).
+    pub private_key_passphrase: Option<String>,
     /// Empty: now.
     pub timestamp: String,
     /// Empty: 32 random letters and digits.
@@ -96,13 +98,22 @@ pub fn base_string(method: &str, url: &url::Url, params: &[(String, String)]) ->
     )
 }
 
-fn rsa_key(pem: &str) -> Result<rsa::PrivateKey, String> {
+/// The RSA key of PEM text, decrypted with the passphrase when it is
+/// encrypted (as the client certificates' keys, [`crate::tls`]).
+fn rsa_key(pem: &str, passphrase: Option<&str>) -> Result<rsa::PrivateKey, String> {
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::DecodePrivateKey;
-    let pem = pem.trim();
-    rsa::PrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(pem))
-        .map_err(|e| format!("the private key is not an RSA key in PEM ({e})"))
+    use rustls::pki_types::PrivateKeyDer;
+    let der = crate::tls::decode_private_key(pem.trim(), passphrase)
+        .map_err(|e| format!("the private key: {}", e.describe()))?;
+    let not_rsa = |e: String| format!("the private key is not an RSA key ({e})");
+    match der {
+        PrivateKeyDer::Pkcs8(k) => rsa::PrivateKey::from_pkcs8_der(k.secret_pkcs8_der())
+            .map_err(|e| not_rsa(e.to_string())),
+        PrivateKeyDer::Pkcs1(k) => rsa::PrivateKey::from_pkcs1_der(k.secret_pkcs1_der())
+            .map_err(|e| not_rsa(e.to_string())),
+        _ => Err("the private key is not an RSA key".into()),
+    }
 }
 
 /// The signature of `base` with `method`.
@@ -112,6 +123,7 @@ pub fn signature(
     consumer_secret: &str,
     token_secret: &str,
     private_key: Option<&str>,
+    passphrase: Option<&str>,
 ) -> Result<String, String> {
     use rsa::signature::{SignatureEncoding, Signer};
     let key = format!("{}&{}", enc(consumer_secret), enc(token_secret));
@@ -125,7 +137,7 @@ pub fn signature(
             let pem = private_key
                 .filter(|k| !k.trim().is_empty())
                 .ok_or_else(|| format!("{method} needs a private key"))?;
-            let key = rsa_key(pem)?;
+            let key = rsa_key(pem, passphrase)?;
             let bytes = match method {
                 "RSA-SHA1" => rsa::pkcs1v15::SigningKey::<sha1::Sha1>::new(key)
                     .try_sign(data)
@@ -244,6 +256,7 @@ pub fn parameters(config: &Config, wire: &WireRequest) -> Result<Vec<(String, St
             &config.token_secret
         },
         config.private_key.as_deref(),
+        config.private_key_passphrase.as_deref(),
     )?;
     oauth.push(("oauth_signature".into(), signature));
     Ok(oauth)
@@ -411,7 +424,14 @@ pub fn verify(
     }
     all.retain(|(k, _)| k != "oauth_signature");
     let base = base_string(method, &unsigned, &all);
-    let expected = self::signature(&sig_method, &base, consumer_secret, token_secret, None)?;
+    let expected = self::signature(
+        &sig_method,
+        &base,
+        consumer_secret,
+        token_secret,
+        None,
+        None,
+    )?;
     if expected == signature {
         Ok(sent)
     } else {
@@ -571,11 +591,11 @@ mod tests {
     #[test]
     fn rsa_signatures_verify_with_the_public_key() {
         use rsa::signature::Verifier;
-        let key = rsa_key(TEST_RSA_KEY).unwrap();
+        let key = rsa_key(TEST_RSA_KEY, None).unwrap();
         let public = rsa::PublicKey::from(&key);
         let base = "GET&http%3A%2F%2Fh.test%2F&oauth_consumer_key%3Dk";
         for method in ["RSA-SHA1", "RSA-SHA256", "RSA-SHA512"] {
-            let sig = signature(method, base, "", "", Some(TEST_RSA_KEY)).unwrap();
+            let sig = signature(method, base, "", "", Some(TEST_RSA_KEY), None).unwrap();
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(&sig)
@@ -591,6 +611,27 @@ mod tests {
             };
             assert!(ok.is_ok(), "{method}");
         }
-        assert!(signature("RSA-SHA1", base, "", "", Some("not a key")).is_err());
+        assert!(signature("RSA-SHA1", base, "", "", Some("not a key"), None).is_err());
+    }
+
+    /// The same key encrypted (PKCS#8 with PBES2, and OpenSSL's
+    /// traditional form): with the passphrase, the same signatures.
+    #[test]
+    fn rsa_keys_protected_by_a_passphrase() {
+        let dir = crate::testing::net::tls_dir();
+        let plain = signature("RSA-SHA256", "base", "", "", Some(TEST_RSA_KEY), None).unwrap();
+        for file in ["client-key-pkcs8-enc.pem", "client-key-legacy.pem"] {
+            let pem = std::fs::read_to_string(dir.join(file)).unwrap();
+            let pass = Some(crate::testing::net::PASSPHRASE);
+            assert_eq!(
+                signature("RSA-SHA256", "base", "", "", Some(&pem), pass).unwrap(),
+                plain,
+                "{file}"
+            );
+            let e = signature("RSA-SHA256", "base", "", "", Some(&pem), None).unwrap_err();
+            assert!(e.contains("passphrase"), "{e}");
+            let e = signature("RSA-SHA256", "base", "", "", Some(&pem), Some("wrong")).unwrap_err();
+            assert!(e.contains("not right"), "{e}");
+        }
     }
 }

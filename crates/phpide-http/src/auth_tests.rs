@@ -359,6 +359,8 @@ fn modes(base: &str, ntlm: &str) -> Vec<(Request, AuthMode)> {
                     placement: placement.into(),
                     realm: "Photos".into(),
                     include_body_hash: placement == "header",
+                    // Kept in both formats (unused by HMAC).
+                    private_key_passphrase: if i == 0 { "pp".into() } else { String::new() },
                     ..OAuth1::default()
                 }),
                 ..Auth::default()
@@ -808,7 +810,10 @@ fn a_proxy_that_stops_asking_for_ntlm_gets_basic_again() {
     for target in [secure.https_url("/echo"), plain.url("/echo")] {
         let proxy = TestProxy::start(ProxyKind::Http, Some(("me", "pw")));
         let address = proxy.url("http", Some(("me", "pw")));
-        crate::ntlm::remember_ntlm_proxy(&url::Url::parse(&address).unwrap());
+        crate::ntlm::remember_ntlm_proxy(
+            &url::Url::parse(&address).unwrap(),
+            crate::ntlm::Scheme::Ntlm,
+        );
         let options = Options {
             proxy: Proxy::manual(&address, "", false),
             tls: ca(),
@@ -820,4 +825,361 @@ fn a_proxy_that_stops_asking_for_ntlm_gets_basic_again() {
             &url::Url::parse(&address).unwrap()
         ));
     }
+}
+
+/// Extended Protection: over TLS the server requires the channel bindings
+/// of its certificate (and checks the MIC); the IDE sends them. curl does
+/// not, and is refused — the server checks.
+#[test]
+fn ntlm_over_tls_with_channel_bindings_and_mic() {
+    let server = NtlmServer::start_tls(NtlmSetup::default());
+    let options = Options {
+        tls: ca(),
+        ..ntlm_options()
+    };
+    let r = send(
+        &WireRequest::new("GET", &server.url("/epa")),
+        &options,
+        None,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let body = json(&r.body);
+    assert_eq!(
+        (&body["version"], &body["mic"], &body["channelBinding"]),
+        (&Value::from(2), &Value::from(true), &Value::from(true))
+    );
+    assert_eq!(server.connections(), 1);
+    let has_ntlm = std::process::Command::new("curl")
+        .arg("-V")
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(" NTLM"));
+    if has_ntlm {
+        let user = format!("{NTLM_DOMAIN}\\{NTLM_USER}:{NTLM_PASSWORD}");
+        let ca = tls_dir().join("ca.pem");
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "--ntlm",
+                "-u",
+                &user,
+            ])
+            .arg("--cacert")
+            .arg(&ca)
+            .arg(server.url("/curl"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "401");
+    }
+}
+
+#[test]
+fn a_server_that_offers_only_negotiate_gets_ntlm_in_spnego() {
+    let server = NtlmServer::start_with(NtlmSetup {
+        negotiate_only: true,
+        ..NtlmSetup::default()
+    });
+    let mut post = WireRequest::new("POST", &server.url("/spnego"));
+    post.body = b"x=1".to_vec();
+    let r = send(&post, &ntlm_options(), None, &CancelToken::new()).unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let body = json(&r.body);
+    assert_eq!(
+        (&body["spnego"], &body["mic"]),
+        (&Value::from(true), &Value::from(true))
+    );
+    assert_eq!(server.connections(), 1);
+    let authorization = crate::client::header(&r.sent_headers, "authorization").unwrap();
+    assert!(authorization.starts_with("Negotiate oY"), "{authorization}");
+    // A proxy that offers only Negotiate, on CONNECT and plain HTTP.
+    let proxy = NtlmProxy::start_with(NtlmSetup {
+        negotiate_only: true,
+        ..NtlmSetup::default()
+    });
+    let secure = TestServer::tls(TlsSetup::default(), TestServer::api_reply);
+    let plain = TestServer::api();
+    let options = Options {
+        proxy: Proxy::manual(&proxy.url(), "", false),
+        tls: ca(),
+        ..Options::default()
+    };
+    let cancel = CancelToken::new();
+    for target in [secure.https_url("/echo"), plain.url("/echo")] {
+        let r = send(&WireRequest::new("GET", &target), &options, None, &cancel).unwrap();
+        assert_eq!(r.status, 200, "{target} {:?}", proxy.seen());
+    }
+    let seen = proxy.seen();
+    assert!(seen.contains(&"Negotiate 3".to_string()), "{seen:?}");
+}
+
+#[test]
+fn ntlmv1_only_when_allowed() {
+    let server = NtlmServer::start_with(NtlmSetup {
+        v1_only: true,
+        ..NtlmSetup::default()
+    });
+    let cancel = CancelToken::new();
+    let get = WireRequest::new("GET", &server.url("/old"));
+    // Not allowed (the default): the server's 401.
+    let r = send(&get, &ntlm_options(), None, &cancel).unwrap();
+    assert_eq!(r.status, 401);
+    // Allowed: NTLMv2 refused, then NTLMv1 on the same connection.
+    let allowed = Options {
+        allow_ntlm_v1: true,
+        ..ntlm_options()
+    };
+    let before = server.seen().len();
+    let r = send(&get, &allowed, None, &cancel).unwrap();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json(&r.body)["version"], 1);
+    let seen = &server.seen()[before..];
+    assert_eq!(
+        seen.iter().map(|s| s.message).collect::<Vec<_>>(),
+        vec![1, 3, 1, 3]
+    );
+    assert!(seen.iter().all(|s| s.connection == seen[0].connection));
+    // A server that takes NTLMv2 never sees NTLMv1 even when allowed.
+    let modern = NtlmServer::start(false);
+    let r = send(
+        &WireRequest::new("GET", &modern.url("/new")),
+        &allowed,
+        None,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(json(&r.body)["version"], 2);
+}
+
+/// AWS profiles that get temporary keys: a role assumed with STS (from
+/// another profile, chained, or from the environment's keys) and IAM
+/// Identity Center (SSO), against fake STS and SSO servers that check the
+/// signature and the token; the keys are kept until they expire.
+#[test]
+fn aws_profiles_with_roles_and_sso() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sts_calls = calls.clone();
+    let expires = crate::vars::iso_time(crate::sign::now().0 + 3600, 0);
+    let sts = TestServer::start(move |req| {
+        sts_calls.fetch_add(1, Ordering::SeqCst);
+        let host = req.header("host").unwrap_or_default().to_string();
+        let checked =
+            crate::testing::auth::aws_verify(req, &format!("http://{host}{}", req.target), |id| {
+                match id {
+                    "AKIDSOURCE" => Some("source-secret".into()),
+                    "ASIAADMIN" => Some("admin-secret".into()),
+                    "AKIDENV" => Some("env-secret".into()),
+                    _ => None,
+                }
+            });
+        let form = req.form();
+        let f = |k: &str| {
+            form.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        match checked {
+            Ok((service, region, key)) if service == "sts" && f("Action") == "AssumeRole" => {
+                let id = if f("RoleArn").ends_with("/Admin") {
+                    "ASIAADMIN"
+                } else {
+                    "ASIACHAINED"
+                };
+                let secret = if id == "ASIAADMIN" {
+                    "admin-secret"
+                } else {
+                    "chained-secret"
+                };
+                crate::testing::Reply::text(
+                    200,
+                    &format!(
+                        "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>{id}</AccessKeyId><SecretAccessKey>{secret}</SecretAccessKey><SessionToken>tok-{key}-{region}-{}-{}-{}</SessionToken><Expiration>{}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
+                        f("RoleSessionName"),
+                        f("ExternalId"),
+                        f("DurationSeconds"),
+                        crate::vars::iso_time(crate::sign::now().0 + 3600, 0)
+                    ),
+                )
+            }
+            Ok(_) => {
+                crate::testing::Reply::text(400, "<Error><Message>bad action</Message></Error>")
+            }
+            Err(e) => crate::testing::Reply::text(
+                403,
+                &format!("<ErrorResponse><Error><Message>{e}</Message></Error></ErrorResponse>"),
+            ),
+        }
+    });
+    let sso = TestServer::start(|req| {
+        let q = req.query();
+        let get = |k: &str| {
+            q.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        if req.path() != "/federation/credentials"
+            || req.header("x-amz-sso_bearer_token") != Some("sso-access-token")
+        {
+            return crate::testing::Reply::json(
+                401,
+                &serde_json::json!({"message": "Session token not found or invalid"}),
+            );
+        }
+        crate::testing::Reply::json(
+            200,
+            &serde_json::json!({"roleCredentials": {
+                "accessKeyId": format!("ASIASSO{}", get("account_id")),
+                "secretAccessKey": "sso-secret",
+                "sessionToken": format!("sso-{}", get("role_name")),
+                "expiration": (crate::sign::now().0 + 3600) * 1000,
+            }}),
+        )
+    });
+    let dir = temp("aws-profiles");
+    let config = format!(
+        "[profile base]\naws_access_key_id = AKIDSOURCE\naws_secret_access_key = source-secret\nregion = eu-west-1\n\n\
+         [profile admin]\nrole_arn = arn:aws:iam::123456789012:role/Admin\nsource_profile = base\nexternal_id = ext-1\nduration_seconds = 900\nrole_session_name = ide-test\nendpoint_url = {sts}\n\n\
+         [profile chained]\nrole_arn = arn:aws:iam::123456789012:role/Chained\nsource_profile = admin\nrole_session_name = chain\nendpoint_url = {sts}\n\n\
+         [profile env]\nrole_arn = arn:aws:iam::123456789012:role/Admin\ncredential_source = Environment\nrole_session_name = from-env\nendpoint_url = {sts}\n\n\
+         [profile ec2]\nrole_arn = arn:aws:iam::1:role/x\ncredential_source = Ec2InstanceMetadata\n\n\
+         [profile loop]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = loop2\n[profile loop2]\nrole_arn = arn:aws:iam::1:role/y\nsource_profile = loop\n\n\
+         [sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\n\n\
+         [profile dev]\nsso_session = corp\nsso_account_id = 123456789012\nsso_role_name = Dev\nregion = sa-east-1\nendpoint_url = {sso}\n\n\
+         [profile old]\nsso_start_url = https://old.awsapps.com/start\nsso_region = us-east-1\nsso_account_id = 1\nsso_role_name = Old\nendpoint_url = {sso}\n",
+        sts = sts.url(""),
+        sso = sso.url(""),
+    );
+    std::fs::write(dir.join("config"), config).unwrap();
+    let cache_dir = dir.join("sso-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let token_file = |name: &str| {
+        cache_dir.join(format!(
+            "{}.json",
+            crate::sign::hex(&crate::sign::sha1(name.as_bytes()))
+        ))
+    };
+    std::fs::write(
+        token_file("corp"),
+        format!("{{\"startUrl\": \"https://corp.awsapps.com/start\", \"region\": \"us-east-1\", \"accessToken\": \"sso-access-token\", \"expiresAt\": \"{expires}\"}}"),
+    )
+    .unwrap();
+    std::fs::write(
+        token_file("https://old.awsapps.com/start"),
+        "{\"accessToken\": \"old\", \"expiresAt\": \"2020-01-01T00:00:00UTC\"}",
+    )
+    .unwrap();
+    let profiles = crate::aws::Profiles {
+        credentials: None,
+        config: Some(dir.join("config")),
+        sso_cache: Some(cache_dir.clone()),
+        sts_endpoint: None,
+        sso_endpoint: None,
+        environment: Some(
+            [
+                ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+                ("AWS_SECRET_ACCESS_KEY", "env-secret"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ),
+    };
+    // The role, assumed with the base profile's keys (signed, in its
+    // region), with the external id, duration and session name.
+    let admin = profiles.resolve("admin").unwrap();
+    assert_eq!(admin.access_key_id, "ASIAADMIN");
+    assert_eq!(
+        admin.session_token,
+        "tok-AKIDSOURCE-eu-west-1-ide-test-ext-1-900"
+    );
+    assert_eq!(admin.region, "eu-west-1");
+    assert!(admin.expiration.unwrap() > crate::sign::now().0 + 3000);
+    // Kept until it expires: no second call.
+    let before = calls.load(Ordering::SeqCst);
+    assert_eq!(profiles.resolve("admin").unwrap(), admin);
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    // A role from a role; a role from the environment's keys.
+    let chained = profiles.resolve("chained").unwrap();
+    assert_eq!(chained.access_key_id, "ASIACHAINED");
+    assert!(
+        chained
+            .session_token
+            .starts_with("tok-ASIAADMIN-eu-west-1-chain"),
+        "{chained:?} {}",
+        chained.session_token
+    );
+    let env = profiles.resolve("env").unwrap();
+    assert!(
+        env.session_token.starts_with("tok-AKIDENV-"),
+        "{}",
+        env.session_token
+    );
+    // What cannot be done is said.
+    assert!(profiles
+        .resolve("ec2")
+        .unwrap_err()
+        .contains("only exists on AWS"));
+    assert!(profiles.resolve("loop").unwrap_err().contains("loop"));
+    // SSO: the cached token, GetRoleCredentials.
+    let dev = profiles.resolve("dev").unwrap();
+    assert_eq!(
+        (
+            dev.access_key_id.as_str(),
+            dev.session_token.as_str(),
+            dev.region.as_str()
+        ),
+        ("ASIASSO123456789012", "sso-Dev", "sa-east-1")
+    );
+    // An expired token: aws sso login.
+    let e = profiles.resolve("old").unwrap_err();
+    assert!(
+        e.contains("expired") && e.contains("aws sso login --profile old"),
+        "{e}"
+    );
+    std::fs::remove_file(token_file("corp")).unwrap();
+    let e = crate::aws::Profiles {
+        sso_cache: Some(dir.join("elsewhere")),
+        ..profiles.clone()
+    }
+    .resolve("dev")
+    .unwrap_err();
+    assert!(e.contains("aws sso login --profile dev"), "{e}");
+    // A refused source key: STS's message.
+    std::fs::write(
+        dir.join("bad"),
+        format!("[profile base]\naws_access_key_id = AKIDSOURCE\naws_secret_access_key = wrong\n[profile x]\nrole_arn = arn:aws:iam::1:role/Admin\nsource_profile = base\nrole_session_name = s2\nendpoint_url = {}\n", sts.url("")),
+    )
+    .unwrap();
+    let e = crate::aws::Profiles {
+        config: Some(dir.join("bad")),
+        ..profiles.clone()
+    }
+    .resolve("x")
+    .unwrap_err();
+    assert!(
+        e.contains("answered 403") && e.contains("bad signature"),
+        "{e}"
+    );
+    assert_eq!(
+        crate::aws::parse_time("2026-12-08T16:00:00Z"),
+        Some(1_796_745_600)
+    );
+    assert_eq!(
+        crate::aws::parse_time("2026-12-08T18:00:00.123+02:00"),
+        Some(1_796_745_600)
+    );
+    assert_eq!(
+        crate::aws::parse_time("2026-12-08T16:00:00UTC"),
+        Some(1_796_745_600)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

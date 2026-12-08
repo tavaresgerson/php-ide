@@ -587,6 +587,7 @@ fn read_auth(node: Option<&Node>) -> Auth {
                 signature_method: g("signatureMethod"),
                 private_key,
                 private_key_file,
+                private_key_passphrase: g("privateKeyPassphrase"),
                 timestamp: g("timestamp"),
                 nonce: g("nonce"),
                 version: g("version"),
@@ -655,6 +656,9 @@ fn oauth1_node(o: &OAuth1) -> Node {
                 ("value", s(&o.private_key)),
             ]),
         ));
+    }
+    if !o.private_key_passphrase.is_empty() {
+        e.push(("privateKeyPassphrase".into(), s(&o.private_key_passphrase)));
     }
     for (k, v) in [
         ("timestamp", &o.timestamp),

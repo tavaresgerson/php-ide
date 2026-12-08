@@ -397,7 +397,7 @@ enum Section {
 
 /// HTTP Client Preferences.
 pub(crate) struct PreferencesDialog {
-    prefs: Preferences,
+    pub(crate) prefs: Preferences,
     original: Preferences,
     section: Section,
     files: Files,
@@ -461,6 +461,17 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
                                     ui,
                                     "For collections and requests that do not choose one. \
                                      HTTP/3 goes over QUIC (UDP) and not through proxies.",
+                                );
+                                ui.add_space(space::S4);
+                                field(ui, "NTLM", |ui| {
+                                    tick(ui, &mut p.allow_ntlm_v1, "Allow NTLMv1");
+                                    ui.label("Allow NTLMv1");
+                                });
+                                note(
+                                    ui,
+                                    "Only when a server or proxy refuses NTLMv2. NTLMv1 is weak \
+                                     (its answers can be cracked): leave it off but for old \
+                                     servers.",
                                 );
                             }
                             Section::Proxy => {

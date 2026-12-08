@@ -154,6 +154,9 @@ pub struct Options {
     /// [`Options::http_version`] says; redirects to another host go
     /// without them).
     pub ntlm: Option<crate::ntlm::Credentials>,
+    /// NTLMv1 when a server or proxy refuses NTLMv2 (weak: off by default;
+    /// the IDE's preference).
+    pub allow_ntlm_v1: bool,
 }
 
 impl Default for Options {
@@ -170,6 +173,7 @@ impl Default for Options {
             max_body: Some(512 << 20),
             spill_after: None,
             ntlm: None,
+            allow_ntlm_v1: false,
         }
     }
 }
@@ -523,8 +527,14 @@ fn tls_failure(e: io::Error, cancel: &CancelToken, verify: bool) -> Error {
     Error::Tls(crate::tls::explain(&e.to_string(), verify))
 }
 
-/// TLS on `io` to `host`: the stream, its version and the ALPN chosen.
-type Handshake = (Tls<Box<dyn Io>>, Option<String>, Option<Vec<u8>>);
+/// TLS on `io` to `host`: the stream, its version, the ALPN chosen and the
+/// server's certificate (DER; NTLM binds to it).
+type Handshake = (
+    Tls<Box<dyn Io>>,
+    Option<String>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
 
 fn handshake(
     io: Box<dyn Io>,
@@ -547,7 +557,12 @@ fn handshake(
         .protocol_version()
         .map(|v| format!("{v:?}").replace('_', "."));
     let alpn = stream.conn.alpn_protocol().map(<[u8]>::to_vec);
-    Ok((Tls(stream), version, alpn))
+    let certificate = stream
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec());
+    Ok((Tls(stream), version, alpn, certificate))
 }
 
 /// A connection to the server, maybe through a proxy, TLS done.
@@ -560,6 +575,8 @@ struct Connection {
     /// Plain HTTP through an HTTP proxy: the request names the whole URL,
     /// with the proxy's credentials.
     absolute: Option<Url>,
+    /// The server's TLS certificate (DER).
+    certificate: Option<Vec<u8>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,7 +617,7 @@ fn open(
                         None,
                         &[b"http/1.1"],
                     )?;
-                    let (stream, _, _) =
+                    let (stream, _, _, _) =
                         handshake(io, &connect_host, config, cancel, options.verify_tls).map_err(
                             |e| match e {
                                 Error::Tls(e) => Error::Proxy(format!("TLS with the proxy: {e}")),
@@ -616,6 +633,7 @@ fn open(
                         host,
                         port,
                         &options.user_agent,
+                        options.allow_ntlm_v1,
                         cancel,
                     )?;
                     if !rest.is_empty() {
@@ -629,17 +647,18 @@ fn open(
         }
     }
     timings.connect = t.elapsed();
-    let (mut tls, mut chosen) = (None, None);
+    let (mut tls, mut chosen, mut certificate) = (None, None, None);
     if https {
         let t = Instant::now();
         arm(&tcp, deadline, "TLS")?;
         let config =
             crate::tls::client_config(options.verify_tls, &options.tls, Some(url.as_str()), alpn)?;
-        let (stream, version, negotiated) =
+        let (stream, version, negotiated, cert) =
             handshake(io, host, config, cancel, options.verify_tls)?;
         io = Box::new(stream);
         tls = version;
         chosen = negotiated;
+        certificate = cert;
         timings.tls = t.elapsed();
     }
     Ok(Connection {
@@ -649,6 +668,7 @@ fn open(
         tls,
         alpn: chosen,
         absolute,
+        certificate,
     })
 }
 
@@ -882,9 +902,10 @@ fn exchange(
         let switch = absolute.as_ref().filter(|p| {
             response.status == 407 && !p.username().is_empty() && {
                 let wants = crate::ntlm::proxy_wants_ntlm(p);
-                let offered = crate::ntlm::is_offered(&response.headers, "proxy-authenticate");
-                if !wants && offered {
-                    crate::ntlm::remember_ntlm_proxy(p);
+                let scheme = crate::ntlm::offered_scheme(&response.headers, "proxy-authenticate");
+                let offered = scheme.is_some();
+                if let (false, Some(scheme)) = (wants, scheme) {
+                    crate::ntlm::remember_ntlm_proxy(p, scheme);
                 }
                 if wants && !offered {
                     crate::ntlm::forget_ntlm_proxy(p);
@@ -967,85 +988,6 @@ fn response(
     })
 }
 
-/// An NTLM handshake on the connection: with the server (`401`,
-/// `Authorization`) or with a proxy that takes plain HTTP (`407`,
-/// `Proxy-Authorization`).
-struct NtlmHandshake {
-    credentials: crate::ntlm::Credentials,
-    /// `Authorization` or `Proxy-Authorization`.
-    header: &'static str,
-    /// `WWW-Authenticate` or `Proxy-Authenticate`.
-    challenge_header: &'static str,
-    status: u16,
-    stage: Stage,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Stage {
-    /// NEGOTIATE goes with the next request.
-    Start,
-    /// NEGOTIATE sent: the answer should be the challenge.
-    Negotiated,
-    /// AUTHENTICATE goes with the next request.
-    Challenged(crate::ntlm::Challenge),
-    Done,
-}
-
-impl NtlmHandshake {
-    fn server(credentials: &crate::ntlm::Credentials) -> NtlmHandshake {
-        NtlmHandshake {
-            credentials: credentials.clone(),
-            header: "Authorization",
-            challenge_header: "www-authenticate",
-            status: 401,
-            stage: Stage::Start,
-        }
-    }
-
-    fn proxy(credentials: crate::ntlm::Credentials) -> NtlmHandshake {
-        NtlmHandshake {
-            credentials,
-            header: "Proxy-Authorization",
-            challenge_header: "proxy-authenticate",
-            status: 407,
-            stage: Stage::Start,
-        }
-    }
-
-    /// The header for the next request, and the stage after it.
-    fn next(&mut self, headers: &mut Vec<(String, String)>) {
-        let message = match &self.stage {
-            Stage::Start => {
-                self.stage = Stage::Negotiated;
-                crate::ntlm::negotiate()
-            }
-            Stage::Challenged(challenge) => {
-                let m = crate::ntlm::authenticate(&self.credentials, challenge);
-                self.stage = Stage::Done;
-                m
-            }
-            Stage::Negotiated | Stage::Done => return,
-        };
-        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(self.header));
-        headers.push((self.header.into(), crate::ntlm::header_value(&message)));
-    }
-
-    /// Whether `status`/`headers` is the challenge awaited; if so the next
-    /// request carries the answer.
-    fn challenged(&mut self, status: u16, headers: &[(String, String)]) -> bool {
-        if self.stage != Stage::Negotiated || status != self.status {
-            return false;
-        }
-        match crate::ntlm::challenge_in(headers, self.challenge_header) {
-            Some(c) => {
-                self.stage = Stage::Challenged(c);
-                true
-            }
-            None => false,
-        }
-    }
-}
-
 /// Whether the server keeps the connection open after this response.
 pub(crate) fn persistent(version: &str, headers: &[(String, String)]) -> bool {
     let says = |name: &str, what: &str| {
@@ -1106,6 +1048,7 @@ fn exchange_h1(
         remote,
         tls,
         absolute,
+        certificate,
         ..
     } = conn;
     let target = if absolute.is_some() {
@@ -1125,9 +1068,17 @@ fn exchange_h1(
     let mut proxy_ntlm = None;
     if let Some(p) = &absolute {
         if !p.username().is_empty() {
-            match crate::ntlm::Credentials::from_url(p).filter(|_| crate::ntlm::proxy_wants_ntlm(p))
-            {
-                Some(credentials) => proxy_ntlm = Some(NtlmHandshake::proxy(credentials)),
+            match crate::ntlm::Credentials::from_url(p).zip(crate::ntlm::proxy_scheme(p)) {
+                Some((credentials, scheme)) => {
+                    proxy_ntlm = Some(crate::ntlm::Handshake::proxy(
+                        credentials,
+                        scheme,
+                        crate::ntlm::Binding {
+                            spn: p.host_str().map(|h| format!("HTTP/{h}")),
+                            channel: None,
+                        },
+                    ))
+                }
                 None => base.push((
                     "Proxy-Authorization".into(),
                     crate::proxy::basic(p.username(), p.password().unwrap_or("")),
@@ -1135,7 +1086,22 @@ fn exchange_h1(
             }
         }
     }
-    let mut server_ntlm = ntlm.map(NtlmHandshake::server);
+    // The server's: bound to its name and to the TLS connection.
+    let mut server_ntlm = ntlm.map(|credentials| {
+        let credentials = crate::ntlm::Credentials {
+            allow_v1: credentials.allow_v1 || options.allow_ntlm_v1,
+            ..credentials.clone()
+        };
+        crate::ntlm::Handshake::server(
+            &credentials,
+            crate::ntlm::Binding {
+                spn: url.host_str().map(|h| format!("HTTP/{h}")),
+                channel: certificate
+                    .as_deref()
+                    .map(crate::ntlm::tls_server_end_point),
+            },
+        )
+    });
     let mut input = Input::new(io);
     let mut headers;
     let (mut status, mut reason, mut version, mut response_headers, mut head_size);
@@ -1145,7 +1111,7 @@ fn exchange_h1(
         let proxy_ready = match &mut proxy_ntlm {
             Some(h) => {
                 h.next(&mut headers);
-                h.stage == Stage::Done
+                h.answered()
             }
             None => true,
         };
@@ -1154,10 +1120,11 @@ fn exchange_h1(
                 h.next(&mut headers);
             }
         }
-        // Another request follows when a NEGOTIATE went with this one.
+        // Another request follows when a NEGOTIATE went with this one (or
+        // NTLMv1 may follow a refused NTLMv2).
         let more = [&proxy_ntlm, &server_ntlm]
             .iter()
-            .any(|h| h.as_ref().is_some_and(|h| h.stage == Stage::Negotiated));
+            .any(|h| h.as_ref().is_some_and(crate::ntlm::Handshake::awaiting));
         if wants_length(request) {
             headers.push(("Content-Length".into(), request.body.len().to_string()));
         }

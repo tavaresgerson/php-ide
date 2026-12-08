@@ -145,6 +145,8 @@ pub fn apply(
                 } else {
                     Some(i(&o.private_key).replace("\\n", "\n"))
                 },
+                private_key_passphrase: Some(i(&o.private_key_passphrase))
+                    .filter(|p| !p.is_empty()),
                 timestamp: i(&o.timestamp),
                 nonce: i(&o.nonce),
                 version: i(&o.version),

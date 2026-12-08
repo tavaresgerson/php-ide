@@ -5,8 +5,12 @@
 //! the few `aws4` leaves out; the path normalized and encoded twice (once
 //! for S3, which is not normalized), the query sorted. With a profile the
 //! keys come from `~/.aws/credentials` and `~/.aws/config` (or
-//! `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`): static keys or a
-//! `credential_process`.
+//! `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`): static keys, a
+//! `credential_process`, a role assumed with STS (`role_arn` with
+//! `source_profile` or `credential_source = Environment`, `external_id`,
+//! `role_session_name`, `duration_seconds`) or IAM Identity Center (the
+//! token `aws sso login` left in `~/.aws/sso/cache`, then
+//! GetRoleCredentials); temporary keys are kept until they expire.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -319,13 +323,15 @@ pub fn header_value(value: &str) -> String {
 // ---------------------------------------------------------------------------
 // Profiles
 
-/// The keys (and region) of a profile.
+/// The keys (and region) of a profile; temporary ones expire.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProfileKeys {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: String,
     pub region: String,
+    /// Seconds since 1970, for temporary keys (a role's, SSO's).
+    pub expiration: Option<u64>,
 }
 
 impl std::fmt::Debug for ProfileKeys {
@@ -333,6 +339,7 @@ impl std::fmt::Debug for ProfileKeys {
         f.debug_struct("ProfileKeys")
             .field("access_key_id", &self.access_key_id)
             .field("region", &self.region)
+            .field("expiration", &self.expiration)
             .finish_non_exhaustive()
     }
 }
@@ -371,35 +378,426 @@ pub(crate) fn ini(text: &str) -> HashMap<String, HashMap<String, String>> {
     out
 }
 
-/// The profile's keys from the shared files: `[name]` in the credentials
-/// file over `[profile name]` (`[default]`) in the config file.
-pub fn profile(name: &str) -> Result<ProfileKeys, String> {
-    profile_in(
-        name,
-        file("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
-        file("AWS_CONFIG_FILE", "config"),
+/// Where profiles come from and where temporary keys are asked for: the
+/// shared files, the SSO token cache, and the STS and SSO endpoints
+/// (`AWS_ENDPOINT_URL_STS`, `AWS_ENDPOINT_URL_SSO`, `AWS_ENDPOINT_URL` or
+/// the profile's `endpoint_url`, as the SDKs; otherwise AWS's).
+#[derive(Debug, Clone, Default)]
+pub struct Profiles {
+    pub credentials: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    /// `~/.aws/sso/cache`.
+    pub sso_cache: Option<PathBuf>,
+    pub sts_endpoint: Option<String>,
+    pub sso_endpoint: Option<String>,
+    /// `credential_source = Environment`: these variables (the process's
+    /// when `None`).
+    pub environment: Option<HashMap<String, String>>,
+}
+
+type Sections = HashMap<String, HashMap<String, String>>;
+
+/// Temporary keys by what they were asked for with, until they expire.
+static CACHE: std::sync::Mutex<Option<HashMap<String, ProfileKeys>>> = std::sync::Mutex::new(None);
+
+fn cached(key: &str) -> Option<ProfileKeys> {
+    let now = crate::sign::now().0;
+    CACHE
+        .lock()
+        .ok()?
+        .as_ref()?
+        .get(key)
+        // Five minutes of margin, as the SDKs.
+        .filter(|k| k.expiration.is_some_and(|e| e > now + 300))
+        .cloned()
+}
+
+fn cache(key: String, keys: &ProfileKeys) {
+    if let Ok(mut c) = CACHE.lock() {
+        c.get_or_insert_with(HashMap::new).insert(key, keys.clone());
+    }
+}
+
+/// `2026-12-08T16:00:00Z` (fractions, `UTC` and `+hh:mm` too) as seconds
+/// since 1970.
+pub fn parse_time(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let num = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let mut secs = days * 86_400 + h * 3600 + mi * 60 + se;
+    let rest = t.get(19..).unwrap_or("");
+    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if let Some(sign @ ('+' | '-')) = rest.chars().next() {
+        let off: Vec<i64> = rest[1..]
+            .split(':')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        let offset =
+            off.first().copied().unwrap_or(0) * 3600 + off.get(1).copied().unwrap_or(0) * 60;
+        secs -= if sign == '+' { offset } else { -offset };
+    }
+    u64::try_from(secs).ok()
+}
+
+/// The text between `<tag>` and `</tag>`.
+fn xml_text(xml: &str, tag: &str) -> Option<String> {
+    let start = xml.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let end = xml[start..].find(&format!("</{tag}>"))? + start;
+    Some(
+        xml[start..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
     )
 }
 
-/// [`profile`] from these two files (missing ones count as empty).
-pub fn profile_in(
-    name: &str,
-    credentials: Option<PathBuf>,
-    config: Option<PathBuf>,
-) -> Result<ProfileKeys, String> {
-    let read = |path: Option<PathBuf>| {
-        path.and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| ini(&t))
-            .unwrap_or_default()
+fn http(wire: &WireRequest) -> Result<crate::client::Response, String> {
+    let options = crate::client::Options {
+        timeout: Some(std::time::Duration::from_secs(30)),
+        proxy: crate::client::Proxy::from_env(),
+        ..crate::client::Options::default()
     };
-    profile_from(name, &read(credentials), &read(config))
+    crate::client::send(wire, &options, None, &crate::client::CancelToken::new())
+        .map_err(|e| e.to_string())
 }
 
-pub(crate) fn profile_from(
+impl Profiles {
+    /// The files and endpoints the AWS CLI and SDKs use.
+    pub fn standard() -> Profiles {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Profiles {
+            credentials: file("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+            config: file("AWS_CONFIG_FILE", "config"),
+            sso_cache: home().map(|h| h.join(".aws").join("sso").join("cache")),
+            sts_endpoint: env("AWS_ENDPOINT_URL_STS").or_else(|| env("AWS_ENDPOINT_URL")),
+            sso_endpoint: env("AWS_ENDPOINT_URL_SSO").or_else(|| env("AWS_ENDPOINT_URL")),
+            environment: None,
+        }
+    }
+
+    fn read(path: &Option<PathBuf>) -> Sections {
+        path.as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| ini(&t))
+            .unwrap_or_default()
+    }
+
+    /// The keys of profile `name`.
+    pub fn resolve(&self, name: &str) -> Result<ProfileKeys, String> {
+        let credentials = Profiles::read(&self.credentials);
+        let config = Profiles::read(&self.config);
+        self.resolve_in(name, &credentials, &config, 0)
+    }
+
+    fn resolve_in(
+        &self,
+        name: &str,
+        credentials: &Sections,
+        config: &Sections,
+        depth: usize,
+    ) -> Result<ProfileKeys, String> {
+        if depth > 4 {
+            return Err(format!(
+                "the profiles' source_profile go round in a loop at \"{name}\""
+            ));
+        }
+        let values = profile_values(name, credentials, config)?;
+        let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+        let static_keys = ProfileKeys {
+            access_key_id: get("aws_access_key_id"),
+            secret_access_key: get("aws_secret_access_key"),
+            session_token: get("aws_session_token"),
+            region: get("region"),
+            expiration: None,
+        };
+        if !get("role_arn").is_empty() {
+            let source = match (get("source_profile"), get("credential_source")) {
+                (p, _) if p == name => {
+                    if static_keys.access_key_id.is_empty() {
+                        return Err(format!(
+                            "the profile \"{name}\" is its own source_profile but has no keys"
+                        ));
+                    }
+                    static_keys.clone()
+                }
+                (p, _) if !p.is_empty() => self.resolve_in(&p, credentials, config, depth + 1)?,
+                (_, c) if c.eq_ignore_ascii_case("Environment") => self.environment_keys()?,
+                (_, c) if !c.is_empty() => {
+                    return Err(format!(
+                        "the profile \"{name}\" takes its keys from {c}, which only exists on \
+                         AWS: use source_profile or credential_source = Environment"
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "the profile \"{name}\" has role_arn but no source_profile or \
+                         credential_source"
+                    ))
+                }
+            };
+            let mut keys = self.assume_role(name, &values, &source)?;
+            keys.region = if static_keys.region.is_empty() {
+                source.region
+            } else {
+                static_keys.region
+            };
+            return Ok(keys);
+        }
+        if !get("sso_session").is_empty() || !get("sso_start_url").is_empty() {
+            let mut keys = self.sso(name, &values, config)?;
+            keys.region = static_keys.region;
+            return Ok(keys);
+        }
+        if !static_keys.access_key_id.is_empty() {
+            return Ok(static_keys);
+        }
+        let process = get("credential_process");
+        if !process.is_empty() {
+            let (id, secret, token) = credential_process(&process)?;
+            return Ok(ProfileKeys {
+                access_key_id: id,
+                secret_access_key: secret,
+                session_token: token,
+                ..static_keys
+            });
+        }
+        Err(format!("the profile \"{name}\" has no aws_access_key_id"))
+    }
+
+    fn environment_keys(&self) -> Result<ProfileKeys, String> {
+        let get = |k: &str| match &self.environment {
+            Some(env) => env.get(k).cloned().unwrap_or_default(),
+            None => std::env::var(k).unwrap_or_default(),
+        };
+        let keys = ProfileKeys {
+            access_key_id: get("AWS_ACCESS_KEY_ID"),
+            secret_access_key: get("AWS_SECRET_ACCESS_KEY"),
+            session_token: get("AWS_SESSION_TOKEN"),
+            ..ProfileKeys::default()
+        };
+        if keys.access_key_id.is_empty() || keys.secret_access_key.is_empty() {
+            return Err(
+                "credential_source = Environment, but AWS_ACCESS_KEY_ID and \
+                        AWS_SECRET_ACCESS_KEY are not set"
+                    .into(),
+            );
+        }
+        Ok(keys)
+    }
+
+    /// STS AssumeRole, signed with the source's keys.
+    fn assume_role(
+        &self,
+        name: &str,
+        values: &HashMap<String, String>,
+        source: &ProfileKeys,
+    ) -> Result<ProfileKeys, String> {
+        let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+        if !get("mfa_serial").is_empty() {
+            return Err(format!(
+                "the profile \"{name}\" asks for an MFA code (mfa_serial), which the IDE cannot \
+                 ask for: put temporary keys in a profile (aws sts get-session-token \
+                 --serial-number … --token-code …) or use a profile without MFA"
+            ));
+        }
+        let role = get("role_arn");
+        let session = match get("role_session_name") {
+            s if s.is_empty() => format!("phpide-{}", crate::sign::now().0),
+            s => s,
+        };
+        let cache_key = format!(
+            "role|{role}|{session}|{}|{}|{}",
+            source.access_key_id,
+            get("external_id"),
+            get("duration_seconds")
+        );
+        if let Some(keys) = cached(&cache_key) {
+            return Ok(keys);
+        }
+        let region = match get("region") {
+            r if r.is_empty() => match &source.region {
+                r if r.is_empty() => "us-east-1".to_string(),
+                r => r.clone(),
+            },
+            r => r,
+        };
+        let endpoint = self
+            .sts_endpoint
+            .clone()
+            .or_else(|| Some(get("endpoint_url")).filter(|e| !e.is_empty()))
+            .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com"));
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("Action", "AssumeRole")
+            .append_pair("Version", "2011-06-15")
+            .append_pair("RoleArn", &role)
+            .append_pair("RoleSessionName", &session);
+        if !get("duration_seconds").is_empty() {
+            form.append_pair("DurationSeconds", &get("duration_seconds"));
+        }
+        if !get("external_id").is_empty() {
+            form.append_pair("ExternalId", &get("external_id"));
+        }
+        let mut wire = WireRequest::new("POST", &format!("{}/", endpoint.trim_end_matches('/')));
+        wire.set_header(
+            "Content-Type",
+            "application/x-www-form-urlencoded; charset=utf-8",
+        );
+        wire.body = form.finish().into_bytes();
+        let config = Config {
+            access_key_id: source.access_key_id.clone(),
+            secret_access_key: source.secret_access_key.clone(),
+            session_token: source.session_token.clone(),
+            service: "sts".into(),
+            region,
+        };
+        sign(&config, &mut wire, None)?;
+        let response = http(&wire).map_err(|e| format!("STS ({endpoint}): {e}"))?;
+        let text = String::from_utf8_lossy(&response.body);
+        if response.status != 200 {
+            return Err(format!(
+                "STS AssumeRole of {role} answered {}: {}",
+                response.status,
+                xml_text(&text, "Message").unwrap_or_else(|| text.chars().take(200).collect())
+            ));
+        }
+        let keys = ProfileKeys {
+            access_key_id: xml_text(&text, "AccessKeyId").ok_or("STS gave no AccessKeyId")?,
+            secret_access_key: xml_text(&text, "SecretAccessKey").unwrap_or_default(),
+            session_token: xml_text(&text, "SessionToken").unwrap_or_default(),
+            region: String::new(),
+            expiration: xml_text(&text, "Expiration").and_then(|t| parse_time(&t)),
+        };
+        cache(cache_key, &keys);
+        Ok(keys)
+    }
+
+    /// IAM Identity Center (SSO): the token `aws sso login` left in the
+    /// cache, then GetRoleCredentials.
+    fn sso(
+        &self,
+        name: &str,
+        values: &HashMap<String, String>,
+        config: &Sections,
+    ) -> Result<ProfileKeys, String> {
+        let get = |k: &str| values.get(k).cloned().unwrap_or_default();
+        let session = get("sso_session");
+        let (start_url, region, cache_name) = if session.is_empty() {
+            (
+                get("sso_start_url"),
+                get("sso_region"),
+                get("sso_start_url"),
+            )
+        } else {
+            let s = config
+                .get(&format!("sso-session {session}"))
+                .ok_or(format!("no [sso-session {session}] in ~/.aws/config"))?;
+            let g = |k: &str| s.get(k).cloned().unwrap_or_default();
+            (g("sso_start_url"), g("sso_region"), session.clone())
+        };
+        let (account, role) = (get("sso_account_id"), get("sso_role_name"));
+        if account.is_empty() || role.is_empty() || region.is_empty() {
+            return Err(format!(
+                "the profile \"{name}\" needs sso_account_id, sso_role_name and sso_region"
+            ));
+        }
+        let login = format!("run `aws sso login --profile {name}`");
+        let file = self
+            .sso_cache
+            .as_ref()
+            .ok_or("no home folder for ~/.aws/sso/cache")?
+            .join(format!(
+                "{}.json",
+                crate::sign::hex(&crate::sign::sha1(cache_name.as_bytes()))
+            ));
+        let token: serde_json::Value = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or(format!("no SSO token for {start_url}: {login}"))?;
+        let access = token["accessToken"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let expires = token["expiresAt"]
+            .as_str()
+            .and_then(parse_time)
+            .unwrap_or(0);
+        if access.is_empty() || expires <= crate::sign::now().0 {
+            return Err(format!(
+                "the SSO token for {start_url} has expired: {login}"
+            ));
+        }
+        let cache_key = format!(
+            "sso|{start_url}|{account}|{role}|{}",
+            crate::sign::hex(&crate::sign::sha256(access.as_bytes()))
+        );
+        if let Some(keys) = cached(&cache_key) {
+            return Ok(keys);
+        }
+        let portal = self
+            .sso_endpoint
+            .clone()
+            .or_else(|| Some(get("endpoint_url")).filter(|e| !e.is_empty()))
+            .unwrap_or_else(|| format!("https://portal.sso.{region}.amazonaws.com"));
+        let mut url = url::Url::parse(&format!(
+            "{}/federation/credentials",
+            portal.trim_end_matches('/')
+        ))
+        .map_err(|e| format!("SSO portal {portal}: {e}"))?;
+        url.query_pairs_mut()
+            .append_pair("account_id", &account)
+            .append_pair("role_name", &role);
+        let mut wire = WireRequest::new("GET", url.as_str());
+        wire.set_header("x-amz-sso_bearer_token", access);
+        let response = http(&wire).map_err(|e| format!("SSO ({portal}): {e}"))?;
+        let json: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        if response.status == 401 || response.status == 403 {
+            return Err(format!(
+                "SSO refused the token ({}): {login}",
+                response.status
+            ));
+        }
+        if response.status != 200 {
+            return Err(format!(
+                "SSO GetRoleCredentials answered {}: {}",
+                response.status,
+                json["message"].as_str().unwrap_or_default()
+            ));
+        }
+        let c = &json["roleCredentials"];
+        let text = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+        let keys = ProfileKeys {
+            access_key_id: text("accessKeyId"),
+            secret_access_key: text("secretAccessKey"),
+            session_token: text("sessionToken"),
+            region: String::new(),
+            expiration: c["expiration"].as_u64().map(|ms| ms / 1000),
+        };
+        if keys.access_key_id.is_empty() {
+            return Err("SSO gave no keys".into());
+        }
+        cache(cache_key, &keys);
+        Ok(keys)
+    }
+}
+
+/// The values of profile `name`: `[name]` in the credentials file over
+/// `[profile name]` (`[default]`) in the config file.
+fn profile_values(
     name: &str,
-    credentials: &HashMap<String, HashMap<String, String>>,
-    config: &HashMap<String, HashMap<String, String>>,
-) -> Result<ProfileKeys, String> {
+    credentials: &Sections,
+    config: &Sections,
+) -> Result<HashMap<String, String>, String> {
     let mut values: HashMap<String, String> = HashMap::new();
     let config_section = config
         .get(&format!("profile {name}"))
@@ -415,30 +813,39 @@ pub(crate) fn profile_from(
             "no profile \"{name}\" in ~/.aws/credentials or ~/.aws/config"
         ));
     }
-    let get = |k: &str| values.get(k).cloned().unwrap_or_default();
-    let mut keys = ProfileKeys {
-        access_key_id: get("aws_access_key_id"),
-        secret_access_key: get("aws_secret_access_key"),
-        session_token: get("aws_session_token"),
-        region: get("region"),
-    };
-    if keys.access_key_id.is_empty() {
-        let process = get("credential_process");
-        if !process.is_empty() {
-            let (id, secret, token) = credential_process(&process)?;
-            keys.access_key_id = id;
-            keys.secret_access_key = secret;
-            keys.session_token = token;
-        } else if values.contains_key("role_arn") || values.contains_key("sso_start_url") {
-            return Err(format!(
-                "the profile \"{name}\" assumes a role or uses SSO, which the IDE does not do: \
-                 give it keys or a credential_process"
-            ));
-        } else {
-            return Err(format!("the profile \"{name}\" has no aws_access_key_id"));
-        }
+    Ok(values)
+}
+
+/// The profile's keys from the shared files: static keys, a
+/// `credential_process`, a role assumed with STS (`role_arn` with
+/// `source_profile` or `credential_source = Environment`) or IAM Identity
+/// Center (`sso_session`, `sso_start_url`); temporary keys are kept until
+/// they expire.
+pub fn profile(name: &str) -> Result<ProfileKeys, String> {
+    Profiles::standard().resolve(name)
+}
+
+/// [`profile`] from these two files (missing ones count as empty).
+pub fn profile_in(
+    name: &str,
+    credentials: Option<PathBuf>,
+    config: Option<PathBuf>,
+) -> Result<ProfileKeys, String> {
+    Profiles {
+        credentials,
+        config,
+        ..Profiles::standard()
     }
-    Ok(keys)
+    .resolve(name)
+}
+
+#[cfg(test)]
+pub(crate) fn profile_from(
+    name: &str,
+    credentials: &Sections,
+    config: &Sections,
+) -> Result<ProfileKeys, String> {
+    Profiles::standard().resolve_in(name, credentials, config, 0)
 }
 
 /// Runs a profile's `credential_process` (its JSON: `AccessKeyId`,
@@ -754,9 +1161,11 @@ mod tests {
                 ("AKIDPROC", "s3", "t3")
             );
         }
-        assert!(profile_from("role", &credentials, &config)
+        // MFA cannot be asked for: said plainly, before any call.
+        let mfa = ini("[profile role]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = default\nmfa_serial = arn:aws:iam::1:mfa/me\n");
+        assert!(profile_from("role", &credentials, &mfa)
             .unwrap_err()
-            .contains("assumes a role"));
+            .contains("MFA"));
         assert!(profile_from("nope", &credentials, &config)
             .unwrap_err()
             .contains("no profile"));

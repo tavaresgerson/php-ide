@@ -67,56 +67,108 @@ pub struct Seen {
     pub target: String,
 }
 
-fn message_type(value: Option<&str>) -> (u32, Vec<u8>) {
-    use base64::Engine;
-    let Some(token) = value.and_then(|v| v.trim().strip_prefix("NTLM ")) else {
-        return (0, Vec::new());
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(token.trim())
-        .unwrap_or_default();
-    let kind = bytes
-        .get(8..12)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .unwrap_or(0);
-    (kind, bytes)
+/// How an NTLM test server (or proxy) behaves.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NtlmSetup {
+    /// A broken server that closes the connection after its challenge.
+    pub close_after_challenge: bool,
+    /// Offers only `Negotiate` (NTLM inside SPNEGO).
+    pub negotiate_only: bool,
+    /// Refuses NTLMv2, takes NTLMv1 (an old server).
+    pub v1_only: bool,
 }
 
-/// A keep-alive HTTP/1.1 server that does NTLM per connection.
+/// A keep-alive HTTP/1.1 server that does NTLM per connection, checking the
+/// NTLMv2 proof, the MIC and (over TLS) the channel bindings.
 pub struct NtlmServer {
     pub addr: SocketAddr,
     pub seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
+    tls: bool,
 }
 
 impl NtlmServer {
     /// `close_after_challenge`: a broken server that closes the connection
     /// after its challenge.
     pub fn start(close_after_challenge: bool) -> NtlmServer {
+        NtlmServer::start_with(NtlmSetup {
+            close_after_challenge,
+            ..NtlmSetup::default()
+        })
+    }
+
+    pub fn start_with(setup: NtlmSetup) -> NtlmServer {
+        NtlmServer::listen(setup, None)
+    }
+
+    /// Over TLS with the test certificates (`https://localhost:<port>`),
+    /// requiring the channel bindings of its certificate (Extended
+    /// Protection).
+    pub fn start_tls(setup: NtlmSetup) -> NtlmServer {
+        let config = super::net::server_config(
+            &super::net::TlsSetup {
+                alpn: vec![b"http/1.1".to_vec()],
+                client_auth: false,
+            },
+            false,
+        );
+        NtlmServer::listen(setup, Some(config))
+    }
+
+    fn listen(setup: NtlmSetup, tls: Option<Arc<rustls::ServerConfig>>) -> NtlmServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a test port");
         let addr = listener.local_addr().expect("test port");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen2, stop2) = (seen.clone(), stop.clone());
         let ids = Arc::new(AtomicUsize::new(0));
+        let is_tls = tls.is_some();
+        let channel = tls.as_ref().map(|_| {
+            let certs = crate::tls::read_certificates(&super::net::tls_dir().join("server.pem"))
+                .expect("server.pem");
+            ntlm::tls_server_end_point(certs[0].as_ref())
+        });
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop2.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
                 let seen = seen2.clone();
-                std::thread::spawn(move || {
-                    ntlm_connection(stream, id, &seen, close_after_challenge)
+                let tls = tls.clone();
+                std::thread::spawn(move || match tls {
+                    Some(config) => {
+                        let Ok(conn) = rustls::ServerConnection::new(config) else {
+                            return;
+                        };
+                        let mut stream = rustls::StreamOwned::new(conn, stream);
+                        while stream.conn.is_handshaking() {
+                            if stream.conn.complete_io(&mut stream.sock).is_err() {
+                                return;
+                            }
+                        }
+                        ntlm_connection(stream, id, &seen, setup, channel)
+                    }
+                    None => ntlm_connection(stream, id, &seen, setup, None),
                 });
             }
         });
-        NtlmServer { addr, seen, stop }
+        NtlmServer {
+            addr,
+            seen,
+            stop,
+            tls: is_tls,
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
+        if self.tls {
+            format!("https://localhost:{}{path}", self.addr.port())
+        } else {
+            format!("http://{}{path}", self.addr)
+        }
     }
 
     pub fn seen(&self) -> Vec<Seen> {
@@ -140,85 +192,179 @@ impl Drop for NtlmServer {
 
 /// The server's challenge for a connection.
 fn server_challenge(id: usize) -> [u8; 8] {
-    let mut c = [0x5au8; 8];
-    c[..8].copy_from_slice(&(id as u64 ^ 0x0123_4567_89ab_cdef).to_le_bytes());
-    c
+    (id as u64 ^ 0x0123_4567_89ab_cdef).to_le_bytes()
 }
 
-/// One NTLM connection: the answer to each request, until it closes.
+/// A connection's handshake, on the server's side.
+#[derive(Default)]
+pub(crate) struct ServerHandshake {
+    negotiate: Vec<u8>,
+    challenge: Option<ntlm::Challenge>,
+    mech_types: Option<Vec<u8>>,
+}
+
+/// What the client proved, for the answer.
+pub(crate) struct Proved {
+    pub version: u8,
+    pub mic: bool,
+    pub spnego: bool,
+}
+
+/// The answer to a request of an NTLM handshake: a challenge or a refusal
+/// (`Err`), or `Ok` when the AUTHENTICATE is good. Also the NTLM message
+/// type seen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ntlm_reply(
     request: &TestRequest,
     id: usize,
-    challenge: &mut Option<[u8; 8]>,
+    state: &mut ServerHandshake,
     header: &str,
     status: u16,
     challenge_header: &str,
-) -> (Option<Reply>, u32) {
-    let (kind, message) = message_type(request.header(header));
+    setup: NtlmSetup,
+    channel: Option<[u8; 16]>,
+) -> (Result<Proved, Reply>, u32) {
+    use base64::Engine;
+    let offer = |reply: Reply| {
+        if setup.negotiate_only {
+            reply.header(challenge_header, "Negotiate")
+        } else {
+            reply
+                .header(challenge_header, "Negotiate")
+                .header(challenge_header, "NTLM")
+        }
+    };
+    let value = request.header(header).unwrap_or("").trim();
+    let (scheme, token) = value.split_once(' ').unwrap_or((value, ""));
+    let spnego = scheme.eq_ignore_ascii_case("negotiate");
+    let token = base64::engine::general_purpose::STANDARD
+        .decode(token.trim())
+        .unwrap_or_default();
+    if setup.negotiate_only && !spnego {
+        return (Err(offer(Reply::text(status, "Negotiate only"))), 0);
+    }
+    // The NTLM message, out of SPNEGO's tokens.
+    let (message, mic) = if spnego {
+        match spnego_parts(&token, state) {
+            Some(parts) => parts,
+            None => return (Err(offer(Reply::text(status, "bad SPNEGO"))), 0),
+        }
+    } else {
+        (token, None)
+    };
+    let kind = message
+        .get(8..12)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .unwrap_or(0);
     match kind {
         1 => {
-            let c = server_challenge(id);
-            *challenge = Some(c);
-            let m =
-                ntlm::challenge_message(c, NTLM_DOMAIN, "SERVER", Some(132_000_000_000_000_000));
+            state.negotiate = message;
+            let m = ntlm::challenge_message(
+                server_challenge(id),
+                NTLM_DOMAIN,
+                "SERVER",
+                Some(132_000_000_000_000_000),
+            );
+            state.challenge = ntlm::Challenge::parse(&m);
+            let value = if spnego {
+                let t = ntlm::spnego::response_token(Some(1), true, Some(&m), None);
+                format!("Negotiate {}", crate::sign::b64(&t))
+            } else {
+                ntlm::header_value(&m)
+            };
             (
-                Some(
-                    Reply::text(status, "challenge")
-                        .header(challenge_header, &ntlm::header_value(&m)),
-                ),
+                Err(Reply::text(status, "challenge").header(challenge_header, &value)),
                 1,
             )
         }
         3 => {
-            let ok = challenge.is_some_and(|c| {
-                ntlm::Authenticate::parse(&message).is_some_and(|a| {
-                    a.user.eq_ignore_ascii_case(NTLM_USER)
-                        && a.domain.eq_ignore_ascii_case(NTLM_DOMAIN)
-                        && a.verify(NTLM_PASSWORD, &c)
+            let checked = state
+                .challenge
+                .as_ref()
+                .ok_or_else(|| "no challenge on this connection".to_string())
+                .and_then(|c| {
+                    ntlm::verify_authenticate(
+                        &message,
+                        NTLM_PASSWORD,
+                        &state.negotiate,
+                        c,
+                        channel,
+                        setup.v1_only,
+                    )
                 })
-            });
-            if ok {
-                (None, 3)
-            } else {
-                (
-                    Some(Reply::text(status, "refused").header(challenge_header, "NTLM")),
-                    3,
-                )
+                .and_then(|v| {
+                    let a = ntlm::Authenticate::parse(&message).ok_or("unreadable")?;
+                    if !a.user.eq_ignore_ascii_case(NTLM_USER)
+                        || !a.domain.eq_ignore_ascii_case(NTLM_DOMAIN)
+                    {
+                        return Err(format!("unknown user {}\\{}", a.domain, a.user));
+                    }
+                    if setup.v1_only && v.version != 1 {
+                        return Err("NTLMv2 is not accepted here".into());
+                    }
+                    // SPNEGO's mechListMIC, signed with the session key.
+                    if let (true, Some(key)) = (spnego, v.session_key) {
+                        let types = state.mech_types.clone().unwrap_or_default();
+                        if mic.as_deref() != Some(ntlm::signature(&key, 0, &types).as_slice()) {
+                            return Err("bad mechListMIC".into());
+                        }
+                    }
+                    Ok(Proved {
+                        version: v.version,
+                        mic: v.mic,
+                        spnego,
+                    })
+                });
+            match checked {
+                Ok(p) => (Ok(p), 3),
+                Err(e) => (Err(offer(Reply::text(status, &format!("refused: {e}")))), 3),
             }
         }
-        _ => (
-            Some(
-                Reply::text(status, "who are you")
-                    .header(challenge_header, "Negotiate")
-                    .header(challenge_header, "NTLM"),
-            ),
-            0,
-        ),
+        _ => (Err(offer(Reply::text(status, "who are you"))), 0),
     }
 }
 
-fn ntlm_connection(
-    mut stream: TcpStream,
+/// The NTLM message and the `mechListMIC` of a SPNEGO token.
+fn spnego_parts(token: &[u8], state: &mut ServerHandshake) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    if let Some((types, message)) = ntlm::spnego::parse_init(token) {
+        state.mech_types = Some(types);
+        return Some((message, None));
+    }
+    let r = ntlm::spnego::parse_response(token)?;
+    Some((r.token?, r.mic))
+}
+
+fn ntlm_connection<S: Read + Write>(
+    mut stream: S,
     id: usize,
     seen: &Mutex<Vec<Seen>>,
-    close_after_challenge: bool,
+    setup: NtlmSetup,
+    channel: Option<[u8; 16]>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut challenge = None;
-    let mut authenticated = false;
+    let mut state = ServerHandshake::default();
+    let mut proved: Option<Proved> = None;
     let mut count = 0;
     while let Some((request, _)) = read_request(&mut stream) {
         count += 1;
-        let (answer, kind) = if authenticated {
-            (None, 0)
+        let (answer, kind) = if proved.is_some() {
+            (
+                Ok(Proved {
+                    version: 0,
+                    mic: false,
+                    spnego: false,
+                }),
+                0,
+            )
         } else {
             ntlm_reply(
                 &request,
                 id,
-                &mut challenge,
+                &mut state,
                 "authorization",
                 401,
                 "WWW-Authenticate",
+                setup,
+                channel,
             )
         };
         if let Ok(mut s) = seen.lock() {
@@ -232,12 +378,15 @@ fn ntlm_connection(
             .header("connection")
             .is_some_and(|c| c.eq_ignore_ascii_case("close"));
         let (reply, keep) = match answer {
-            Some(reply) => {
-                let close = close_after_challenge && kind == 1;
+            Err(reply) => {
+                let close = setup.close_after_challenge && kind == 1;
                 (reply, keep && !close)
             }
-            None => {
-                authenticated = true;
+            Ok(p) => {
+                if proved.is_none() {
+                    proved = Some(p);
+                }
+                let p = proved.as_ref().expect("proved");
                 let reply = if request.path() == "/redirect" {
                     Reply::text(302, "").header("Location", "/after")
                 } else {
@@ -250,6 +399,10 @@ fn ntlm_connection(
                             "method": request.method,
                             "path": request.path(),
                             "body": String::from_utf8_lossy(&request.body),
+                            "version": p.version,
+                            "mic": p.mic,
+                            "spnego": p.spnego,
+                            "channelBinding": channel.is_some(),
                         }),
                     )
                 };
@@ -279,6 +432,10 @@ pub struct NtlmProxy {
 
 impl NtlmProxy {
     pub fn start() -> NtlmProxy {
+        NtlmProxy::start_with(NtlmSetup::default())
+    }
+
+    pub fn start_with(setup: NtlmSetup) -> NtlmProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a proxy port");
         let addr = listener.local_addr().expect("proxy port");
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -293,7 +450,7 @@ impl NtlmProxy {
                 let Ok(stream) = stream else { continue };
                 let id = ids.fetch_add(1, Ordering::SeqCst) + 1;
                 let seen = seen2.clone();
-                std::thread::spawn(move || proxy_connection(stream, id, &seen));
+                std::thread::spawn(move || proxy_connection(stream, id, &seen, setup));
             }
         });
         NtlmProxy { addr, seen, stop }
@@ -372,35 +529,42 @@ fn read_response(server: &mut TcpStream) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn proxy_connection(mut client: TcpStream, id: usize, seen: &Mutex<Vec<String>>) {
+fn proxy_connection(mut client: TcpStream, id: usize, seen: &Mutex<Vec<String>>, setup: NtlmSetup) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let note = |s: String| {
         if let Ok(mut seen) = seen.lock() {
             seen.push(s);
         }
     };
-    let mut challenge = None;
+    let mut state = ServerHandshake::default();
     let mut authenticated = false;
     let mut upstream: Option<(String, TcpStream)> = None;
+    let scheme = if setup.negotiate_only {
+        "Negotiate"
+    } else {
+        "NTLM"
+    };
     while let Some((request, rest)) = read_request(&mut client) {
         if !authenticated {
             let value = request.header("proxy-authorization").unwrap_or("");
-            if !value.starts_with("NTLM ") {
+            if !value.starts_with("NTLM ") && !value.starts_with("Negotiate ") {
                 note(format!("407 {}", value.split(' ').next().unwrap_or("none")));
-                let reply = Reply::text(407, "proxy auth").header("Proxy-Authenticate", "NTLM");
+                let reply = Reply::text(407, "proxy auth").header("Proxy-Authenticate", scheme);
                 let _ = client.write_all(&bytes(&reply, false));
                 return;
             }
             let (answer, kind) = ntlm_reply(
                 &request,
                 1000 + id,
-                &mut challenge,
+                &mut state,
                 "proxy-authorization",
                 407,
                 "Proxy-Authenticate",
+                setup,
+                None,
             );
-            note(format!("NTLM {kind}"));
-            if let Some(reply) = answer {
+            note(format!("{} {kind}", value.split(' ').next().unwrap_or("")));
+            if let Err(reply) = answer {
                 let keep = kind == 1;
                 if client.write_all(&bytes(&reply, keep)).is_err() || !keep {
                     return;
@@ -551,6 +715,23 @@ pub fn route(request: &TestRequest) -> Option<Reply> {
 
 /// AWS: the signature recomputed from the headers it says it signed.
 fn aws_check(request: &TestRequest, url: &str) -> Result<String, String> {
+    let (service, _, key) = aws_verify(request, url, |id| {
+        (id == AWS_ACCESS_KEY).then(|| AWS_SECRET_KEY.to_string())
+    })?;
+    if key != AWS_ACCESS_KEY {
+        return Err(format!("unknown key {key}"));
+    }
+    Ok(service)
+}
+
+/// A request signed with AWS Signature v4, checked as AWS does: the
+/// signature recomputed from the headers it says it signed, with the
+/// secret of its access key. Gives the service, the region and the key.
+pub fn aws_verify(
+    request: &TestRequest,
+    url: &str,
+    secret_of: impl Fn(&str) -> Option<String>,
+) -> Result<(String, String, String), String> {
     let auth = request.header("authorization").ok_or("no Authorization")?;
     let rest = auth
         .strip_prefix("AWS4-HMAC-SHA256 ")
@@ -563,9 +744,10 @@ fn aws_check(request: &TestRequest, url: &str) -> Result<String, String> {
     };
     let credential = field("Credential");
     let parts: Vec<&str> = credential.split('/').collect();
-    if parts.len() != 5 || parts[0] != AWS_ACCESS_KEY {
+    if parts.len() != 5 {
         return Err(format!("bad credential {credential}"));
     }
+    let secret = secret_of(parts[0]).ok_or(format!("unknown key {}", parts[0]))?;
     let mut signed = Vec::new();
     for name in field("SignedHeaders").split(';') {
         let values: Vec<String> = request
@@ -588,8 +770,8 @@ fn aws_check(request: &TestRequest, url: &str) -> Result<String, String> {
     };
     let datetime = request.header("x-amz-date").ok_or("no X-Amz-Date")?;
     let config = crate::aws::Config {
-        access_key_id: AWS_ACCESS_KEY.into(),
-        secret_access_key: AWS_SECRET_KEY.into(),
+        access_key_id: parts[0].into(),
+        secret_access_key: secret,
         ..crate::aws::Config::default()
     };
     let url = url::Url::parse(url).map_err(|e| e.to_string())?;
@@ -601,7 +783,11 @@ fn aws_check(request: &TestRequest, url: &str) -> Result<String, String> {
     let expected =
         crate::aws::authorization(&config, &request.method, &url, signed, &body_hash, &scope);
     if expected == auth {
-        Ok(parts[3].to_string())
+        Ok((
+            parts[3].to_string(),
+            parts[2].to_string(),
+            parts[0].to_string(),
+        ))
     } else {
         Err(format!("bad signature (expected {expected})"))
     }

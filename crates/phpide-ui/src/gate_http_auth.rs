@@ -1,5 +1,6 @@
-//! Gate of L-25 — the auth modes that sign — in the request tab and the
-//! Collection Settings: WSSE, OAuth 1.0 (HMAC, the RSA key's fields),
+//! Gate of L-25 — the auth modes that sign — in the request tab, the
+//! Collection Settings and the HTTP Client Preferences (Allow NTLMv1):
+//! WSSE, OAuth 1.0 (HMAC, the RSA key's fields and passphrase),
 //! AWS Signature v4, Akamai EdgeGrid, Digest with `qop=auth-int`, and
 //! NTLM (in a request and inherited from the collection), each one set in
 //! its form, sent to a server that verifies what it receives
@@ -177,6 +178,7 @@ fn gate_http_auth_modes_that_sign() {
     assert!(h.query_by_label("Private key (PEM)").is_some());
     assert!(h.query_by_label("Consumer Secret").is_none());
     no_unnamed_controls(&h, "the OAuth 1.0 form with an RSA key");
+    fill(&mut h, "Key Passphrase", "secret");
     choose(&mut h, "Text", "File");
     assert!(h.query_by_label("Key File").is_some());
     choose(&mut h, "RSA-SHA256", "HMAC-SHA256");
@@ -203,6 +205,7 @@ fn gate_http_auth_modes_that_sign() {
     no_unnamed_controls(&h, "the OAuth 1.0 form");
     let saved = save(&mut h, &api.join("OAuth1.yml"));
     let o = saved.auth.oauth1.unwrap();
+    assert_eq!(o.private_key_passphrase, "secret");
     assert_eq!(
         (
             o.signature_method.as_str(),
@@ -292,4 +295,37 @@ fn gate_http_auth_modes_that_sign() {
     assert_eq!((status, body["path"].as_str()), (200, Some("/inherited")));
     let tab = h.state().http.tabs.active_tab().unwrap();
     assert!(tab.warnings.is_empty(), "{:?}", tab.warnings);
+
+    // NTLMv1 is off; the preference turns it on (an old server).
+    let old = NtlmServer::start_with(NtlmSetup {
+        v1_only: true,
+        ..NtlmSetup::default()
+    });
+    new_request(&mut h, "Old server", "GET", &old.url("/old"));
+    choose(&mut h, "No Auth", "Inherit");
+    let (status, _) = send(&mut h);
+    assert_eq!(status, 401, "NTLMv1 is not sent unless allowed");
+    button(&mut h, "HTTP Client Preferences");
+    assert!(h.state().http.prefs_dialog.is_some());
+    h.get_all_by_label("Allow NTLMv1")
+        .find(|node| node.accesskit_node().toggled().is_some())
+        .expect("the Allow NTLMv1 checkbox")
+        .click();
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .http
+            .prefs_dialog
+            .as_ref()
+            .unwrap()
+            .prefs
+            .allow_ntlm_v1
+    );
+    no_unnamed_controls(&h, "the HTTP Client Preferences");
+    // Cancel: the test leaves the preferences file alone; Save would set
+    // what follows.
+    button(&mut h, "Cancel");
+    h.state_mut().http.prefs.allow_ntlm_v1 = true;
+    let (status, body) = send(&mut h);
+    assert_eq!((status, body["version"].as_u64()), (200, Some(1)));
 }

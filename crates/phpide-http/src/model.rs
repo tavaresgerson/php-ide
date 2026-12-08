@@ -326,6 +326,10 @@ pub struct OAuth1 {
     pub private_key: String,
     /// `@file(…)` in `.bru`, `privateKey: {type: file}` in YAML.
     pub private_key_file: bool,
+    /// The passphrase of an encrypted key (the IDE's: Bruno has none;
+    /// written only when set, `private_key_passphrase` /
+    /// `privateKeyPassphrase`).
+    pub private_key_passphrase: String,
     /// Empty: now, and a random nonce.
     pub timestamp: String,
     pub nonce: String,

@@ -1479,7 +1479,8 @@ pub(crate) fn auth_editor(
             );
             note(
                 ui,
-                "With a profile, the keys come from ~/.aws/credentials and ~/.aws/config.",
+                "With a profile, the keys come from ~/.aws: its keys, a credential_process, \
+                 a role assumed with STS or SSO (after aws sso login).",
             );
         }
         AuthMode::Ntlm => {
@@ -1495,7 +1496,8 @@ pub(crate) fn auth_editor(
             text_field(ui, "Domain", &mut n.domain, "", (id, "ntlm-domain"));
             note(
                 ui,
-                "NTLM authenticates the connection: the request goes with HTTP/1.1.",
+                "NTLM authenticates the connection: the request goes with HTTP/1.1. \
+                 NTLMv1 only if allowed (HTTP Client Preferences).",
             );
         }
         AuthMode::Wsse => {
@@ -1644,6 +1646,13 @@ fn oauth1_editor(ui: &mut egui::Ui, o: &mut OAuth1, id: u64) {
             });
             ui.add_space(space::S2);
         }
+        text_field(
+            ui,
+            "Key Passphrase",
+            &mut o.private_key_passphrase,
+            "for an encrypted key",
+            (id, "o1-passphrase"),
+        );
     } else {
         text_field(
             ui,
