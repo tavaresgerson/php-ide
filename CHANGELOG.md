@@ -2,6 +2,93 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [0.26.0] — limitations removed (2026-12-09)
+
+The known limitations of the HTTP Client, the databases and the frontend
+support were removed in code (the frontend section below ships in this
+release too).
+
+### Added — HTTP Client
+
+- HTTP/2 (ALPN `h2`; `h2c` by prior knowledge or `Upgrade`) and HTTP/3
+  (QUIC, chosen or announced by `Alt-Svc`, falling back to TCP), per
+  request (`httpVersion`), collection (`http.version`) or IDE preference;
+  the response shows the protocol (L-22).
+- Custom CA certificates (added to or replacing the system's roots) and
+  client certificates per domain — PEM (plain, encrypted PKCS#8 or
+  OpenSSL's traditional encryption) and PKCS#12/PFX — read from Bruno's
+  `clientCertificates` and edited in Collection Settings › Client
+  Certificates or the HTTP Client Preferences (L-23).
+- Proxies from the collection (both of Bruno's formats) and the IDE: HTTP
+  (absolute form and CONNECT), HTTPS, SOCKS4/4a/5/5h with credentials, PAC
+  files evaluated in the embedded QuickJS, WPAD auto-detection and the
+  GNOME proxy settings; bypass lists with wildcards, ports and CIDR
+  ranges (L-24).
+- Every auth mode Bruno stores is now sent: NTLM (NTLMv2 with MIC,
+  channel binding and SPN, wrapped in SPNEGO for `Negotiate`, also for
+  proxies; NTLMv1 only behind an opt-in preference), AWS Signature v4
+  (keys, `~/.aws` profiles, `credential_process`, AssumeRole with an MFA
+  prompt, SSO with token refresh, ECS/EKS containers, IMDSv2 and the
+  SDKs' default chain), OAuth 1.0a (HMAC, RSA with passphrase-protected
+  keys, PLAINTEXT), WSSE and Akamai EdgeGrid; Digest gained `auth-int`,
+  `userhash` and SHA-512-256. Copy as cURL uses curl's own `--ntlm`,
+  `--proxy-ntlm`, `--digest` and `--aws-sigv4` (L-25).
+- Large responses: no size cap — bodies above a configurable threshold
+  (64 MiB by default) go to a temporary file and are shown, searched and
+  pretty-printed a page at a time; large text and JSON stay fast
+  (virtualized lines, background formatting, a lazy JSON tree); image
+  preview for PNG, JPEG, animated GIF, WebP, BMP, ICO and SVG; binary
+  examples are saved as Bruno saves them (L-26).
+- The session survives restarts, per collection: cookies, OAuth 2 tokens,
+  "Verify TLS", runtime variables and values set by scripts;
+  `bru.setEnvVar(…, {persist: true})` writes the environment file as Bruno
+  does. Collection › Session (Cookies, Tokens)… shows and clears them
+  (L-27).
+- Collections at any depth (honoring `.gitignore` and configurable
+  excluded folders), nested collections listed on their own, Open
+  Collection… for a folder outside the project, and drag and drop between
+  collections, converting between `.bru` and YAML (L-28).
+- Scripts load npm packages from the collection's `node_modules`
+  (CommonJS and ESM) and the collection's own files, with Node built-ins
+  in the embedded QuickJS: `path`, `url`, `util`, `buffer`, `events`,
+  `stream`, `fs` (limited to the collection), `zlib` (gzip, deflate,
+  Brotli) and `crypto` in pure Rust (hashes, HMAC, KDFs, RSA, ECDSA,
+  EdDSA and DSA signatures, RSA encryption, AES and ChaCha20 ciphers,
+  ECDH, X25519, X448 and Diffie-Hellman, X.509 certificates, WebCrypto),
+  checked both ways against Node 26; `fetch`, `axios` and `node-fetch`
+  through the IDE's transport; `bru.sendRequest`, `bru.runRequest`,
+  `bru.cookies`, `bru.getSecretVar`, global environments, `chai.use` and
+  `jsonSchema`; time and memory limits per collection (L-29).
+- Collection runs as `bru run` 4.4 does them: the CLI's order for nested
+  folders, iterations from CSV/JSON data files, JUnit/HTML/JSON reports,
+  `--parallel`, tags, `--tests-only`, the reporter's skip options and a
+  duration for every assertion and test; parity checked against the Bruno
+  CLI in CI (L-30).
+- GraphQL: completion of arguments, values, variables, directives and
+  fragments; validation with graphql-js 16's rules and messages (also of
+  the variables' JSON); the schema kept between sessions and loadable from
+  SDL or introspection JSON (L-31).
+- Key/value tables (headers, parameters, form fields, variables,
+  environments, assertions, multipart) behave as a grid: row selection,
+  copy and paste as TSV or `Name: Value` lines, keyboard editing, and
+  Bruno's Bulk Edit (L-32).
+
+### Added — databases
+
+- TLS: `verify-full` for MySQL through SSH tunnels, passphrase-protected
+  client keys, `verify-ca` for SQL Server; Microsoft Entra ID sign-in for
+  SQL Server (interactive, password, service principal, Azure CLI, access
+  token) and Windows login when the IDE runs on Windows.
+- Oracle: the IDE downloads and sets up the Instant Client itself.
+- Dump and restore built into the IDE for SQL Server, Oracle and
+  ClickHouse; ClickHouse rows edited and deleted in the data editor, and
+  ClickHouse execution plans with the processors' profile.
+- MariaDB JSON columns, Explain Analyze of UPDATE/DELETE on MySQL, whole
+  Redis values and live streams (MONITOR, SUBSCRIBE), MongoDB system
+  collections, and a MongoDB console that runs mongosh JavaScript.
+- SQL consoles: Fetch More reads on from the result left open on the
+  server instead of running the query again (L-17).
+
 ## [Unreleased] — frontend and Services (2026-12-01)
 
 ### Added
