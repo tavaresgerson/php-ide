@@ -65,7 +65,7 @@ fn tools(tab: &ModelTab, ui: &mut egui::Ui, area: egui::Rect, actions: &mut Vec<
     } else {
         0.0
     };
-    let width = Tool::ALL.len() as f32 * (button + space::S1) + space::S3 * 2.0 + relation_extra;
+    let width = tab.tools().len() as f32 * (button + space::S1) + space::S3 * 2.0 + relation_extra;
     let rect = egui::Rect::from_min_size(
         egui::pos2(area.center().x - width / 2.0, area.max.y - 44.0 - space::S5),
         egui::vec2(width, 44.0),
@@ -80,7 +80,7 @@ fn tools(tab: &ModelTab, ui: &mut egui::Ui, area: egui::Rect, actions: &mut Vec<
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = space::S1;
-            for tool in Tool::ALL {
+            for &tool in tab.tools() {
                 let tip = format!("{} ({})", tool.label(), tool.key());
                 let response = IconButton::new(icon(tool), tip)
                     .selected(tab.tool == tool)

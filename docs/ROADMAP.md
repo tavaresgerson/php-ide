@@ -8,20 +8,19 @@ not count.
 
 ## Order of work (2026-12-09)
 
-1. **Database modeler — Phases 40–41, next** (37 to 39 done on
-   2026-12-09 and released in `v0.28.0`: the DBML model, the Modeler tool
-   window with its editor, and the DBML text beside the canvas). The maintainer moved it
-   ahead of the stabilization on 2026-12-08. Part 1 (Phases 24–27) shipped
-   in `v0.27.0`; the Laravel and Doctrine migrations (Phase 28) were
-   dropped on 2026-12-09 — the IDE does not need that level of integration
-   with a framework. The same day the modeler became a tool of its own,
-   like the HTTP Client (Part 2, Phases 37–41): models kept in the project
-   as DBML, drawn from scratch or imported from a database, an SQL dump or
-   another DBML, and synchronized with a database. It is new code in a
-   crate and a UI module of its own (`phpide-schema`,
-   `phpide-ui/src/modeler/`), written from the start with the
-   stabilization's code rules (D33–D35). See [3.x](#3x).
-2. **Stabilization — Phases 29–36:** feature freeze and `v1.0.0`, a
+1. **Database modeler — done (2026-12-09).** Part 1 (Phases 24–27)
+   shipped in `v0.27.0`; Part 2, the modeler as a tool of its own like
+   the HTTP Client (Phases 37–41), in `v0.28.0` (37 to 39) and after it
+   (40 and 41): models kept in the project as DBML, drawn from scratch or
+   imported from a database, an SQL dump or another DBML, exported as SQL,
+   images and documentation, and synchronized with a database; a connected
+   schema opens in the same editor. The Laravel and Doctrine migrations
+   (Phase 28) were dropped on 2026-12-09 — the IDE does not need that
+   level of integration with a framework. It is new code in a crate and a
+   UI module of its own (`phpide-schema`, `phpide-ui/src/modeler/`),
+   written from the start with the stabilization's code rules (D33–D35).
+   See [3.x](#3x).
+2. **Stabilization — Phases 29–36, next:** feature freeze and `v1.0.0`, a
    feedback channel, data integrity, robustness, code rules, the refactor
    to Model–View–Update, lean files and English documentation. See
    [Stabilization](#stabilization--phases-29-to-36-after-the-modeler).
@@ -816,7 +815,7 @@ CI run.
     SQL — the migration script of Phase 27, opened in a console or run on
     the target. Framework migrations, entities and models generated from
     the database are out of scope, not just postponed.
-- [ ] **Part 2 — the modeler as a tool of its own (2026-12-09), next.**
+- [x] **Part 2 — the modeler as a tool of its own (2026-12-09).**
       The maintainer asked for a standalone tool, like the HTTP Client,
       with requirements taken from MySQL Workbench and ChartDB. Decisions
       D37–D39 of `PLANO-3X.md`: a **Modeler** tool window on the right
@@ -867,12 +866,24 @@ CI run.
   - **Phase 40 — Import and export (M):** import a schema, an SQL file or
     another tool's DBML into an open model; export SQL for the model's or
     another dialect, DBML, PNG/SVG and HTML or Markdown documentation of
-    the model.
+    the model. **Done (2026-12-09):** Import… with the tables picked and
+    a choice for names the model has (another name, replace, keep), one
+    undo step; Export ▸ on the tab and in the tool window;
+    `gate_modeler_io` imports a schema and pasted SQL through the window
+    and runs the exported SQL on SQLite, PostgreSQL, MySQL and MariaDB.
   - **Phase 41 — Synchronize with a database (L):** create the model in a
     database, synchronize both ways per table and change (update
     database, update model, ignore) with the Phase 27 engine; Diagram… on
     a schema opens the same editor, with Save as Model…. **Closes the 3.3
-    milestone** and the modeler plan.
+    milestone** and the modeler plan. **Done (2026-12-09):** Database ▸
+    Create in Database… and Synchronize with Database… (the script shown
+    first, the model's side one undo step); Diagram… opens the schema in
+    the model editor, changed through the table dialog, with the places
+    in `.phpide/diagrams/` and Save as Model…; Compare With… takes a model
+    as its source. `gate_modeler_sync` creates a database from a model,
+    changes both sides, synchronizes each way and finds them the same on
+    the four databases; `gate_db_diagram` drives the schema in the
+    editor.
   - **Code rules from the start:** the modeler follows D33–D35 of the
     stabilization (Model–View–Update, size limits, English comments). Its
     first component defines the shared MVU types that Phase 34.1 then

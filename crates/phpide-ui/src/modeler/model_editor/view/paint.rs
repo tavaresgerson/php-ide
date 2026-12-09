@@ -10,9 +10,9 @@ use phpide_schema::diagram::{column_role, visible_columns, ColumnRole, Point};
 
 use super::super::geometry::{Hit, TablePart, HANDLE};
 use super::super::state::{Item, Line, ModelTab, Tool};
+use super::colors::Colors;
 use crate::design::components::paint_icon;
 use crate::design::fonts;
-use crate::modeler::diagram::canvas::Colors;
 
 /// Where and how to paint.
 pub(crate) struct Frame<'a> {
@@ -24,6 +24,10 @@ pub(crate) struct Frame<'a> {
     pub(crate) colors: Colors,
     /// The color of the dark or light theme for a swatch.
     pub(crate) dark: bool,
+    /// The dot grid (off in exports).
+    pub(crate) grid: bool,
+    /// The background (off in a transparent PNG).
+    pub(crate) fill: bool,
 }
 
 impl Frame<'_> {
@@ -48,8 +52,12 @@ pub(crate) fn model_color(text: Option<&str>) -> Option<Color32> {
 
 pub(crate) fn paint(painter: &egui::Painter, frame: &Frame) {
     let painter = painter.with_clip_rect(frame.clip);
-    painter.rect_filled(frame.clip, CornerRadius::ZERO, frame.colors.background);
-    dots(&painter, frame);
+    if frame.fill {
+        painter.rect_filled(frame.clip, CornerRadius::ZERO, frame.colors.background);
+    }
+    if frame.grid {
+        dots(&painter, frame);
+    }
     super::paint_extra::areas(&painter, frame);
     for line in &frame.tab.relations {
         relation(&painter, frame, line);

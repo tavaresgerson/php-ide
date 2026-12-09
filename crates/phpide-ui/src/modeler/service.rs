@@ -102,13 +102,16 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     run_effects(&mut app.db, router.take());
 }
 
-/// The worker ran a modeler script: the table dialog's, or a
-/// comparison's.
+/// The worker ran a modeler script: the table dialog's, a
+/// synchronization's or a comparison's.
 pub(crate) fn on_executed(db: &mut DatabaseState, result: Result<(), ScriptFailure>) {
     let dialog_waits = db
         .table_dialog
         .as_ref()
         .is_some_and(|dialog| dialog.phase == super::table_dialog::state::Phase::Running);
+    if !dialog_waits && super::model_editor::sync::service::on_executed(db, result.clone()) {
+        return;
+    }
     if !dialog_waits && super::compare::service::on_executed(db, result.clone()) {
         return;
     }
@@ -178,9 +181,6 @@ pub(crate) fn show_tab(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         return;
     };
     match &app.db.modeler.tabs[index] {
-        crate::modeler::tabs::ModelerTab::Diagram(_) => {
-            super::diagram::service::show(app, ui, index)
-        }
         crate::modeler::tabs::ModelerTab::Compare(_) => {
             super::compare::service::show(app, ui, index)
         }

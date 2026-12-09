@@ -45,6 +45,9 @@ pub(super) fn show(
 }
 
 fn body(tab: &ModelTab, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    if tab.live.is_some() {
+        return super::live::inspector(tab, ui, actions);
+    }
     if tab.selection.len() > 1 {
         return several(tab, ui, actions);
     }

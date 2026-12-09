@@ -7,9 +7,9 @@ use phpide_schema::diagram::Point;
 
 use super::super::geometry::{Hit, AREA_LABEL};
 use super::super::state::{Gesture, Item, ModelTab};
+use super::colors::Colors;
 use super::paint::{model_color, Frame};
 use crate::design::fonts;
-use crate::modeler::diagram::canvas::Colors;
 
 pub(crate) fn areas(painter: &egui::Painter, frame: &Frame) {
     let zoom = frame.tab.zoom;

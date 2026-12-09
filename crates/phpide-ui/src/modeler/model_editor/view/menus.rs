@@ -54,6 +54,11 @@ pub(super) fn context(
             return;
         };
         match &target.hit {
+            Some(Hit::Table { id, .. }) if tab.live.is_some() => {
+                super::live::table_menu(tab, ui, *id, actions)
+            }
+            None if tab.live.is_some() => super::live::canvas_menu(ui, actions),
+            _ if tab.live.is_some() => ui.close(),
             Some(Hit::Table { id, .. }) => table_menu(tab, ui, *id, actions),
             Some(Hit::Line(item)) => line_menu(tab, ui, *item, actions),
             Some(Hit::AreaLabel(id)) => area_menu(tab, ui, *id, actions),

@@ -77,7 +77,12 @@ fn tab_mut(db: &mut DatabaseState, index: usize) -> Option<&mut ModelTab> {
 
 /// Draws model tab `index` and runs what it asked for.
 pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, index: usize) {
-    watch_disk(app, ui.ctx(), index);
+    let live = app.db.modeler.tabs.get(index).and_then(ModelerTab::model);
+    if live.is_some_and(|tab| tab.live.is_some()) {
+        super::live_service::read_tables(app, index);
+    } else {
+        watch_disk(app, ui.ctx(), index);
+    }
     let Some(tab) = app.db.modeler.tabs.get(index).and_then(ModelerTab::model) else {
         return;
     };
@@ -157,6 +162,29 @@ fn run_effects(app: &mut PhpIdeApp, ctx: &egui::Context, index: usize, effects: 
             }
             Effect::Clipboard(text) => ctx.copy_text(text),
             Effect::Reload => reload(app, index),
+            Effect::Export(kind) => {
+                let Some(tab) = tab_mut(&mut app.db, index) else {
+                    continue;
+                };
+                let result = super::export::run(tab, ctx, kind);
+                let mut router = Router::default();
+                router.event(tab, Event::Exported(result));
+            }
+            Effect::Live(effect) => super::live_service::run(app, index, effect),
+            Effect::OpenSync { creating } => {
+                let path = tab_mut(&mut app.db, index).map(|t| t.path.clone());
+                if let Some(path) = path {
+                    super::sync::service::open(&mut app.db, &path, creating);
+                }
+            }
+            Effect::OpenImport => {
+                if let Some(tab) = tab_mut(&mut app.db, index) {
+                    let (path, dialect) = (tab.path.clone(), tab.model().dialect);
+                    let root = app.models.root.clone();
+                    app.models.new_model =
+                        Some(super::new_model::NewModel::import(&root, path, dialect));
+                }
+            }
         }
     }
 }
@@ -236,6 +264,56 @@ pub(crate) fn front(app: &PhpIdeApp) -> Option<usize> {
     let index = app.db.modeler.active?;
     let shown = crate::modeler::service::tab_shown(app);
     (shown && app.db.modeler.tabs.get(index)?.model().is_some()).then_some(index)
+}
+
+/// Export ▸ of a model in the tool window (40.2), open in a tab or not.
+pub(crate) fn export_file(
+    app: &mut PhpIdeApp,
+    ctx: &egui::Context,
+    path: &Path,
+    kind: super::update::ExportKind,
+) {
+    let result = match app
+        .db
+        .modeler
+        .find_model(path)
+        .and_then(|i| tab_mut(&mut app.db, i))
+    {
+        Some(tab) => super::export::run(tab, ctx, kind),
+        None => std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| dbml::parse(&text).map_err(|e| e.to_string()))
+            .and_then(|doc| {
+                let layout = ModelLayout::read(&layout_path(path));
+                let tab = ModelTab::new(path.to_path_buf(), doc, layout);
+                super::export::run(&tab, ctx, kind)
+            }),
+    };
+    app.models.status = match result {
+        Ok(text) => text,
+        Err(error) => format!("Could not export: {error}"),
+    };
+}
+
+/// The Import dialog brought `model` in: into the open model at `path`.
+pub(crate) fn import_into(
+    app: &mut PhpIdeApp,
+    path: &Path,
+    model: phpide_schema::dbmodel::Model,
+    conflict: phpide_schema::dbmodel::merge::Conflict,
+) -> bool {
+    let Some(index) = app.db.modeler.find_model(path) else {
+        return false;
+    };
+    let Some(tab) = tab_mut(&mut app.db, index) else {
+        return false;
+    };
+    let mut router = Router::default();
+    router.actions(
+        tab,
+        [super::update::Action::Import(Box::new(model), conflict)],
+    );
+    true
 }
 
 /// The table dialog applied its changes to a model.

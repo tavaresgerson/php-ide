@@ -1511,7 +1511,6 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     }
     keyboard(&app.db, &ctx, &rows, &mut actions);
     super::dialog::show(app, &ctx);
-    crate::modeler::service::show(app, &ctx);
     confirmations(app, &ctx, &mut actions);
     for action in actions {
         apply(app, &ctx, action);
@@ -1696,7 +1695,9 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
         },
         Action::Nosql(action) => super::nosql::apply(app, action),
         Action::NewTable(id, schema) => crate::modeler::service::open_new(db, &id, &schema),
-        Action::Diagram(id, schema) => crate::modeler::diagram::service::open(app, &id, &schema),
+        Action::Diagram(id, schema) => {
+            crate::modeler::model_editor::live_service::open(app, &id, &schema)
+        }
         Action::Compare(id, schema) => crate::modeler::compare::service::open(app, &id, &schema),
         Action::ModifyTable(node) => {
             if let Node::Object(id, schema, ObjectKind::Table, table) = &node {

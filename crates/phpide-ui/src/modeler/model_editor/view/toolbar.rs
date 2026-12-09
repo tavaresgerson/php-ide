@@ -1,15 +1,14 @@
 //! The toolbar of a model tab: the side panels, undo and redo, arranging
-//! and aligning, the detail of the boxes, and on the right the model's
-//! SQL, saving and its state.
+//! and aligning, the detail of the boxes, and on the right saving, Export ▸,
+//! Database ▸ and Import….
 
 use eframe::egui::{self, CornerRadius, Stroke};
 use phpide_icons::IconId;
 use phpide_schema::diagram::Detail;
-use phpide_schema::Dialect;
 
 use super::super::state::ModelTab;
 use super::super::update::{Action, Align, Canvas};
-use crate::design::components::{menu_item, menu_separator, Button, ButtonKind, IconButton};
+use crate::design::components::{menu_item, Button, ButtonKind, IconButton};
 use crate::design::tokens::space;
 
 /// Below this width the toolbar shows icons only.
@@ -108,6 +107,10 @@ fn right(tab: &ModelTab, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<Act
         actions.push(Action::ToggleInspector);
     }
     separator(ui);
+    if tab.live.is_some() {
+        super::toolbar_menus::export_menu(tab, ui, actions);
+        return super::live::toolbar_right(ui, compact, actions);
+    }
     let save = Button::new("Save")
         .kind(if tab.dirty {
             ButtonKind::Secondary
@@ -119,30 +122,11 @@ fn right(tab: &ModelTab, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<Act
     if save.show(ui).on_hover_text("Ctrl+S").clicked() {
         actions.push(Action::Save);
     }
-    let label = if compact { "SQL" } else { "Copy SQL" };
-    ui.menu_button(label, |ui| {
-        ui.set_min_width(220.0);
-        let own = tab.model().dialect;
-        if menu_item(
-            ui,
-            Some(IconId::FileSql),
-            &format!("{} (the model's)", own.label()),
-            "",
-            true,
-        )
-        .clicked()
-        {
-            actions.push(Action::CopySql(None));
-            ui.close();
-        }
-        menu_separator(ui);
-        for dialect in Dialect::ALL.into_iter().filter(|d| *d != own) {
-            if menu_item(ui, Some(IconId::FileSql), dialect.label(), "", true).clicked() {
-                actions.push(Action::CopySql(Some(dialect)));
-                ui.close();
-            }
-        }
-    });
+    super::toolbar_menus::export_menu(tab, ui, actions);
+    super::toolbar_menus::database_menu(ui, actions);
+    if tool(ui, compact, IconId::DatabaseImport, "Import…", false) {
+        actions.push(Action::OpenImport);
+    }
 }
 
 fn align_menu(tab: &ModelTab, ui: &mut egui::Ui, actions: &mut Vec<Action>) {

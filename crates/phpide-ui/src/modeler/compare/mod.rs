@@ -5,6 +5,7 @@
 //! `update` know nothing of egui; `view` and `rows` only draw.
 
 pub(crate) mod describe;
+mod pickers;
 pub(crate) mod rows;
 pub(crate) mod service;
 pub(crate) mod state;

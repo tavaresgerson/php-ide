@@ -3,11 +3,13 @@
 //! floating over the canvas and the status line under it. Draws the state
 //! and returns actions (D33).
 
+pub(crate) mod colors;
 mod dock;
 pub(crate) mod fields;
 pub(crate) mod input;
 mod inspector;
 mod inspector_parts;
+mod live;
 mod menus;
 mod outline;
 pub(crate) mod paint;
@@ -15,6 +17,7 @@ pub(crate) mod paint_extra;
 mod text_complete;
 pub(crate) mod text_panel;
 mod toolbar;
+mod toolbar_menus;
 
 use eframe::egui::{self, CornerRadius, Sense, Stroke};
 use phpide_schema::diagram::Point;
@@ -24,7 +27,7 @@ use super::state::{Item, ModelTab, Tool};
 use super::update::{Action, Canvas};
 use crate::design::components::{Button, ButtonKind, IconButton};
 use crate::design::tokens::space;
-use crate::modeler::diagram::canvas::Colors;
+use colors::Colors;
 use paint::Frame;
 
 const TOOLBAR: f32 = 40.0;
@@ -135,6 +138,8 @@ fn canvas_area(
         hovered: hit.as_ref(),
         colors: Colors::of(&theme),
         dark: theme.id.is_dark(),
+        grid: true,
+        fill: true,
     };
     paint::paint(ui.painter(), &frame);
     rename_box(tab, ui, &frame, actions);
@@ -373,12 +378,20 @@ fn empty_hint(tab: &ModelTab, ui: &mut egui::Ui, area: egui::Rect) {
     if !tab.model().tables.is_empty() || !tab.model().notes.is_empty() {
         return;
     }
+    let (title, words) = match &tab.live {
+        Some(live) if live.revision.is_none() => ("Reading the schema…", ""),
+        Some(_) => ("An empty schema", "New Table… creates its first table."),
+        None => (
+            "An empty model",
+            "Press T and click to place a table, or paste CREATE TABLE statements or DBML.",
+        ),
+    };
     let p = crate::design::current(ui.ctx()).palette;
     let center = area.center() - egui::vec2(0.0, 40.0);
     ui.painter().text(
         center,
         egui::Align2::CENTER_BOTTOM,
-        "An empty model",
+        title,
         egui::FontId::new(
             16.0,
             crate::design::fonts::family(crate::design::fonts::UI_SEMIBOLD),
@@ -388,7 +401,7 @@ fn empty_hint(tab: &ModelTab, ui: &mut egui::Ui, area: egui::Rect) {
     ui.painter().text(
         center + egui::vec2(0.0, 10.0),
         egui::Align2::CENTER_TOP,
-        "Press T and click to place a table, or paste CREATE TABLE statements or DBML.",
+        words,
         egui::FontId::proportional(13.0),
         p.text_muted,
     );
@@ -420,10 +433,14 @@ fn status_line(tab: &ModelTab, ui: &mut egui::Ui, rect: egui::Rect) {
         font.clone(),
         p.text_secondary,
     );
-    let (state, tone) = if tab.dirty {
-        ("Unsaved changes", p.warning)
-    } else {
-        ("Saved", p.text_muted)
+    let connected = tab
+        .live
+        .as_ref()
+        .map(|live| format!("{} in {}", live.schema, live.source_name));
+    let (state, tone) = match (connected, tab.dirty) {
+        (Some(place), _) => (place, p.success),
+        (None, true) => ("Unsaved changes".into(), p.warning),
+        (None, false) => ("Saved".into(), p.text_muted),
     };
     ui.painter().text(
         rect.right_center() - egui::vec2(space::S5, 0.0),

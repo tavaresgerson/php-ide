@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use phpide_schema::dbml;
 use phpide_schema::dbmodel::layout::View;
+use phpide_schema::dbmodel::merge::Conflict;
 use phpide_schema::diagram::{Detail, Point};
 use phpide_schema::{Dialect, Table};
 
@@ -14,23 +15,7 @@ use super::inspect::Field;
 use super::state::{Cardinality, Item, ModelTab, Notice, Tool, MAX_ZOOM, MIN_ZOOM};
 use crate::modeler::mvu::{Component, Msg};
 
-/// The canvas's size, which a few actions need to keep things centered.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Canvas {
-    pub(crate) width: f32,
-    pub(crate) height: f32,
-}
-
-/// How a selection lines up (38.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Align {
-    Left,
-    Top,
-    Right,
-    Bottom,
-    DistributeHorizontally,
-    DistributeVertically,
-}
+pub(crate) use super::kinds::{Align, Canvas, ExportKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
@@ -140,6 +125,21 @@ pub(crate) enum Action {
     Cut,
     Paste(String),
     CopySql(Option<Dialect>),
+    /// The whole model as DBML, to the clipboard.
+    CopyDbml,
+    Export(ExportKind),
+    /// Import… (40.1): the dialog that brings tables in.
+    OpenImport,
+    /// Tables brought in by the Import dialog, as one step.
+    Import(Box<phpide_schema::dbmodel::Model>, Conflict),
+    /// Create in Database… or Synchronize… (41.1, 41.2).
+    OpenSync {
+        creating: bool,
+    },
+    /// What Synchronize… brings from the database, as one step.
+    FromDatabase(Box<super::clipboard::FromDatabase>),
+    /// A connected schema's own requests (Open Data, Save as Model…).
+    Live(super::live::LiveEffect),
     Save,
     Reload,
     KeepMine,
@@ -155,6 +155,8 @@ pub(crate) enum Event {
         renames: Vec<(String, String)>,
     },
     Saved(Result<SystemTime, String>),
+    /// An export was written (what to tell), or why not.
+    Exported(Result<String, String>),
     /// The file changed on disk.
     Changed {
         text: String,
@@ -180,6 +182,13 @@ pub(crate) enum Effect {
     Clipboard(String),
     /// Read the file again.
     Reload,
+    Export(ExportKind),
+    OpenImport,
+    OpenSync {
+        creating: bool,
+    },
+    /// What a tab on a connected schema asks for (41.3).
+    Live(super::live::LiveEffect),
 }
 
 impl Component for ModelTab {
@@ -188,10 +197,12 @@ impl Component for ModelTab {
     type Effect = Effect;
 
     fn update(&mut self, msg: Msg<Action, Event>) -> Vec<Effect> {
-        let effects = match msg {
+        let moving = matches!(msg, Msg::Action(Action::Move { .. }));
+        let mut effects = match msg {
             Msg::Action(action) => self.act(action),
             Msg::Event(event) => self.on_event(event),
         };
+        effects.extend(self.live_settle(moving));
         self.sync_text();
         effects
     }
@@ -199,6 +210,9 @@ impl Component for ModelTab {
 
 impl ModelTab {
     fn act(&mut self, action: Action) -> Vec<Effect> {
+        if let Some(effects) = self.live_act(&action) {
+            return effects;
+        }
         match action {
             Action::ZoomBy { .. }
             | Action::ZoomTo { .. }
@@ -229,6 +243,15 @@ impl ModelTab {
             }
             Action::Paste(text) => self.paste(&text),
             Action::CopySql(dialect) => return vec![Effect::Clipboard(self.sql(dialect))],
+            Action::CopyDbml => {
+                let text = dbml::render_model(self.model());
+                return vec![Effect::Clipboard(text)];
+            }
+            Action::Export(kind) => return vec![Effect::Export(kind)],
+            Action::OpenImport => return vec![Effect::OpenImport],
+            Action::Import(model, conflict) => self.import(*model, conflict),
+            Action::OpenSync { creating } => return vec![Effect::OpenSync { creating }],
+            Action::FromDatabase(sync) => self.bring_from_database(*sync),
             other => self.edit_action(other),
         }
         Vec::new()
@@ -388,6 +411,17 @@ impl ModelTab {
                 });
             }
             Event::Changed { text, modified } => return self.changed_on_disk(&text, modified),
+            Event::Exported(result) => {
+                let (text, warning) = match result {
+                    Ok(text) => (text, false),
+                    Err(error) => (format!("Could not export: {error}"), true),
+                };
+                self.notice = Some(Notice {
+                    text,
+                    warning,
+                    reload: false,
+                });
+            }
         }
         Vec::new()
     }

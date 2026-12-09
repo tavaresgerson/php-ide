@@ -1,26 +1,31 @@
-//! Gate of Phase 26 (PLANO-3X) — schema diagrams through the window, on
-//! SQLite: generated from a schema, arranged, a box dragged, saved and
-//! reopened the same; detail and search; a foreign key created with Link
-//! Tables; PNG and SVG exports. Plus the review images in the three themes
-//! and the frame cost of a 500-table schema.
+//! Gate of Phases 26 and 41.3 (PLANO-3X) — a connected schema in the
+//! model editor (D39), through the window, on SQLite: Diagram… opens it
+//! laid out and saved in `.phpide/diagrams`; a box dragged is saved where
+//! it was dropped and reopened there; the detail is kept; what would
+//! change the tables is refused; a relationship drawn with the
+//! Relationship tool opens Modify Table… with the foreign key, which runs;
+//! PNG and SVG exports; a double click opens Modify Table…; Save as
+//! Model… gives an editable model with the same places. Plus the review
+//! images in the three themes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use eframe::egui;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 
 use crate::database::{DatabaseState, ExplorerAction, PasswordChange};
-use crate::modeler::diagram::state::DiagramTab;
+use crate::gate_modeler::{button, click_at, header_of, pointer, press, tab};
 use crate::toolwindows::ToolWindow;
 use crate::ui_tests::{harness, step_until};
 use crate::PhpIdeApp;
 use phpide_db::datasource::DataSource;
 use phpide_db::secrets::SessionOnly;
 use phpide_db::{DriverKind, QueryOptions};
+use phpide_schema::dbmodel::layout::ModelLayout;
 
 /// A small shop, with `orders.coupon_id` left without its foreign key for
-/// Link Tables to add.
+/// the Relationship tool to add.
 const SHOP: &[&str] = &[
     "CREATE TABLE customers (id INTEGER PRIMARY KEY, email VARCHAR(120) NOT NULL UNIQUE, name VARCHAR(80) NOT NULL, created_at TIMESTAMP)",
     "CREATE TABLE addresses (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), street VARCHAR(120), city VARCHAR(60), zip VARCHAR(12))",
@@ -44,7 +49,8 @@ fn shop(root: &Path) -> String {
 fn connect(h: &mut Harness<'static, PhpIdeApp>, root: &Path, url: &str) -> String {
     let app = h.state_mut();
     app.db = DatabaseState::with_secret_store(root, Box::<SessionOnly>::default());
-    app.tw.set_visible(ToolWindow::Database, true);
+    // Room for the canvas and the Inspector.
+    app.tw.set_visible(ToolWindow::Project, false);
     let mut source = DataSource::new("shop", DriverKind::Sqlite);
     source.apply_url(url, root).unwrap();
     let id = source.id.clone();
@@ -61,90 +67,32 @@ fn open_diagram(h: &mut Harness<'static, PhpIdeApp>, id: &str) {
         &ctx,
         ExplorerAction::Diagram(id.into(), "main".into()),
     );
-    step_until(h, "the diagram's tables", |h| {
-        tab(h).is_some_and(|tab| tab.tables.len() == SHOP.len())
+    step_until(h, "the schema's tables", |h| {
+        tab(h).is_some_and(|tab| tab.model().tables.len() == SHOP.len())
     });
     h.run_steps(4);
 }
 
-fn tab<'a>(h: &'a Harness<'static, PhpIdeApp>) -> Option<&'a DiagramTab> {
-    let tabs = &h.state().db.modeler;
-    tabs.active
-        .and_then(|index| tabs.tabs.get(index))
-        .and_then(|tab| tab.diagram())
-}
-
-fn button(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
-    let node = h
-        .get_all_by_label(label)
-        .rfind(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
-        .unwrap_or_else(|| panic!("no button {label}"));
-    node.click();
-    h.run_steps(4);
-}
-
-/// The screen point of a plane point, through the canvas's accessible node.
-fn screen(h: &Harness<'static, PhpIdeApp>, plane: phpide_schema::diagram::Point) -> egui::Pos2 {
-    let canvas = h
-        .get_by_label("Diagram of main diagram")
-        .accesskit_node()
-        .bounding_box()
-        .unwrap();
-    let tab = tab(h).unwrap();
-    egui::pos2(
-        canvas.x0 as f32 + (plane.x - tab.pan.x) * tab.zoom,
-        canvas.y0 as f32 + (plane.y - tab.pan.y) * tab.zoom,
-    )
-}
-
-/// The middle of a table's header on screen.
-fn header_of(h: &Harness<'static, PhpIdeApp>, table: &str) -> egui::Pos2 {
-    let rect = tab(h).unwrap().rect(table).unwrap();
-    screen(
-        h,
-        phpide_schema::diagram::Point::new(rect.center().x, rect.min.y + 14.0),
-    )
-}
-
-fn pointer(h: &mut Harness<'static, PhpIdeApp>, event: egui::Event) {
-    h.event(event);
-    h.run_steps(1);
-}
-
-fn press(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2, pressed: bool) {
-    pointer(
-        h,
-        egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        },
-    );
-}
-
-fn click_at(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2) {
-    pointer(h, egui::Event::PointerMoved(at));
-    press(h, at, true);
-    press(h, at, false);
-    h.run_steps(3);
-}
-
-fn drag(h: &mut Harness<'static, PhpIdeApp>, from: egui::Pos2, by: egui::Vec2) {
+fn drag(h: &mut Harness<'static, PhpIdeApp>, from: egui::Pos2, to: egui::Pos2) {
     pointer(h, egui::Event::PointerMoved(from));
     press(h, from, true);
     for step in 1..=10 {
-        pointer(
-            h,
-            egui::Event::PointerMoved(from + by * (step as f32 / 10.0)),
-        );
+        let at = from + (to - from) * (step as f32 / 10.0);
+        pointer(h, egui::Event::PointerMoved(at));
     }
-    press(h, from + by, false);
+    press(h, to, false);
     h.run_steps(3);
 }
 
-fn saved(path: &Path) -> phpide_schema::diagram::DiagramFile {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+fn menu(h: &mut Harness<'static, PhpIdeApp>, path: &[&str]) {
+    for label in path {
+        let node = h
+            .get_all_by_label(label)
+            .last()
+            .unwrap_or_else(|| panic!("no {label}"));
+        node.click();
+        h.run_steps(3);
+    }
 }
 
 #[test]
@@ -155,14 +103,15 @@ fn gate_db_diagram_sqlite() {
     let mut h = harness(&root, Vec::new());
     let id = connect(&mut h, &root, &url);
     open_diagram(&mut h, &id);
-    let path: PathBuf = tab(&h).unwrap().path.clone();
+    let live = tab(&h).unwrap().live.clone().expect("a connected schema");
     assert!(
-        path.starts_with(root.join(".phpide/diagrams")),
+        live.layout.starts_with(root.join(".phpide/diagrams")),
         "{}",
-        path.display()
+        live.layout.display()
     );
+    let saved = |path: &Path| ModelLayout::read(path);
     assert_eq!(
-        saved(&path).positions.len(),
+        saved(&live.layout).positions.len(),
         SHOP.len(),
         "the first layout is saved"
     );
@@ -173,78 +122,70 @@ fn gate_db_diagram_sqlite() {
         "controls without a name in the diagram: {unnamed:#?}"
     );
 
-    // Arrange, then move a box by hand: saved where it was dropped.
+    // Arrange, then move a box by hand: saved where it was dropped (on
+    // the grid).
     button(&mut h, "Arrange");
-    let before = tab(&h).unwrap().file.positions["coupons"];
+    let before = tab(&h).unwrap().layout.positions["coupons"];
     let zoom = tab(&h).unwrap().zoom;
     let from = header_of(&h, "coupons");
-    drag(&mut h, from, egui::vec2(60.0, 90.0));
-    let after = saved(&path).positions["coupons"];
+    drag(&mut h, from, from + egui::vec2(60.0, 90.0));
+    let after = saved(&live.layout).positions["coupons"];
+    assert_eq!(after, tab(&h).unwrap().layout.positions["coupons"]);
     assert!(
-        (after.x - before.x - 60.0 / zoom).abs() < 2.0
-            && (after.y - before.y - 90.0 / zoom).abs() < 2.0,
+        (after.x - before.x - 60.0 / zoom).abs() <= 12.0
+            && (after.y - before.y - 90.0 / zoom).abs() <= 12.0,
         "{before:?} → {after:?}"
     );
+    assert!(!tab(&h).unwrap().dirty, "nothing waits to be saved");
 
     // Closed and opened again: the same places.
     h.state_mut().db.modeler.close(0);
     h.run_steps(2);
     open_diagram(&mut h, &id);
-    assert_eq!(tab(&h).unwrap().file.positions["coupons"], after);
+    assert_eq!(tab(&h).unwrap().layout.positions["coupons"], after);
 
-    // Keys only, and the search.
+    // The detail is kept too.
     button(&mut h, "Keys Only");
     assert_eq!(
-        saved(&path).detail,
+        saved(&live.layout).detail,
         phpide_schema::diagram::Detail::KeysOnly
     );
-    h.get_by_label("Find a table").click();
-    h.run_steps(2);
-    for c in "pay".chars() {
-        h.event(egui::Event::Text(c.to_string()));
-    }
-    h.run_steps(3);
-    assert_eq!(tab(&h).unwrap().selected.as_deref(), Some("payments"));
     button(&mut h, "All Columns");
 
-    link_tables(&mut h, &id);
-    exports(&mut h, &path);
-
-    // Double click: Modify Table….
-    button(&mut h, "Dismiss");
-    assert!(tab(&h).unwrap().notice.is_none());
-    let at = header_of(&h, "customers");
-    // Far enough from the last click that egui does not count a triple.
-    h.run_steps(45);
-    pointer(&mut h, egui::Event::PointerMoved(at));
-    for _ in 0..2 {
-        press(&mut h, at, true);
-        press(&mut h, at, false);
-    }
-    h.run_steps(3);
-    assert!(
-        h.state()
-            .db
-            .table_dialog
-            .as_ref()
-            .is_some_and(|d| d.table.name == "customers"),
-        "double click opens Modify Table…"
-    );
-    button(&mut h, "Cancel");
+    read_only(&mut h);
+    relationship(&mut h);
+    exports(&mut h, &live.layout);
+    modify_on_double_click(&mut h);
+    save_as_model(&mut h, &root, &live.layout);
     h.state_mut().db.shutdown();
 }
 
-/// Link Tables: orders → coupons through the table dialog.
-fn link_tables(h: &mut Harness<'static, PhpIdeApp>, id: &str) {
+/// Delete is refused: the tables change through DDL only.
+fn read_only(h: &mut Harness<'static, PhpIdeApp>) {
+    let at = header_of(h, "payments");
+    click_at(h, at);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    let tab = tab(h).unwrap();
+    assert!(tab.model().table("payments").is_some());
+    assert!(
+        tab.notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("the database's own tables")),
+        "{:?}",
+        tab.notice
+    );
+    button(h, "Dismiss");
+}
+
+/// The Relationship tool from orders to coupons: Modify Table… of orders
+/// with the foreign key, executed.
+fn relationship(h: &mut Harness<'static, PhpIdeApp>) {
     button(h, "Fit to window");
-    button(h, "Link Tables");
-    assert!(h
-        .query_by_label_contains("Click the table that will hold the foreign key")
-        .is_some());
-    let orders = header_of(h, "orders");
-    click_at(h, orders);
-    let coupons = header_of(h, "coupons");
-    click_at(h, coupons);
+    h.key_press(egui::Key::R);
+    h.run_steps(2);
+    let (orders, coupons) = (header_of(h, "orders"), header_of(h, "coupons"));
+    drag(h, orders, coupons);
     let dialog = h
         .state()
         .db
@@ -265,37 +206,79 @@ fn link_tables(h: &mut Harness<'static, PhpIdeApp>, id: &str) {
     step_until(h, "the foreign key", |h| {
         h.state().db.table_dialog.is_none() && tab(h).is_some_and(|tab| tab.relations.len() == 9)
     });
-    let _ = id;
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
 }
 
-fn exports(h: &mut Harness<'static, PhpIdeApp>, path: &Path) {
-    for (item, extension) in [("PNG Image", "png"), ("SVG Drawing", "svg")] {
-        button(h, "Export");
-        h.get_all_by_label(item).last().unwrap().click();
-        h.run_steps(4);
-        let file = path.with_extension(extension);
+fn exports(h: &mut Harness<'static, PhpIdeApp>, layout: &Path) {
+    // Named after the layout file: `shop.main.png`.
+    let base = layout;
+    for (item, extension) in [("PNG Image", "png"), ("SVG Image", "svg")] {
+        menu(h, &["Export", item]);
+        let file = base.with_extension(extension);
         assert!(
             file.exists(),
             "{} was not written: {:?}",
             file.display(),
             tab(h).unwrap().notice
         );
-        assert!(tab(h)
-            .unwrap()
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.starts_with("Exported to")));
     }
-    let png = image::open(path.with_extension("png")).unwrap();
+    let png = image::open(base.with_extension("png")).unwrap();
     assert!(
         png.width() > 600 && png.height() > 300,
         "{}×{}",
         png.width(),
         png.height()
     );
-    let svg = std::fs::read_to_string(path.with_extension("svg")).unwrap();
-    assert_eq!(svg.matches("<polyline").count(), 9);
+    let svg = std::fs::read_to_string(base.with_extension("svg")).unwrap();
     assert!(svg.contains(">payments</text>"));
+    button(h, "Dismiss");
+}
+
+/// A double click on a table's header: Modify Table….
+fn modify_on_double_click(h: &mut Harness<'static, PhpIdeApp>) {
+    let at = header_of(h, "customers");
+    // Far enough from the last click that egui does not count a triple.
+    h.run_steps(45);
+    pointer(h, egui::Event::PointerMoved(at));
+    for _ in 0..2 {
+        press(h, at, true);
+        press(h, at, false);
+    }
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .db
+            .table_dialog
+            .as_ref()
+            .is_some_and(|d| d.table.name == "customers"),
+        "double click opens Modify Table…"
+    );
+    button(h, "Cancel");
+}
+
+/// Save as Model…: `database/main.dbml` with the same places, open as a
+/// model that edits like any other.
+fn save_as_model(h: &mut Harness<'static, PhpIdeApp>, root: &Path, layout: &Path) {
+    let places = ModelLayout::read(layout).positions;
+    button(h, "Save as Model…");
+    let path = root.join("database/main.dbml");
+    step_until(h, "the model's tab", |h| {
+        tab(h).is_some_and(|t| t.path == path)
+    });
+    let model = tab(h).unwrap();
+    assert!(model.live.is_none());
+    assert_eq!(model.model().tables.len(), SHOP.len());
+    assert_eq!(model.layout.positions, places);
+    assert!(model
+        .notice
+        .as_ref()
+        .is_some_and(|n| n.text == "main in shop saved as database/main.dbml"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("Table orders") && text.contains("Ref"),
+        "{text}"
+    );
 }
 
 /// Review images (`target/snapshots/modeler-diagram-*.png`):
@@ -328,129 +311,4 @@ fn diagram_screenshots() {
         image.write_png(&out.join(format!("modeler-diagram-{label}.png")));
     }
     h.state_mut().db.shutdown();
-}
-
-/// Frame cost of a 500-table schema (each with a key, a foreign key and
-/// four more columns), fitted and then panned and zoomed: the hard limit is
-/// the 16.6 ms frame budget, as for the data grid.
-///
-/// Run: `cargo test --release -p phpide-ui diagram_frame_cost -- --ignored --nocapture`
-#[test]
-#[ignore = "measurement; run in release"]
-fn diagram_frame_cost_with_500_tables() {
-    use crate::modeler::diagram::update::{Action, Canvas, Event};
-    use crate::modeler::mvu::{Component, Msg};
-    use std::time::{Duration, Instant};
-
-    let tables: Vec<phpide_schema::Table> = (0..500).map(big_table).collect();
-    let file = phpide_schema::diagram::DiagramFile::new("db", "big");
-    let mut tab = DiagramTab::new(
-        "db",
-        "big",
-        phpide_schema::Dialect::PostgreSql,
-        "big diagram".into(),
-        file,
-        PathBuf::from("/dev/null"),
-    );
-    let started = Instant::now();
-    tab.update(Msg::Event(Event::Tables {
-        tables,
-        revision: 1,
-    }));
-    eprintln!("layout of 500 tables: {:?}", started.elapsed());
-    tab.update(Msg::Action(Action::Fit(Canvas {
-        width: 1280.0,
-        height: 760.0,
-    })));
-    let ctx = egui::Context::default();
-    crate::design::install(&ctx, crate::design::Theme::default());
-    let mut time = 0.0;
-    let mut frame = |tab: &mut DiagramTab, events: Vec<egui::Event>| -> Duration {
-        time += 1.0 / 60.0;
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 800.0),
-            )),
-            time: Some(time),
-            events,
-            ..Default::default()
-        };
-        let t0 = Instant::now();
-        let mut actions = Vec::new();
-        let mut full = ctx.run_ui(raw, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                actions = crate::modeler::diagram::view::show(tab, ui)
-            });
-        });
-        for action in actions {
-            tab.update(Msg::Action(action));
-        }
-        let primitives = ctx.tessellate(std::mem::take(&mut full.shapes), full.pixels_per_point);
-        std::hint::black_box(primitives.len());
-        t0.elapsed()
-    };
-    for _ in 0..5 {
-        frame(
-            &mut tab,
-            vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))],
-        );
-    }
-    let report = |name: &str, mut samples: Vec<Duration>| {
-        samples.sort();
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let (median, worst) = (ms(samples[samples.len() / 2]), ms(*samples.last().unwrap()));
-        eprintln!("{name:<28} median {median:>6.3} ms   worst {worst:>6.3} ms");
-        assert!(
-            worst < 16.6,
-            "{name}: worst frame {worst:.2} ms over budget"
-        );
-    };
-    let wheel = |dx: f32| egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(dx, -40.0),
-        modifiers: egui::Modifiers::NONE,
-        phase: egui::TouchPhase::Move,
-    };
-    report(
-        "whole schema, panning",
-        (0..300)
-            .map(|n| frame(&mut tab, vec![wheel(if n % 2 == 0 { -30.0 } else { 0.0 })]))
-            .collect(),
-    );
-    tab.update(Msg::Action(Action::ZoomBy {
-        factor: 8.0,
-        anchor: phpide_schema::diagram::Point::new(640.0, 400.0),
-    }));
-    report(
-        "at 100%, panning",
-        (0..300)
-            .map(|_| frame(&mut tab, vec![wheel(-25.0)]))
-            .collect(),
-    );
-}
-
-fn big_table(n: usize) -> phpide_schema::Table {
-    use phpide_schema::{Column, ForeignKey, PrimaryKey, Table};
-    let mut table = Table::named(format!("table_{n:03}"));
-    table.columns.push(Column::new("id", "integer").not_null());
-    table.primary_key = Some(PrimaryKey {
-        name: None,
-        columns: vec!["id".into()],
-    });
-    if n > 0 {
-        table
-            .columns
-            .push(Column::new("parent_id", "integer").not_null());
-        table.foreign_keys.push(ForeignKey {
-            columns: vec!["parent_id".into()],
-            referenced_table: format!("table_{:03}", (n - 1) / 3),
-            referenced_columns: vec!["id".into()],
-            ..ForeignKey::default()
-        });
-    }
-    for column in ["name", "status", "created_at", "notes"] {
-        table.columns.push(Column::new(column, "text"));
-    }
-    table
 }

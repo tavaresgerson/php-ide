@@ -25,8 +25,38 @@ pub struct SvgStyle {
     pub foreign_key: String,
 }
 
+impl SvgStyle {
+    /// Dark text on white, for documents read outside the IDE.
+    pub fn light() -> Self {
+        let color = |hex: &str| hex.to_string();
+        SvgStyle {
+            background: color("#ffffff"),
+            card: color("#ffffff"),
+            header: color("#eef2f8"),
+            border: color("#c9d1dc"),
+            text: color("#1f2430"),
+            muted: color("#6b7280"),
+            line: color("#7a8699"),
+            primary_key: color("#c98a1a"),
+            foreign_key: color("#3b82c4"),
+        }
+    }
+}
+
 /// Margin around the drawing.
 const MARGIN: f32 = 32.0;
+
+/// A shape under the tables: a model's area, or a sticky note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Backdrop {
+    pub rect: Rect,
+    pub title: String,
+    /// A note's text (an area has none).
+    pub text: String,
+    /// `#rrggbb`, or the theme's line color.
+    pub color: Option<String>,
+    pub note: bool,
+}
 
 /// The whole diagram as an SVG document.
 pub fn export(
@@ -36,6 +66,17 @@ pub fn export(
     metrics: &Metrics,
     style: &SvgStyle,
 ) -> String {
+    export_with(tables, positions, (detail, metrics), style, &[])
+}
+
+/// The diagram with areas and notes under the tables.
+pub fn export_with(
+    tables: &[Table],
+    positions: &BTreeMap<String, Point>,
+    (detail, metrics): (Detail, &Metrics),
+    style: &SvgStyle,
+    backdrops: &[Backdrop],
+) -> String {
     let rects: BTreeMap<&str, Rect> = tables
         .iter()
         .filter_map(|table| {
@@ -44,7 +85,12 @@ pub fn export(
             Some((table.name.as_str(), Rect::from_size(*point, w, h)))
         })
         .collect();
-    let Some(bounds) = rects.values().copied().reduce(|a, b| a.union(&b)) else {
+    let Some(bounds) = rects
+        .values()
+        .copied()
+        .chain(backdrops.iter().map(|b| b.rect))
+        .reduce(|a, b| a.union(&b))
+    else {
         return empty(style);
     };
     let (width, height) = (
@@ -66,6 +112,9 @@ pub fn export(
         bounds.min.y - MARGIN,
         style.background
     );
+    for backdrop in backdrops {
+        draw_backdrop(&mut out, backdrop, style);
+    }
     lines(&mut out, tables, &rects, detail, metrics, style);
     for table in tables {
         if let Some(rect) = rects.get(table.name.as_str()) {
@@ -239,6 +288,47 @@ fn key_mark(out: &mut String, role: ColumnRole, at: Point, style: &SvgStyle) {
             );
         }
         ColumnRole::Plain => {}
+    }
+}
+
+fn draw_backdrop(out: &mut String, backdrop: &Backdrop, style: &SvgStyle) {
+    let r = &backdrop.rect;
+    let tone = backdrop.color.as_deref().unwrap_or(&style.line);
+    let (fill, opacity) = if backdrop.note {
+        (tone, 0.18)
+    } else {
+        (tone, 0.07)
+    };
+    let _ = writeln!(
+        out,
+        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"10\" fill=\"{fill}\" \
+         fill-opacity=\"{opacity}\" stroke=\"{tone}\" stroke-opacity=\"0.6\"/>",
+        r.min.x,
+        r.min.y,
+        r.width(),
+        r.height()
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12.5\" font-weight=\"600\" fill=\"{tone}\">{}</text>",
+        r.min.x + 12.0,
+        r.min.y + 20.0,
+        escape(&backdrop.title)
+    );
+    let first = if backdrop.title.is_empty() {
+        22.0
+    } else {
+        40.0
+    };
+    for (at, line) in backdrop.text.lines().take(12).enumerate() {
+        let _ = writeln!(
+            out,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" fill=\"{}\">{}</text>",
+            r.min.x + 12.0,
+            r.min.y + first + at as f32 * 16.0,
+            style.text,
+            escape(line)
+        );
     }
 }
 

@@ -111,7 +111,7 @@ fn choices(app: &mut PhpIdeApp, index: usize) -> Choices {
         .collect();
     let side_schemas = |spec: &SideSpec| match spec {
         SideSpec::Database { source, .. } => schemas_of(db, source),
-        SideSpec::File { .. } => Vec::new(),
+        SideSpec::File { .. } | SideSpec::Model { .. } => Vec::new(),
     };
     let tab = db.modeler.tabs.get(index);
     let (source_schemas, target_schemas) = match tab {
@@ -121,10 +121,23 @@ fn choices(app: &mut PhpIdeApp, index: usize) -> Choices {
         ),
         _ => (Vec::new(), Vec::new()),
     };
+    let models = app
+        .models
+        .files
+        .iter()
+        .map(|file| {
+            let shown = file
+                .path
+                .strip_prefix(&app.models.root)
+                .unwrap_or(&file.path);
+            (file.path.display().to_string(), shown.display().to_string())
+        })
+        .collect();
     Choices {
         sources,
         source_schemas,
         target_schemas,
+        models,
     }
 }
 
@@ -135,13 +148,18 @@ fn read_sides(app: &mut PhpIdeApp, index: usize) {
         return;
     };
     let target_dialect = tab.target_dialect;
+    let target_schema = match &tab.target.spec {
+        SideSpec::Database { schema, .. } => schema.clone(),
+        _ => String::new(),
+    };
+    let target = (target_dialect, target_schema.as_str());
     let wants = [
         (true, Want::of(&tab.source)),
         (false, Want::of(&tab.target)),
     ];
     let mut events = Vec::new();
     for (is_source, want) in wants {
-        if let Some((result, revision)) = side_tables(&mut app.db, &want, target_dialect) {
+        if let Some((result, revision)) = side_tables(&mut app.db, &want, target) {
             events.push(if is_source {
                 Event::SourceTables(result, revision)
             } else {
@@ -182,9 +200,15 @@ type Tables = Result<Vec<phpide_schema::Table>, String>;
 fn side_tables(
     db: &mut DatabaseState,
     side: &Want,
-    target_dialect: Dialect,
+    (target_dialect, target_schema): (Dialect, &str),
 ) -> Option<(Tables, Option<u64>)> {
     match &side.spec {
+        SideSpec::Model { path } => {
+            if path.is_empty() || side.has_tables || side.has_error {
+                return None;
+            }
+            Some((model_tables(path, target_dialect, target_schema), None))
+        }
         SideSpec::File { path } => {
             if path.trim().is_empty() || side.has_tables || side.has_error {
                 return None;
@@ -223,6 +247,23 @@ fn side_tables(
     }
 }
 
+/// A model's tables as the target's database would create them in its
+/// schema.
+fn model_tables(path: &str, dialect: Dialect, schema: &str) -> Tables {
+    use phpide_schema::dbmodel::forward::{plan, Placement};
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("Could not read the model: {e}"))?;
+    let doc =
+        phpide_schema::dbml::parse(&text).map_err(|e| format!("The model does not read at {e}"))?;
+    let placement = if schema.is_empty() {
+        Placement::OwnSchemas
+    } else {
+        Placement::Schema(schema)
+    };
+    let (planned, _) = plan(&doc.model, dialect, placement);
+    Ok(planned.into_iter().map(|p| p.table).collect())
+}
+
 fn run_effects(db: &mut DatabaseState, index: usize, effects: Vec<Effect>) {
     for effect in effects {
         match effect {
@@ -250,7 +291,7 @@ fn run_effects(db: &mut DatabaseState, index: usize, effects: Vec<Effect>) {
                         SideSpec::Database { source, schema } => {
                             reload.push((source.clone(), schema.clone()))
                         }
-                        SideSpec::File { .. } => {
+                        SideSpec::File { .. } | SideSpec::Model { .. } => {
                             side.tables = None;
                             side.error = None;
                         }

@@ -18,6 +18,11 @@ pub(crate) enum SideSpec {
     File {
         path: String,
     },
+    /// A model of the project, as the target's database would create it
+    /// (the source side only, 41.3).
+    Model {
+        path: String,
+    },
 }
 
 /// One side of the comparison.
@@ -132,7 +137,7 @@ impl CompareTab {
     pub(crate) fn target_place(&self) -> (String, String) {
         match &self.target.spec {
             SideSpec::Database { source, schema } => (source.clone(), schema.clone()),
-            SideSpec::File { .. } => (String::new(), String::new()),
+            SideSpec::File { .. } | SideSpec::Model { .. } => (String::new(), String::new()),
         }
     }
 

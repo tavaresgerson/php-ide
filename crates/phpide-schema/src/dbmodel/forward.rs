@@ -90,6 +90,16 @@ fn table_in(
         carry_identity(column, target, notes, &name);
     }
     table.checks.extend(checks);
+    if target != Dialect::Sqlite {
+        // Key columns are never NULL there; MySQL refuses one that says so
+        // (SQLite reports `INTEGER PRIMARY KEY` columns as nullable).
+        let keys = table.primary_key.as_ref().map(|k| k.columns.clone());
+        for column in &mut table.columns {
+            if keys.as_ref().is_some_and(|k| k.contains(&column.name)) {
+                column.nullable = false;
+            }
+        }
+    }
     if target == Dialect::Sqlite || target.is_mysql_family() {
         for key in &mut table.foreign_keys {
             key.referenced_schema = None;
@@ -131,12 +141,14 @@ fn enum_column(
 }
 
 /// What SQLite does differently: a lone INTEGER primary key is its rowid
-/// (it fills itself), and it keeps no comments.
+/// (it fills itself, and is never NULL though SQLite reports it as
+/// nullable, as it is written here), and it keeps no comments.
 fn sqlite_table(table: &mut Table, name: &str, notes: &mut Vec<String>) {
     if let Some(key) = table.primary_key.clone().filter(|k| k.columns.len() == 1) {
         if let Some(column) = table.column_mut(&key.columns[0]) {
             if column.data_type.eq_ignore_ascii_case("INTEGER") {
                 column.identity.get_or_insert(Identity::ByDefault);
+                column.nullable = true;
             }
         }
     }

@@ -1,17 +1,15 @@
-//! The modeler's tabs — schema diagrams (Phase 26), schema comparisons
-//! (Phase 27) and models (Phase 38) — shown in place of the editor, after
-//! the file, diff, data and request tabs in the strip.
+//! The modeler's tabs — schema comparisons (Phase 27), and models (Phase
+//! 38) or connected schemas (41.3) in the model editor — shown in place of
+//! the editor, after the file, diff, data and request tabs in the strip.
 
 use eframe::egui;
 use phpide_icons::IconId;
 
 use super::compare::state::CompareTab;
-use super::diagram::state::DiagramTab;
 use super::model_editor::state::ModelTab;
 use crate::design::components::Tab;
 
 pub(crate) enum ModelerTab {
-    Diagram(Box<DiagramTab>),
     Compare(Box<CompareTab>),
     Model(Box<ModelTab>),
 }
@@ -19,7 +17,6 @@ pub(crate) enum ModelerTab {
 impl ModelerTab {
     pub(crate) fn title(&self) -> &str {
         match self {
-            ModelerTab::Diagram(tab) => &tab.title,
             ModelerTab::Compare(tab) => &tab.title,
             ModelerTab::Model(tab) => &tab.title,
         }
@@ -27,8 +24,8 @@ impl ModelerTab {
 
     fn icon(&self) -> IconId {
         match self {
-            ModelerTab::Diagram(_) => IconId::Schema,
             ModelerTab::Compare(_) => IconId::Diff,
+            ModelerTab::Model(tab) if tab.live.is_some() => IconId::Schema,
             ModelerTab::Model(_) => IconId::Modeler,
         }
     }
@@ -36,20 +33,6 @@ impl ModelerTab {
     /// Unsaved changes (a model's).
     pub(crate) fn dirty(&self) -> bool {
         matches!(self, ModelerTab::Model(tab) if tab.dirty)
-    }
-
-    pub(crate) fn diagram(&self) -> Option<&DiagramTab> {
-        match self {
-            ModelerTab::Diagram(tab) => Some(tab),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn diagram_mut(&mut self) -> Option<&mut DiagramTab> {
-        match self {
-            ModelerTab::Diagram(tab) => Some(tab),
-            _ => None,
-        }
     }
 
     pub(crate) fn compare_mut(&mut self) -> Option<&mut CompareTab> {
@@ -82,6 +65,8 @@ pub(crate) struct ModelerTabs {
     /// File tab active when the modeler tab was shown: switching to another
     /// file tab hides it.
     shown_over: Option<Option<u64>>,
+    /// Create in Database… or Synchronize… of a model (41.1, 41.2).
+    pub(crate) sync: Option<super::model_editor::sync::SyncDialog>,
 }
 
 /// What the strip asks for.
@@ -91,14 +76,6 @@ pub(crate) enum StripAction {
 }
 
 impl ModelerTabs {
-    /// The diagram of `source` and `schema`, if open.
-    pub(crate) fn find_diagram(&self, source: &str, schema: &str) -> Option<usize> {
-        self.tabs.iter().position(|tab| {
-            tab.diagram()
-                .is_some_and(|d| d.source == source && d.schema == schema)
-        })
-    }
-
     /// The model of file `path`, if open.
     pub(crate) fn find_model(&self, path: &std::path::Path) -> Option<usize> {
         self.tabs

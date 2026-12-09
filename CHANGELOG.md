@@ -4,6 +4,68 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased]
 
+## [0.29.0] — the Modeler meets the database (2026-12-09)
+
+The modeler plan (PLANO-3X) is complete: a model now goes in and out
+(Phase 40) and meets the database it describes (Phase 41).
+
+### Added — import and export (Phase 40)
+
+- **Import…** on a model (toolbar, and the Modeler tool window): tables
+  from an SQL file or pasted SQL of any of the four databases, from a
+  DBML file, or from a data source's schema with the tables to bring
+  picked one by one. A table the model already has is imported under
+  another name, replaces the model's or is left as it is; the preview
+  names those tables first. What comes in is one undo step, laid out to
+  the right of the model's tables and selected.
+- **Export ▸** on a model and in the Modeler tool window: the model's
+  SQL for its own database or another (with the notes on what that
+  database lacks at the top of the file), Copy SQL and Copy as DBML; the
+  diagram as PNG (opaque or transparent) or SVG, areas and notes
+  included; the documentation as one HTML page with the diagram inside,
+  or as Markdown with the diagram beside it — tables with columns, keys,
+  references in both directions, indexes, enums and notes. Files go next
+  to the model, named after it.
+
+### Added — the model and the database (Phase 41)
+
+- **Database ▸ Create in Database…** writes the model into a schema of a
+  connected data source: the script is shown before it runs (D23), tables
+  the schema already has are left alone unless chosen.
+- **Database ▸ Synchronize with Database…** (as MySQL Workbench's
+  Synchronize Model): the model beside a schema, compared by the engine
+  of the schema comparison; for each table, update the database, update
+  the model or leave it, and for a table on both sides each change can
+  be left out. The database's side is one script, shown first (Open in
+  Console runs it elsewhere); the model's side is one undo step. A
+  read-only data source lets only the model change.
+- **Diagram…** on a schema now opens the schema in the model editor (one
+  editor, two sources, D39): the same canvas, Outline, Inspector, DBML
+  panel, Arrange, Align, detail and exports. The tables change only
+  through the table dialog, which runs DDL — New Table…, Modify Table…
+  (double click), a relationship drawn with the Relationship tool, Open
+  Data; the places are saved as they change in
+  `.phpide/diagrams/<source>.<schema>.json` (the diagrams' file of
+  Phase 26, still read). **Save as Model…** writes the schema and its
+  layout to `database/<schema>.dbml` and opens it as a model.
+- **Compare With…** takes a model of the project as its source, as the
+  target's database would create it.
+
+### Changed
+
+- The schema diagram tab of Phase 26 is replaced by the model editor on a
+  connected schema; Link Tables is the Relationship tool, the search is
+  the Outline's filter.
+
+### Fixed
+
+- The table dialog opened from a model or a diagram showed only while
+  the Database tool window was open; it now shows whatever is open.
+- SQLite's rowid keys are compared as SQLite reports them, so a model and
+  the SQLite schema created from it compare the same.
+- Primary key columns of a model imported from SQLite are `NOT NULL` when
+  written for the other databases (MySQL refused them).
+
 ## [0.28.0] — the Modeler (2026-12-09)
 
 The database modeler becomes a tool of its own, like the HTTP Client

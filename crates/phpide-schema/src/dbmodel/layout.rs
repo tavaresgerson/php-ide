@@ -45,8 +45,8 @@ pub struct ModelLayout {
 }
 
 /// Room the canvas draws around an area's tables (its padding and label).
-const AREA_MARGIN: f32 = 28.0;
-const AREA_LABEL: f32 = 30.0;
+pub(crate) const AREA_MARGIN: f32 = 28.0;
+pub(crate) const AREA_LABEL: f32 = 30.0;
 
 /// Each area's tables laid out together (so the areas do not overlap),
 /// the tables outside areas as one more cluster, and the clusters in

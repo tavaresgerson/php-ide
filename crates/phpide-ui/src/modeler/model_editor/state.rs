@@ -178,6 +178,8 @@ pub(crate) struct ModelTab {
     pub(crate) uid: u64,
     /// The DBML panel (39.1).
     pub(crate) text: super::text::TextState,
+    /// A connected schema instead of a file (41.3).
+    pub(crate) live: Option<super::live::Live>,
 }
 
 impl ModelTab {
@@ -212,6 +214,7 @@ impl ModelTab {
             revision: 0,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: Default::default(),
+            live: None,
         };
         if let Some(view) = tab.layout.view {
             tab.zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);

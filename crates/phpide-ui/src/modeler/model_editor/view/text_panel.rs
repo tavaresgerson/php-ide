@@ -141,6 +141,8 @@ pub(super) fn show(
     );
     let editor = editors.of(tab);
     editor.follow_model(tab);
+    // A connected schema changes through DDL only (41.3).
+    editor.buffer.readonly = tab.live.is_some();
     edit(editor, tab, ui, body, canvas, actions);
     if strip > 0.0 {
         let bottom = egui::Rect::from_min_max(egui::pos2(rect.min.x, body.max.y), rect.max);

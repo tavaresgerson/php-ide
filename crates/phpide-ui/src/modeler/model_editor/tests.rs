@@ -519,3 +519,69 @@ fn a_change_on_the_canvas_writes_the_text_with_the_smallest_change() {
     let line = text.lines().position(|l| l.starts_with("Table orders"));
     assert_eq!(tab.block_line(Item::Table(orders)), line);
 }
+
+#[test]
+fn imported_tables_come_in_as_one_step_and_a_taken_name_is_kept() {
+    use phpide_schema::dbmodel::merge::Conflict;
+    let mut tab = example();
+    let before = tab.model().tables.len();
+    let right = tab.bounds().unwrap().max.x;
+    let sql = "CREATE TABLE customers (id integer PRIMARY KEY, note text);
+CREATE TABLE invoices (id integer PRIMARY KEY, total numeric(10,2));";
+    let (incoming, _) = phpide_schema::dbmodel::import::from_sql(sql, Some(Dialect::PostgreSql));
+    act(&mut tab, Action::Import(Box::new(incoming), Conflict::Keep));
+    assert_eq!(tab.model().tables.len(), before + 1);
+    let customers = &tab.model().table("customers").unwrap().table;
+    assert!(
+        customers.column("note").is_none(),
+        "the model's table is kept"
+    );
+    assert!(tab.layout.positions["invoices"].x > right);
+    assert_eq!(tab.selection, [Item::Table(id_of(&tab, "invoices"))].into());
+    assert!(tab
+        .notice
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("1 table imported"));
+    act(&mut tab, Action::Undo);
+    assert_eq!(tab.model().tables.len(), before);
+}
+
+#[test]
+fn synchronize_brings_the_database_into_the_model_as_one_step() {
+    use phpide_schema::dbmodel::sync::{compare_model, default_choice};
+    let mut tab = example();
+    let opened = act(&mut tab, Action::OpenSync { creating: false });
+    assert_eq!(opened, vec![Effect::OpenSync { creating: false }]);
+    let mut database: Vec<phpide_schema::Table> = Vec::new();
+    let mut logs = phpide_schema::Table::named("logs");
+    logs.columns
+        .push(phpide_schema::Column::new("line", "text"));
+    database.push(logs);
+    let (tables, _) = compare_model(tab.model(), Dialect::PostgreSql, "public", &database);
+    let mut choices: Vec<_> = tables.iter().map(|t| default_choice(t, false)).collect();
+    // Only `logs` comes in; the model's tables stay as they are.
+    for (table, choice) in tables.iter().zip(choices.iter_mut()) {
+        if table.name() != "logs" {
+            choice.direction = phpide_schema::dbmodel::sync::Direction::Ignore;
+        }
+    }
+    let before = tab.model().tables.len();
+    let right = tab.bounds().unwrap().max.x;
+    let sync = super::clipboard::FromDatabase {
+        schema: "public".into(),
+        tables,
+        choices,
+    };
+    act(&mut tab, Action::FromDatabase(Box::new(sync)));
+    assert_eq!(tab.model().tables.len(), before + 1);
+    assert!(tab.layout.positions["logs"].x > right);
+    assert_eq!(
+        tab.notice.as_ref().unwrap().text,
+        "1 table updated from public"
+    );
+    assert!(tab.dirty);
+    act(&mut tab, Action::Undo);
+    assert!(tab.model().table("logs").is_none());
+}

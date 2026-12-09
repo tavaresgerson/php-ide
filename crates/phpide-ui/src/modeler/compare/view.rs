@@ -1,4 +1,5 @@
-//! View of a schema comparison: the two sides on top; the differences to
+//! View of a schema comparison: the two sides on top (the source may be a
+//! DDL file or a model of the project); the differences to
 //! pick on the left; the selected table's DDL side by side and the
 //! migration script (editable) on the right. Draws and returns actions.
 
@@ -7,9 +8,9 @@ use phpide_icons::IconId;
 use phpide_schema::compare::Status;
 use phpide_schema::Dialect;
 
-use super::state::{CompareTab, Phase, SideSpec};
+use super::state::{CompareTab, Phase};
 use super::update::Action;
-use crate::design::components::{Button, ButtonKind, Select, TextInput};
+use crate::design::components::{Button, ButtonKind};
 use crate::design::tokens::space;
 
 /// What the side pickers offer (read by the service from the explorer).
@@ -19,6 +20,8 @@ pub(crate) struct Choices {
     /// Schemas of the side's data source, once listed.
     pub(crate) source_schemas: Vec<String>,
     pub(crate) target_schemas: Vec<String>,
+    /// The project's models: path and the name shown.
+    pub(crate) models: Vec<(String, String)>,
 }
 
 /// Two rows: the source, then the target and Compare.
@@ -94,12 +97,12 @@ fn sides(tab: &CompareTab, choices: &Choices, ui: &mut egui::Ui, actions: &mut V
     ui.spacing_mut().item_spacing = egui::vec2(space::S3, space::S3);
     ui.horizontal(|ui| {
         label(ui, "Source");
-        source_picker(tab, choices, ui, actions);
+        super::pickers::source_picker(tab, choices, ui, actions);
         side_state(&tab.source, ui);
     });
     ui.horizontal(|ui| {
         label(ui, "Target");
-        target_picker(tab, choices, ui, actions);
+        super::pickers::target_picker(tab, choices, ui, actions);
         side_state(&tab.target, ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if Button::primary("Compare")
@@ -122,160 +125,6 @@ fn side_state(side: &super::state::Side, ui: &mut egui::Ui) {
     } else if side.tables.is_none() {
         ui.label(egui::RichText::new("Reading…").color(p.text_muted));
     }
-}
-
-fn source_picker(
-    tab: &CompareTab,
-    choices: &Choices,
-    ui: &mut egui::Ui,
-    actions: &mut Vec<Action>,
-) {
-    let mut names: Vec<&str> = choices
-        .sources
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect();
-    names.push("A DDL file");
-    let (current, schema) = match &tab.source.spec {
-        SideSpec::Database { source, schema } => (
-            choices.sources.iter().position(|(id, ..)| id == source),
-            Some(schema),
-        ),
-        SideSpec::File { .. } => (Some(choices.sources.len()), None),
-    };
-    let mut picked = current.unwrap_or(0);
-    ui.horizontal(|ui| {
-        Select::new("compare-source", &mut picked, &names)
-            .width(170.0)
-            .show(ui)
-    });
-    if Some(picked) != current {
-        actions.push(match choices.sources.get(picked) {
-            Some((id, name, _)) => {
-                let spec = SideSpec::Database {
-                    source: id.clone(),
-                    schema: String::new(),
-                };
-                Action::SetSource(spec, name.clone())
-            }
-            None => Action::SetSource(
-                SideSpec::File {
-                    path: String::new(),
-                },
-                "the DDL file".into(),
-            ),
-        });
-        return;
-    }
-    match (&tab.source.spec, schema) {
-        (SideSpec::Database { source, .. }, Some(schema)) => {
-            if let Some(chosen) =
-                schema_picker(ui, "compare-source-schema", schema, &choices.source_schemas)
-            {
-                let name = choices
-                    .sources
-                    .iter()
-                    .find(|(id, ..)| id == source)
-                    .map(|(_, n, _)| n.clone())
-                    .unwrap_or_default();
-                let spec = SideSpec::Database {
-                    source: source.clone(),
-                    schema: chosen.clone(),
-                };
-                actions.push(Action::SetSource(spec, format!("{chosen} in {name}")));
-            }
-        }
-        (SideSpec::File { path }, _) => {
-            let mut text = path.clone();
-            let field = TextInput::new(&mut text)
-                .hint("Path of a .sql file")
-                .label("DDL file")
-                .width(240.0)
-                .show(ui);
-            let load = Button::new("Load")
-                .kind(ButtonKind::Secondary)
-                .show(ui)
-                .clicked()
-                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if text != *path || load {
-                let label = std::path::Path::new(&text)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                actions.push(Action::SetSource(SideSpec::File { path: text }, label));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn target_picker(
-    tab: &CompareTab,
-    choices: &Choices,
-    ui: &mut egui::Ui,
-    actions: &mut Vec<Action>,
-) {
-    let names: Vec<&str> = choices
-        .sources
-        .iter()
-        .map(|(_, name, _)| name.as_str())
-        .collect();
-    let SideSpec::Database { source, schema } = &tab.target.spec else {
-        return;
-    };
-    let current = choices.sources.iter().position(|(id, ..)| id == source);
-    let mut picked = current.unwrap_or(0);
-    ui.horizontal(|ui| {
-        Select::new("compare-target", &mut picked, &names)
-            .width(170.0)
-            .show(ui)
-    });
-    if Some(picked) != current {
-        if let Some((id, name, dialect)) = choices.sources.get(picked) {
-            let spec = SideSpec::Database {
-                source: id.clone(),
-                schema: String::new(),
-            };
-            actions.push(Action::SetTarget(spec, name.clone(), *dialect));
-        }
-        return;
-    }
-    if let Some(chosen) =
-        schema_picker(ui, "compare-target-schema", schema, &choices.target_schemas)
-    {
-        if let Some((_, name, dialect)) = choices.sources.iter().find(|(id, ..)| id == source) {
-            let spec = SideSpec::Database {
-                source: source.clone(),
-                schema: chosen.clone(),
-            };
-            actions.push(Action::SetTarget(
-                spec,
-                format!("{chosen} in {name}"),
-                *dialect,
-            ));
-        }
-    }
-}
-
-/// A schema select; the schema picked when it changed.
-fn schema_picker(ui: &mut egui::Ui, id: &str, current: &str, schemas: &[String]) -> Option<String> {
-    let mut names: Vec<&str> = schemas.iter().map(String::as_str).collect();
-    if names.is_empty() || !names.contains(&current) {
-        names.insert(
-            0,
-            if current.is_empty() {
-                "(schema)"
-            } else {
-                current
-            },
-        );
-    }
-    let at = names.iter().position(|name| *name == current).unwrap_or(0);
-    let mut picked = at;
-    ui.horizontal(|ui| Select::new(id, &mut picked, &names).width(140.0).show(ui));
-    (picked != at)
-        .then(|| names[picked].to_string())
-        .filter(|name| name != "(schema)")
 }
 
 fn differences(tab: &CompareTab, ui: &mut egui::Ui, actions: &mut Vec<Action>) {

@@ -8,10 +8,14 @@
 //! element has an id that survives renames, so the file is rewritten in
 //! place (`dbml::write`) and the UI can follow an element across edits.
 
+pub mod docs;
 pub mod forward;
 pub mod import;
 pub mod layout;
+pub mod merge;
 mod ops;
+pub mod picture;
+pub mod sync;
 pub mod types;
 
 use std::collections::{BTreeMap, BTreeSet};

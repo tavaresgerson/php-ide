@@ -134,9 +134,15 @@ jobs:
       - name: Table editor (modeler, Phase 25 gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked gate_db_table_editor -- --nocapture 2>&1 | tee -a db.log
-      - name: Schema diagrams (modeler, Phase 26 gate)
+      - name: Schema diagrams in the model editor (modeler, Phases 26 and 41.3 gate)
         shell: bash
         run: cargo test -p phpide-ui --locked gate_db_diagram -- --nocapture 2>&1 | tee -a db.log
+      - name: Model import and export (modeler, Phase 40 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_modeler_io -- --nocapture 2>&1 | tee -a db.log
+      - name: Model and database synchronized (modeler, Phase 41 gate) against the servers
+        shell: bash
+        run: cargo test -p phpide-ui --locked gate_modeler_sync -- --nocapture 2>&1 | tee -a db.log
       - name: Schema comparison and migration (modeler, Phase 27 gate) against the servers
         shell: bash
         run: cargo test -p phpide-ui --locked gate_db_modeling -- --nocapture 2>&1 | tee -a db.log

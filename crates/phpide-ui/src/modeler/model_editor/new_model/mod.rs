@@ -1,16 +1,20 @@
-//! New Model… (38.2): a name, a folder, the database, and where to start —
-//! nothing, an SQL file or pasted SQL (a dump of any of the four
-//! databases; the dialect comes from the text), a schema the Database tool
-//! window has read, or an example. Creates `<folder>/<name>.dbml` with its
-//! layout and opens it.
+//! New Model… (38.2) and Import… (40.1), one dialog: where the tables come
+//! from — nothing, an SQL file or pasted SQL (a dump of any of the four
+//! databases; the dialect comes from the text), another tool's DBML, a
+//! schema the Database tool window has read (choosing its tables), or an
+//! example. New Model… creates `<folder>/<name>.dbml` with its layout and
+//! opens it; Import… brings the tables into the open model, a table it
+//! already has replaced, kept or renamed.
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use phpide_icons::IconId;
 use phpide_schema::dbml::{self, Document};
-use phpide_schema::dbmodel::import::{from_sql, from_tables, ImportReport};
+use phpide_schema::dbmodel::import::{from_sql, from_tables};
 use phpide_schema::dbmodel::layout::{layout_path, ModelLayout};
+use phpide_schema::dbmodel::merge::Conflict;
 use phpide_schema::dbmodel::{Model, Project};
 use phpide_schema::Dialect;
 
@@ -18,22 +22,27 @@ use crate::design::components::{Button, Dialog};
 use crate::PhpIdeApp;
 
 mod fields;
+mod preview;
 
-/// Where a new model starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use preview::{cached_preview, describe};
+
+/// Where the tables come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Start {
     Empty,
     SqlFile,
     SqlText,
+    DbmlFile,
     Database,
     Example,
 }
 
 impl Start {
-    const ALL: [Start; 5] = [
+    const ALL: [Start; 6] = [
         Start::Empty,
         Start::SqlFile,
         Start::SqlText,
+        Start::DbmlFile,
         Start::Database,
         Start::Example,
     ];
@@ -43,6 +52,7 @@ impl Start {
             Start::Empty => "Empty model",
             Start::SqlFile => "SQL file",
             Start::SqlText => "Pasted SQL",
+            Start::DbmlFile => "DBML file",
             Start::Database => "Database schema",
             Start::Example => "Example",
         }
@@ -53,6 +63,7 @@ impl Start {
             Start::Empty => "Draw the tables yourself.",
             Start::SqlFile => "A dump or schema file of PostgreSQL, MySQL, MariaDB or SQLite.",
             Start::SqlText => "CREATE TABLE statements copied from anywhere.",
+            Start::DbmlFile => "A model of dbdiagram.io, ChartDB or another DBML tool.",
             Start::Database => "A schema the Database tool window has already read.",
             Start::Example => "A small shop: customers, orders and products.",
         }
@@ -63,6 +74,7 @@ impl Start {
             Start::Empty => IconId::FileNew,
             Start::SqlFile => IconId::FileSql,
             Start::SqlText => IconId::Paste,
+            Start::DbmlFile => IconId::FileCode,
             Start::Database => IconId::DatabaseImport,
             Start::Example => IconId::Example,
         }
@@ -77,12 +89,22 @@ pub(crate) struct NewModel {
     /// Into [`dialects`]; for SQL, 0 detects it from the text.
     pub(crate) dialect: usize,
     pub(crate) start: Start,
+    /// The SQL or DBML file.
     pub(crate) sql_path: String,
     pub(crate) sql_text: String,
     /// The file read last, and its text.
     loaded: Option<(String, Result<String, String>)>,
     /// Into the schemas the explorer has read.
     pub(crate) schema: usize,
+    /// The tables of that schema, and whether each comes along.
+    pub(crate) tables: Vec<(String, bool)>,
+    tables_of: Option<usize>,
+    /// Import…: the model the tables go into.
+    pub(crate) into: Option<PathBuf>,
+    /// Into [`Conflict::ALL`].
+    pub(crate) conflict: usize,
+    /// The preview of the inputs last seen.
+    preview: Option<(u64, Result<String, String>)>,
     pub(crate) error: Option<String>,
 }
 
@@ -107,14 +129,35 @@ impl NewModel {
             sql_text: String::new(),
             loaded: None,
             schema: 0,
+            tables: Vec::new(),
+            tables_of: None,
+            into: None,
+            conflict: 0,
+            preview: None,
             error: None,
         }
     }
 
-    fn sql(&mut self) -> Option<Result<String, String>> {
+    /// Import… into the model at `path`: SQL is read as its database.
+    pub(crate) fn import(root: &Path, path: PathBuf, dialect: Dialect) -> Self {
+        let mut dialog = NewModel::new(root, Start::SqlFile);
+        dialog.into = Some(path);
+        dialog.dialect = 1 + Dialect::ALL.iter().position(|d| *d == dialect).unwrap_or(0);
+        dialog
+    }
+
+    /// The starts the dialog offers.
+    fn starts(&self) -> Vec<Start> {
+        Start::ALL
+            .into_iter()
+            .filter(|s| self.into.is_none() || !matches!(s, Start::Empty | Start::Example))
+            .collect()
+    }
+
+    fn text(&mut self) -> Option<Result<String, String>> {
         match self.start {
             Start::SqlText => Some(Ok(self.sql_text.clone())),
-            Start::SqlFile => {
+            Start::SqlFile | Start::DbmlFile => {
                 let path = self.sql_path.trim().to_string();
                 if path.is_empty() {
                     return None;
@@ -139,6 +182,29 @@ impl NewModel {
             (false, at) => Dialect::ALL.get(at).copied(),
         }
     }
+
+    fn conflict(&self) -> Conflict {
+        Conflict::ALL
+            .get(self.conflict)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// What the preview depends on.
+    fn inputs(&self) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        let picked: Vec<bool> = self.tables.iter().map(|(_, on)| *on).collect();
+        (
+            self.start,
+            &self.sql_path,
+            &self.sql_text,
+            self.dialect,
+            self.schema,
+        )
+            .hash(&mut hasher);
+        (picked, &self.name, &self.folder, self.conflict).hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// The schemas the explorer has read: (source id, source name, schema).
@@ -154,19 +220,47 @@ fn schemas(app: &PhpIdeApp) -> Vec<(String, String, String)> {
     found
 }
 
+/// The base tables of the chosen schema, all chosen, when it changed.
+fn list_tables(dialog: &mut NewModel, app: &PhpIdeApp, schemas: &[(String, String, String)]) {
+    if dialog.start != Start::Database || dialog.tables_of == Some(dialog.schema) {
+        return;
+    }
+    dialog.tables_of = Some(dialog.schema);
+    dialog.tables = schemas
+        .get(dialog.schema)
+        .and_then(|(id, _, schema)| app.db.catalogs.get(id)?.schemas.get(schema))
+        .map(|read| {
+            read.tables
+                .iter()
+                .filter(|t| t.kind == phpide_db::introspect::TableKind::Table)
+                .map(|t| (t.name.clone(), true))
+                .collect()
+        })
+        .unwrap_or_default();
+}
+
 pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     let Some(mut dialog) = app.models.new_model.take() else {
         return;
     };
     let schemas = schemas(app);
-    let preview = preview(&mut dialog, app, &schemas);
-    let mut create = false;
-    let mut cancel = false;
-    let response = Dialog::new("model-new", "New Model").width(600.0).show(
+    list_tables(&mut dialog, app, &schemas);
+    let preview = cached_preview(&mut dialog, app, &schemas);
+    let (mut done, mut cancel) = (false, false);
+    let importing = dialog.into.is_some();
+    let title = match &dialog.into {
+        Some(path) => format!(
+            "Import into {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        None => "New Model".to_string(),
+    };
+    let response = Dialog::new("model-new", &title).width(600.0).show(
         ctx,
         |ui| fields::body(&mut dialog, ui, &schemas, &preview),
         |ui| {
-            create = Button::primary("Create")
+            let label = if importing { "Import" } else { "Create" };
+            done = Button::primary(label)
                 .enabled(preview.is_ok())
                 .show(ui)
                 .clicked();
@@ -176,75 +270,35 @@ pub(crate) fn show(app: &mut PhpIdeApp, ctx: &egui::Context) {
     if response.dismissed || cancel {
         return;
     }
-    if create {
-        match create_model(app, &mut dialog, &schemas) {
-            Ok(path) => {
-                app.models.rescan();
-                super::service::open(app, &path);
-                return;
-            }
+    if done {
+        match finish(app, &mut dialog, &schemas) {
+            Ok(()) => return,
             Err(error) => dialog.error = Some(error),
         }
     }
     app.models.new_model = Some(dialog);
 }
 
-/// What the model will hold, or what keeps it from being created.
-fn preview(
+/// Creates the model, or brings the tables into the open one.
+fn finish(
+    app: &mut PhpIdeApp,
     dialog: &mut NewModel,
-    app: &PhpIdeApp,
     schemas: &[(String, String, String)],
-) -> Result<String, String> {
-    let name = dialog.name.trim().trim_end_matches(".dbml");
-    if name.is_empty() || name.contains(['/', '\\']) {
-        return Err("The model needs a name.".into());
-    }
-    if target(app, dialog).exists() {
-        return Err(format!("{name}.dbml already exists in that folder."));
-    }
-    match dialog.start {
-        Start::SqlFile | Start::SqlText => {
-            let Some(text) = dialog.sql() else {
-                return Err(String::new());
-            };
-            let text = text.map_err(|e| format!("The file does not read: {e}"))?;
-            let (_, report) = from_sql(&text, dialog.chosen());
-            describe(&report)
+) -> Result<(), String> {
+    match dialog.into.clone() {
+        Some(path) => {
+            let model = incoming(app, dialog, schemas)?;
+            if !super::service::import_into(app, &path, model, dialog.conflict()) {
+                return Err("The model is not open any more.".into());
+            }
         }
-        Start::Database => match schemas.get(dialog.schema) {
-            Some(_) => Ok(String::new()),
-            None => Err(String::new()),
-        },
-        Start::Empty | Start::Example => Ok(String::new()),
-    }
-}
-
-fn describe(report: &ImportReport) -> Result<String, String> {
-    if report.tables == 0 {
-        return Err("No CREATE TABLE found in the SQL.".into());
-    }
-    let mut text = format!(
-        "{}{}: {} {}",
-        report.dialect.label(),
-        if report.detected { " (detected)" } else { "" },
-        report.tables,
-        if report.tables == 1 {
-            "table"
-        } else {
-            "tables"
+        None => {
+            let path = create_model(app, dialog, schemas)?;
+            app.models.rescan();
+            super::service::open(app, &path);
         }
-    );
-    if report.enums > 0 {
-        text.push_str(&format!(", {} enums", report.enums));
     }
-    text.push('.');
-    if report.skipped > 0 {
-        text.push_str(&format!(
-            " {} other statements (views, data, settings) are left out.",
-            report.skipped
-        ));
-    }
-    Ok(text)
+    Ok(())
 }
 
 fn target(app: &PhpIdeApp, dialog: &NewModel) -> PathBuf {
@@ -253,6 +307,53 @@ fn target(app: &PhpIdeApp, dialog: &NewModel) -> PathBuf {
         .root
         .join(dialog.folder.trim())
         .join(format!("{name}.dbml"))
+}
+
+/// The tables the chosen source holds.
+fn incoming(
+    app: &PhpIdeApp,
+    dialog: &mut NewModel,
+    schemas: &[(String, String, String)],
+) -> Result<Model, String> {
+    let read_text = |dialog: &mut NewModel| -> Result<String, String> {
+        let text = dialog.text().ok_or(String::new())?;
+        text.map_err(|e| format!("The file does not read: {e}"))
+    };
+    match dialog.start {
+        Start::Empty | Start::Example => Err(String::new()),
+        Start::SqlFile | Start::SqlText => {
+            let (model, report) = from_sql(&read_text(dialog)?, dialog.chosen());
+            describe(&report)?;
+            Ok(model)
+        }
+        Start::DbmlFile => dbml::parse(&read_text(dialog)?)
+            .map(|doc| doc.model)
+            .map_err(|e| format!("The DBML does not read at {e}")),
+        Start::Database => {
+            let (id, _, schema) = schemas.get(dialog.schema).ok_or(String::new())?;
+            let dialect = crate::modeler::service::dialect(&app.db, id)?;
+            let read = app
+                .db
+                .catalogs
+                .get(id)
+                .and_then(|c| c.schemas.get(schema))
+                .ok_or("The schema is not read yet")?;
+            let picked: Vec<&String> = dialog
+                .tables
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(name, _)| name)
+                .collect();
+            if picked.is_empty() {
+                return Err("Choose at least one table.".into());
+            }
+            let tables = phpide_schema::catalog::tables_from_schema(dialect, read)
+                .into_iter()
+                .filter(|t| picked.contains(&&t.name))
+                .collect();
+            Ok(from_tables(dialect, tables))
+        }
+    }
 }
 
 fn create_model(
@@ -265,27 +366,10 @@ fn create_model(
     let dialect = dialog.chosen();
     let mut model = match dialog.start {
         Start::Empty => Model::named(&name, dialect.unwrap_or_default()),
-        Start::SqlFile | Start::SqlText => {
-            let text = dialog.sql().ok_or("No SQL")??;
-            from_sql(&text, dialect).0
-        }
-        Start::Database => {
-            let (id, _, schema) = schemas.get(dialog.schema).ok_or("No schema")?;
-            let dialect = crate::modeler::service::dialect(&app.db, id)?;
-            let read = app
-                .db
-                .catalogs
-                .get(id)
-                .and_then(|c| c.schemas.get(schema))
-                .ok_or("The schema is not read yet")?;
-            from_tables(
-                dialect,
-                phpide_schema::catalog::tables_from_schema(dialect, read),
-            )
-        }
         Start::Example => dbml::parse(EXAMPLE).map_err(|e| e.to_string())?.model,
+        _ => incoming(app, dialog, schemas)?,
     };
-    if dialog.start != Start::Example {
+    if matches!(dialog.start, Start::SqlFile | Start::SqlText) {
         if let Some(chosen) = dialect {
             model.dialect = chosen;
         }
@@ -295,7 +379,7 @@ fn create_model(
     Ok(path)
 }
 
-fn name_project(model: &mut Model, name: &str) {
+pub(crate) fn name_project(model: &mut Model, name: &str) {
     match &mut model.project {
         Some(project) => project.name = name.to_string(),
         None => {

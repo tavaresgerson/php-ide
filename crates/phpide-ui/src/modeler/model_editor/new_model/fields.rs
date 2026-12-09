@@ -4,6 +4,8 @@
 use eframe::egui;
 use phpide_schema::Dialect;
 
+use phpide_schema::dbmodel::merge::Conflict;
+
 use super::{NewModel, Start};
 use crate::design::components::{Select, TextInput};
 use crate::design::tokens::space;
@@ -16,6 +18,40 @@ pub(super) fn body(
 ) {
     let p = crate::design::current(ui.ctx()).palette;
     ui.spacing_mut().item_spacing.y = space::S4;
+    if dialog.into.is_none() {
+        name_rows(dialog, ui);
+    }
+    ui.add_space(space::S2);
+    let caption = if dialog.into.is_some() {
+        "Import from"
+    } else {
+        "Start from"
+    };
+    ui.label(egui::RichText::new(caption).color(p.text_secondary));
+    for start in dialog.starts() {
+        start_row(dialog, ui, start);
+    }
+    ui.add_space(space::S2);
+    source_field(dialog, ui, schemas);
+    dialect_row(dialog, ui);
+    if dialog.into.is_some() {
+        conflict_rows(dialog, ui);
+    }
+    match preview {
+        Ok(text) if !text.is_empty() => {
+            ui.label(egui::RichText::new(text).color(p.text_secondary));
+        }
+        Err(text) if !text.is_empty() => {
+            ui.label(egui::RichText::new(text).color(p.warning));
+        }
+        _ => {}
+    }
+    if let Some(error) = &dialog.error {
+        ui.label(egui::RichText::new(error).color(p.error));
+    }
+}
+
+fn name_rows(dialog: &mut NewModel, ui: &mut egui::Ui) {
     row(ui, "Name", |ui| {
         TextInput::new(&mut dialog.name)
             .id_salt("new-model-name")
@@ -31,36 +67,34 @@ pub(super) fn body(
             .width(ui.available_width())
             .show(ui);
     });
-    ui.add_space(space::S2);
-    ui.label(egui::RichText::new("Start from").color(p.text_secondary));
-    for start in Start::ALL {
-        start_row(dialog, ui, start);
-    }
-    ui.add_space(space::S2);
-    source_field(dialog, ui, schemas);
-    dialect_row(dialog, ui);
-    match preview {
-        Ok(text) if !text.is_empty() => {
-            ui.label(egui::RichText::new(text).color(p.text_secondary));
+}
+
+/// What happens to a table the model already has.
+fn conflict_rows(dialog: &mut NewModel, ui: &mut egui::Ui) {
+    let p = crate::design::current(ui.ctx()).palette;
+    ui.label(egui::RichText::new("A table already in the model").color(p.text_secondary));
+    ui.horizontal_wrapped(|ui| {
+        for (at, conflict) in Conflict::ALL.iter().enumerate() {
+            if ui.radio(dialog.conflict == at, conflict.label()).clicked() {
+                dialog.conflict = at;
+            }
         }
-        Err(text) if !text.is_empty() => {
-            ui.label(egui::RichText::new(text).color(p.warning));
-        }
-        _ => {}
-    }
-    if let Some(error) = &dialog.error {
-        ui.label(egui::RichText::new(error).color(p.error));
-    }
+    });
 }
 
 /// The field of the chosen start: a file, pasted SQL or a schema.
 fn source_field(dialog: &mut NewModel, ui: &mut egui::Ui, schemas: &[(String, String, String)]) {
     match dialog.start {
-        Start::SqlFile => row(ui, "File", |ui| {
+        Start::SqlFile | Start::DbmlFile => row(ui, "File", |ui| {
+            let (label, hint) = if dialog.start == Start::SqlFile {
+                ("Path of the SQL file", "/path/to/schema.sql")
+            } else {
+                ("Path of the DBML file", "/path/to/model.dbml")
+            };
             TextInput::new(&mut dialog.sql_path)
                 .id_salt("new-model-sql-path")
-                .label("Path of the SQL file")
-                .hint("/path/to/schema.sql")
+                .label(label)
+                .hint(hint)
                 .width(ui.available_width())
                 .show(ui);
         }),
@@ -144,7 +178,7 @@ fn start_row(dialog: &mut NewModel, ui: &mut egui::Ui, start: Start) {
 }
 
 fn dialect_row(dialog: &mut NewModel, ui: &mut egui::Ui) {
-    if dialog.start == Start::Database {
+    if matches!(dialog.start, Start::Database | Start::DbmlFile) {
         return;
     }
     let sql = matches!(dialog.start, Start::SqlFile | Start::SqlText);
@@ -182,4 +216,31 @@ fn database_row(dialog: &mut NewModel, ui: &mut egui::Ui, schemas: &[(String, St
             .width(ui.available_width())
             .show(ui);
     });
+    table_checklist(dialog, ui);
+}
+
+/// The schema's tables, each chosen or not.
+fn table_checklist(dialog: &mut NewModel, ui: &mut egui::Ui) {
+    if dialog.tables.is_empty() {
+        return;
+    }
+    row(ui, "Tables", |ui| {
+        let all = dialog.tables.iter().all(|(_, on)| *on);
+        if ui.checkbox(&mut all.clone(), "All").clicked() {
+            for (_, on) in &mut dialog.tables {
+                *on = !all;
+            }
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("new-model-tables")
+        .max_height(150.0)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(92.0);
+                for (name, on) in &mut dialog.tables {
+                    ui.checkbox(on, name.as_str());
+                }
+            });
+        });
 }

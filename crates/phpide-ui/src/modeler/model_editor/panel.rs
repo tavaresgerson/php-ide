@@ -11,8 +11,8 @@ use phpide_icons::IconId;
 
 use super::new_model::{NewModel, Start};
 use crate::design::components::{
-    menu_item, menu_separator, Button, ButtonKind, Confirm, ConfirmKind, Dialog, EmptyState,
-    IconButton, Spinner, TextInput, TreeRow,
+    menu_item, menu_separator, menu_submenu, Button, ButtonKind, Confirm, ConfirmKind, Dialog,
+    EmptyState, IconButton, Spinner, TextInput, TreeRow,
 };
 use crate::design::tokens::space;
 use crate::PhpIdeApp;
@@ -303,11 +303,51 @@ fn file_menu(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &Path) {
         ui.ctx().copy_text(path.display().to_string());
         ui.close();
     }
+    export_submenu(app, ui, path);
     menu_separator(ui);
     if menu_item(ui, Some(IconId::Trash), "Delete…", "", true).clicked() {
         app.models.confirm_delete = Some(path.to_path_buf());
         ui.close();
     }
+}
+
+/// Export ▸ without opening the model (40.2).
+fn export_submenu(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &Path) {
+    use super::update::ExportKind;
+    menu_submenu(ui, Some(IconId::DatabaseExport), "Export", true, |ui| {
+        let kinds = [
+            (IconId::FileSql, "SQL File", None),
+            (
+                IconId::FileImage,
+                "PNG Image",
+                Some(ExportKind::Png { transparent: false }),
+            ),
+            (IconId::FileSvg, "SVG Image", Some(ExportKind::Svg)),
+            (IconId::Book, "Documentation (HTML)", Some(ExportKind::Html)),
+            (
+                IconId::FileMarkdown,
+                "Documentation (Markdown)",
+                Some(ExportKind::Markdown),
+            ),
+        ];
+        for (icon, label, kind) in kinds {
+            if menu_item(ui, Some(icon), label, "", true).clicked() {
+                let kind = kind.unwrap_or_else(|| ExportKind::Sql(dialect_of(path)));
+                super::service::export_file(app, ui.ctx(), path, kind);
+                ui.close();
+            }
+        }
+    });
+}
+
+/// The database a model file is for (its `Project`'s), PostgreSQL when it
+/// does not say.
+fn dialect_of(path: &Path) -> phpide_schema::Dialect {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| phpide_schema::dbml::parse(&text).ok())
+        .map(|doc| doc.model.dialect)
+        .unwrap_or_default()
 }
 
 fn duplicate(app: &mut PhpIdeApp, path: &Path) {
@@ -344,9 +384,12 @@ fn duplicate(app: &mut PhpIdeApp, path: &Path) {
     app.models.rescan();
 }
 
-/// The tool window's dialogs: New Model, Rename, Delete, Close.
+/// The modeler's dialogs, whichever tool window is open: the table
+/// dialog, New Model, Synchronize, Rename, Delete, Close.
 pub(crate) fn dialogs(app: &mut PhpIdeApp, ctx: &egui::Context) {
+    crate::modeler::service::show(app, ctx);
     super::new_model::show(app, ctx);
+    super::sync::service::show(app, ctx);
     rename_dialog(app, ctx);
     delete_dialog(app, ctx);
     super::service::close_dialog(app, ctx);

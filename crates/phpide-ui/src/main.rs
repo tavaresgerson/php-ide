@@ -884,6 +884,10 @@ mod gate_modeler;
 #[cfg(test)]
 mod gate_modeler_dbml;
 #[cfg(test)]
+mod gate_modeler_io;
+#[cfg(test)]
+mod gate_modeler_sync;
+#[cfg(test)]
 mod gate_parity;
 #[cfg(test)]
 mod gate_phpantom;
