@@ -191,6 +191,28 @@ fn several(tab: &ModelTab, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// The tables of an area, each with a way out of it.
+fn area_tables(ui: &mut egui::Ui, id: u32, tables: &[String], actions: &mut Vec<Action>) {
+    heading(ui, "Tables");
+    for table in tables {
+        ui.horizontal(|ui| {
+            ui.label(table);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if IconButton::new(IconId::Close, "Take out of the area")
+                    .size(22.0)
+                    .show(ui)
+                    .clicked()
+                {
+                    actions.push(Action::Edit(Field::AreaRemoveTable {
+                        id,
+                        table: table.clone(),
+                    }));
+                }
+            });
+        });
+    }
+}
+
 fn area(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
     let Some(group) = tab.model().groups.iter().find(|g| g.id == id) else {
         return;
@@ -214,24 +236,7 @@ fn area(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
     if let Some(color) = swatch_row(ui, group.color.as_deref()) {
         actions.push(Action::Color(color));
     }
-    heading(ui, "Tables");
-    for table in &group.tables {
-        ui.horizontal(|ui| {
-            ui.label(table);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if IconButton::new(IconId::Close, "Take out of the area")
-                    .size(22.0)
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(Action::Edit(Field::AreaRemoveTable {
-                        id,
-                        table: table.clone(),
-                    }));
-                }
-            });
-        });
-    }
+    area_tables(ui, id, &group.tables, actions);
     heading(ui, "Note");
     let note = group.note.clone().unwrap_or_default();
     if let Some(text) = multiline(

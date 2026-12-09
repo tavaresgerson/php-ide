@@ -19,18 +19,18 @@ use crate::ui_tests::{harness, step_until};
 use crate::PhpIdeApp;
 
 /// Ctrl as a Linux keyboard sends it: Ctrl and Command both down.
-fn ctrl() -> egui::Modifiers {
+pub(crate) fn ctrl() -> egui::Modifiers {
     egui::Modifiers::CTRL | egui::Modifiers::COMMAND
 }
 
-fn tab<'a>(h: &'a Harness<'static, PhpIdeApp>) -> Option<&'a ModelTab> {
+pub(crate) fn tab<'a>(h: &'a Harness<'static, PhpIdeApp>) -> Option<&'a ModelTab> {
     let tabs = &h.state().db.modeler;
     tabs.active
         .and_then(|index| tabs.tabs.get(index))
         .and_then(|tab| tab.model())
 }
 
-fn button(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
+pub(crate) fn button(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
     let node = h
         .get_all_by_label(label)
         .rfind(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
@@ -39,7 +39,7 @@ fn button(h: &mut Harness<'static, PhpIdeApp>, label: &str) {
     h.run_steps(4);
 }
 
-fn type_text(h: &mut Harness<'static, PhpIdeApp>, text: &str) {
+pub(crate) fn type_text(h: &mut Harness<'static, PhpIdeApp>, text: &str) {
     for c in text.chars() {
         h.event(egui::Event::Text(c.to_string()));
     }
@@ -55,7 +55,7 @@ fn replace_text(h: &mut Harness<'static, PhpIdeApp>, label: &str, text: &str) {
     type_text(h, text);
 }
 
-fn canvas_rect(h: &Harness<'static, PhpIdeApp>) -> egui::Rect {
+pub(crate) fn canvas_rect(h: &Harness<'static, PhpIdeApp>) -> egui::Rect {
     let title = tab(h).unwrap().title.clone();
     let b = h
         .get_by_label(&format!("Model {title}"))
@@ -69,13 +69,16 @@ fn canvas_rect(h: &Harness<'static, PhpIdeApp>) -> egui::Rect {
 }
 
 /// The screen point of a plane point.
-fn screen(h: &Harness<'static, PhpIdeApp>, plane: phpide_schema::diagram::Point) -> egui::Pos2 {
+pub(crate) fn screen(
+    h: &Harness<'static, PhpIdeApp>,
+    plane: phpide_schema::diagram::Point,
+) -> egui::Pos2 {
     let canvas = canvas_rect(h);
     let (x, y) = tab(h).unwrap().to_screen(plane);
     canvas.min + egui::vec2(x, y)
 }
 
-fn header_of(h: &Harness<'static, PhpIdeApp>, table: &str) -> egui::Pos2 {
+pub(crate) fn header_of(h: &Harness<'static, PhpIdeApp>, table: &str) -> egui::Pos2 {
     let rect = tab(h).unwrap().rect(table).unwrap();
     screen(
         h,
@@ -83,12 +86,12 @@ fn header_of(h: &Harness<'static, PhpIdeApp>, table: &str) -> egui::Pos2 {
     )
 }
 
-fn pointer(h: &mut Harness<'static, PhpIdeApp>, event: egui::Event) {
+pub(crate) fn pointer(h: &mut Harness<'static, PhpIdeApp>, event: egui::Event) {
     h.event(event);
     h.run_steps(1);
 }
 
-fn press(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2, pressed: bool) {
+pub(crate) fn press(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2, pressed: bool) {
     pointer(
         h,
         egui::Event::PointerButton {
@@ -100,7 +103,7 @@ fn press(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2, pressed: bool) {
     );
 }
 
-fn click_at(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2) {
+pub(crate) fn click_at(h: &mut Harness<'static, PhpIdeApp>, at: egui::Pos2) {
     pointer(h, egui::Event::PointerMoved(at));
     press(h, at, true);
     press(h, at, false);
@@ -122,7 +125,7 @@ fn drag(h: &mut Harness<'static, PhpIdeApp>, from: egui::Pos2, to: egui::Pos2) {
 
 /// Places a table with the Table tool at a screen offset of the canvas and
 /// names it on the canvas itself.
-fn place_table(h: &mut Harness<'static, PhpIdeApp>, offset: egui::Vec2, name: &str) {
+pub(crate) fn place_table(h: &mut Harness<'static, PhpIdeApp>, offset: egui::Vec2, name: &str) {
     h.key_press(egui::Key::T);
     h.run_steps(2);
     assert_eq!(tab(h).unwrap().tool, Tool::Table);
@@ -410,6 +413,29 @@ fn model_screenshots() {
         h.state_mut().frame_ui(ui)
     });
     image.write_png(&out.join("modeler-model-detail-dark.png"));
+    // The DBML panel (39.1), completing the columns of a table.
+    h.key_press(egui::Key::Escape);
+    h.get_by_label("DBML").click();
+    h.run_steps(3);
+    if let Some(tab) = h.state_mut().db.modeler.tabs[0].model_mut() {
+        tab.zoom = 0.8;
+        let rect = tab.rect("orders").unwrap();
+        tab.pan = phpide_schema::diagram::Point::new(rect.min.x - 60.0, rect.min.y - 120.0);
+    }
+    h.get_all_by_label("Editor").last().unwrap().click();
+    h.run_steps(2);
+    h.key_press_modifiers(ctrl(), egui::Key::End);
+    h.key_press(egui::Key::Enter);
+    type_text(&mut h, "Ref: orders.");
+    h.run_steps(2);
+    for (theme, label) in [(ThemeId::Dark, "dark"), (ThemeId::Light, "light")] {
+        install(&ctx, Theme::new(theme, Density::Comfortable));
+        h.run_steps(2);
+        let image = snapshot::render(&ctx, egui::vec2(1280.0, 800.0), 8, |ui| {
+            h.state_mut().frame_ui(ui)
+        });
+        image.write_png(&out.join(format!("modeler-model-dbml-{label}.png")));
+    }
 }
 
 /// Frame cost of a 500-table model, fitted and then panned and zoomed.
@@ -447,6 +473,7 @@ fn model_frame_cost_with_500_tables() {
     let ctx = egui::Context::default();
     crate::design::install(&ctx, crate::design::Theme::default());
     let mut time = 0.0;
+    let mut texts = crate::modeler::model_editor::view::text_panel::TextEditors::default();
     let mut frame = |tab: &mut ModelTab, events: Vec<egui::Event>| -> Duration {
         time += 1.0 / 60.0;
         let raw = egui::RawInput {
@@ -462,7 +489,7 @@ fn model_frame_cost_with_500_tables() {
         let mut actions = Vec::new();
         let full = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                actions = crate::modeler::model_editor::view::show(tab, ui)
+                actions = crate::modeler::model_editor::view::show(tab, &mut texts, ui)
             });
         });
         let _ = ctx.tessellate(full.shapes, full.pixels_per_point);

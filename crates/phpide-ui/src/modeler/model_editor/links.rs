@@ -10,6 +10,7 @@ use phpide_schema::diagram::Point;
 use phpide_schema::{Column, FkAction, ForeignKey, Index, IndexPart, PrimaryKey, Table};
 
 use super::state::{Cardinality, Gesture, Item, ModelTab, Notice};
+use super::update::Action;
 
 /// `customers` → `customer`, `categories` → `category`.
 pub(crate) fn singular(name: &str) -> String {
@@ -74,6 +75,27 @@ fn referencing(name: &str, key: &Column) -> Column {
 }
 
 impl ModelTab {
+    /// Drawing a relationship: from a table, following the pointer, onto
+    /// another table.
+    pub(super) fn link_action(&mut self, action: Action) {
+        match action {
+            Action::LinkStart { table, column, at } => {
+                self.gesture = Some(Gesture::Link {
+                    table,
+                    column,
+                    to: at,
+                });
+            }
+            Action::LinkMove(point) => {
+                if let Some(Gesture::Link { to, .. }) = &mut self.gesture {
+                    *to = point;
+                }
+            }
+            Action::LinkEnd { target } => self.link_end(target),
+            _ => {}
+        }
+    }
+
     pub(crate) fn link_end(&mut self, target: Option<(u32, Option<String>)>) {
         let Some(Gesture::Link { table, column, .. }) = self.gesture.take() else {
             return;
@@ -115,64 +137,14 @@ impl ModelTab {
         else {
             return;
         };
-        let mut warning = None;
-        let mut created = false;
-        self.change(|model, _| {
-            let referenced = match parent_column {
-                Some(name) => model
-                    .table_by_id(parent)
-                    .and_then(|t| t.table.column(&name).cloned()),
-                None => key_column(model, parent),
-            };
-            let Some(referenced) = referenced else {
-                return;
-            };
-            let parent_table = model
-                .table_by_id(parent)
-                .map(|t| t.table.name.clone())
-                .unwrap_or_default();
-            let Some(child_table) = model.tables.iter_mut().find(|t| t.id == child) else {
-                return;
-            };
-            let columns = match child_column {
-                Some(name) => {
-                    warning = type_warning(
-                        &child_table.table,
-                        &name,
-                        &referenced,
-                        [&child_name, &parent_name],
-                    );
-                    vec![name]
-                }
-                None => vec![new_key_column(
-                    &mut child_table.table,
-                    &parent_table,
-                    &referenced,
-                )],
-            };
-            if child_table
-                .table
-                .foreign_keys
-                .iter()
-                .any(|k| k.columns == columns)
-            {
-                warning = Some(format!(
-                    "{child_name}.{} already refers to a table.",
-                    columns[0]
-                ));
-                return;
-            }
-            if one_to_one && !phpide_schema::diagram::unique_columns(&child_table.table, &columns) {
-                child_table.table.indexes.push(unique_index(&columns));
-            }
-            let key = ForeignKey {
-                columns,
-                referenced_columns: vec![referenced.name.clone()],
-                ..ForeignKey::default()
-            };
-            model.add_foreign_key(&child_name, &parent_name, key);
-            created = true;
-        });
+        let mut outcome = (false, None);
+        let key = NewKey {
+            child: (child, &child_name, child_column),
+            parent: (parent, &parent_name, parent_column),
+            one_to_one,
+        };
+        self.change(|model, _| outcome = add_key(model, key));
+        let (created, warning) = outcome;
         if let Some(text) = warning {
             self.notice = Some(Notice {
                 text,
@@ -251,6 +223,65 @@ impl ModelTab {
         });
         self.selection = [Item::Table(new_id)].into();
     }
+}
+
+/// A foreign key being drawn: each side's table id, name and the column
+/// it was dropped on, if any.
+struct NewKey<'a> {
+    child: (u32, &'a str, Option<String>),
+    parent: (u32, &'a str, Option<String>),
+    one_to_one: bool,
+}
+
+/// Adds the key to the model, with its column when none was chosen:
+/// whether it did, and a warning to show.
+fn add_key(model: &mut Model, key: NewKey) -> (bool, Option<String>) {
+    let (child, child_name, child_column) = key.child;
+    let (parent, parent_name, parent_column) = key.parent;
+    let referenced = match parent_column {
+        Some(name) => model
+            .table_by_id(parent)
+            .and_then(|t| t.table.column(&name).cloned()),
+        None => key_column(model, parent),
+    };
+    let Some(referenced) = referenced else {
+        return (false, None);
+    };
+    let parent_table = model
+        .table_by_id(parent)
+        .map(|t| t.table.name.clone())
+        .unwrap_or_default();
+    let Some(child_table) = model.tables.iter_mut().find(|t| t.id == child) else {
+        return (false, None);
+    };
+    let mut warning = None;
+    let columns = match child_column {
+        Some(name) => {
+            let names = [child_name, parent_name];
+            warning = type_warning(&child_table.table, &name, &referenced, names);
+            vec![name]
+        }
+        None => vec![new_key_column(
+            &mut child_table.table,
+            &parent_table,
+            &referenced,
+        )],
+    };
+    let table = &mut child_table.table;
+    if table.foreign_keys.iter().any(|k| k.columns == columns) {
+        let text = format!("{child_name}.{} already refers to a table.", columns[0]);
+        return (false, Some(text));
+    }
+    if key.one_to_one && !phpide_schema::diagram::unique_columns(table, &columns) {
+        table.indexes.push(unique_index(&columns));
+    }
+    let foreign = ForeignKey {
+        columns,
+        referenced_columns: vec![referenced.name.clone()],
+        ..ForeignKey::default()
+    };
+    model.add_foreign_key(child_name, parent_name, foreign);
+    (true, warning)
 }
 
 /// A warning when an existing column and the key it would refer to differ

@@ -54,29 +54,9 @@ const AREA_LABEL: f32 = 30.0;
 fn arrange_grouped(model: &Model, sizes: &BTreeMap<String, (f32, f32)>) -> BTreeMap<String, Point> {
     let relations = model.relations();
     let spacing = Spacing::default();
-    let mut clusters: Vec<Cluster> = model
-        .groups
-        .iter()
-        .map(|g| Cluster {
-            key: format!("area:{}", g.name),
-            members: g.tables.clone(),
-            area: true,
-        })
-        .collect();
-    if clusters.is_empty() {
+    let Some(clusters) = clusters(model, sizes) else {
         return layered(sizes, &relations, &spacing);
-    }
-    let grouped: BTreeSet<&String> = clusters.iter().flat_map(|c| c.members.iter()).collect();
-    let loose: Vec<String> = sizes
-        .keys()
-        .filter(|n| !grouped.contains(n))
-        .cloned()
-        .collect();
-    clusters.push(Cluster {
-        key: "loose".into(),
-        members: loose,
-        area: false,
-    });
+    };
     let mut inner: BTreeMap<String, BTreeMap<String, Point>> = BTreeMap::new();
     let mut cluster_sizes = BTreeMap::new();
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
@@ -113,6 +93,34 @@ fn arrange_grouped(model: &Model, sizes: &BTreeMap<String, (f32, f32)>) -> BTree
         }
     }
     positions
+}
+
+/// Each area's tables, then the tables outside areas; `None` without areas.
+fn clusters(model: &Model, sizes: &BTreeMap<String, (f32, f32)>) -> Option<Vec<Cluster>> {
+    let mut clusters: Vec<Cluster> = model
+        .groups
+        .iter()
+        .map(|g| Cluster {
+            key: format!("area:{}", g.name),
+            members: g.tables.clone(),
+            area: true,
+        })
+        .collect();
+    if clusters.is_empty() {
+        return None;
+    }
+    let grouped: BTreeSet<&String> = clusters.iter().flat_map(|c| c.members.iter()).collect();
+    let loose: Vec<String> = sizes
+        .keys()
+        .filter(|n| !grouped.contains(n))
+        .cloned()
+        .collect();
+    clusters.push(Cluster {
+        key: "loose".into(),
+        members: loose,
+        area: false,
+    });
+    Some(clusters)
 }
 
 /// Tables laid out together: an area's, or the ones outside any area.

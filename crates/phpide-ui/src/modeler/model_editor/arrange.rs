@@ -118,66 +118,66 @@ fn align_boxes(
     names: &[String],
     how: Align,
 ) {
-    let boxes: Vec<(String, Point, (f32, f32))> = names
+    let boxes: Vec<Box2> = names
         .iter()
         .filter_map(|n| Some((n.clone(), *layout.positions.get(n)?, *sizes.get(n)?)))
         .collect();
-    let min_x = boxes.iter().map(|b| b.1.x).fold(f32::MAX, f32::min);
-    let min_y = boxes.iter().map(|b| b.1.y).fold(f32::MAX, f32::min);
-    let max_x = boxes
-        .iter()
-        .map(|b| b.1.x + b.2 .0)
-        .fold(f32::MIN, f32::max);
-    let max_y = boxes
-        .iter()
-        .map(|b| b.1.y + b.2 .1)
-        .fold(f32::MIN, f32::max);
+    let min = Point::new(
+        boxes.iter().map(|b| b.1.x).fold(f32::MAX, f32::min),
+        boxes.iter().map(|b| b.1.y).fold(f32::MAX, f32::min),
+    );
+    let max = Point::new(
+        boxes
+            .iter()
+            .map(|b| b.1.x + b.2 .0)
+            .fold(f32::MIN, f32::max),
+        boxes
+            .iter()
+            .map(|b| b.1.y + b.2 .1)
+            .fold(f32::MIN, f32::max),
+    );
     match how {
-        Align::Left | Align::Top | Align::Right | Align::Bottom => {
+        Align::DistributeHorizontally => distribute(layout, boxes, true, (min, max)),
+        Align::DistributeVertically => distribute(layout, boxes, false, (min, max)),
+        _ => {
             for (name, _, (w, h)) in &boxes {
                 if let Some(p) = layout.positions.get_mut(name) {
                     match how {
-                        Align::Left => p.x = min_x,
-                        Align::Top => p.y = min_y,
-                        Align::Right => p.x = max_x - w,
-                        _ => p.y = max_y - h,
+                        Align::Left => p.x = min.x,
+                        Align::Top => p.y = min.y,
+                        Align::Right => p.x = max.x - w,
+                        _ => p.y = max.y - h,
                     }
                 }
             }
         }
-        Align::DistributeHorizontally | Align::DistributeVertically => {
-            let horizontal = how == Align::DistributeHorizontally;
-            let mut sorted = boxes.clone();
-            sorted.sort_by(|a, b| {
-                let (ka, kb) = if horizontal {
-                    (a.1.x, b.1.x)
-                } else {
-                    (a.1.y, b.1.y)
-                };
-                ka.total_cmp(&kb)
-            });
-            let total: f32 = sorted
-                .iter()
-                .map(|b| if horizontal { b.2 .0 } else { b.2 .1 })
-                .sum();
-            let span = if horizontal {
-                max_x - min_x
+    }
+}
+
+/// A table's name, place and size.
+type Box2 = (String, Point, (f32, f32));
+
+/// Spaces boxes evenly between the first and the last, in their order.
+fn distribute(
+    layout: &mut ModelLayout,
+    mut boxes: Vec<Box2>,
+    horizontal: bool,
+    (min, max): (Point, Point),
+) {
+    let along = |p: Point| if horizontal { p.x } else { p.y };
+    let length = |size: (f32, f32)| if horizontal { size.0 } else { size.1 };
+    boxes.sort_by(|a, b| along(a.1).total_cmp(&along(b.1)));
+    let total: f32 = boxes.iter().map(|b| length(b.2)).sum();
+    let gap = ((along(max) - along(min) - total) / (boxes.len() - 1) as f32).max(16.0);
+    let mut at = along(min);
+    for (name, _, size) in &boxes {
+        if let Some(p) = layout.positions.get_mut(name) {
+            if horizontal {
+                p.x = at;
             } else {
-                max_y - min_y
-            };
-            let gap = ((span - total) / (sorted.len() - 1) as f32).max(16.0);
-            let mut at = if horizontal { min_x } else { min_y };
-            for (name, _, (w, h)) in &sorted {
-                if let Some(p) = layout.positions.get_mut(name) {
-                    if horizontal {
-                        p.x = at;
-                        at += w + gap;
-                    } else {
-                        p.y = at;
-                        at += h + gap;
-                    }
-                }
+                p.y = at;
             }
+            at += length(*size) + gap;
         }
     }
 }

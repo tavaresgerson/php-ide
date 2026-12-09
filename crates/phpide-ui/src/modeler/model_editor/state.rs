@@ -13,6 +13,8 @@ use phpide_schema::diagram::{Metrics, Point, Relation};
 
 use super::history::History;
 
+static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Zoom limits.
 pub(crate) const MIN_ZOOM: f32 = 0.1;
 pub(crate) const MAX_ZOOM: f32 = 2.5;
@@ -169,6 +171,13 @@ pub(crate) struct ModelTab {
     pub(crate) fit_pending: bool,
     /// The file's modification time when last read or written.
     pub(crate) disk: Option<SystemTime>,
+    /// Counts the changes to the model and the layout (each `measure`).
+    pub(crate) revision: u64,
+    /// Tells this tab from one opened later on the same file (the view
+    /// state kept by path follows it).
+    pub(crate) uid: u64,
+    /// The DBML panel (39.1).
+    pub(crate) text: super::text::TextState,
 }
 
 impl ModelTab {
@@ -200,6 +209,9 @@ impl ModelTab {
             inspector_open: true,
             fit_pending: true,
             disk: None,
+            revision: 0,
+            uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            text: Default::default(),
         };
         if let Some(view) = tab.layout.view {
             tab.zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
@@ -217,6 +229,7 @@ impl ModelTab {
     /// Sizes, lines, places for new tables and boxes for new notes, after
     /// any change to the model or the layout.
     pub(crate) fn measure(&mut self) {
+        self.revision += 1;
         self.doc.model.ensure_styles();
         self.layout.reconcile(&self.doc.model);
         self.sizes = self.layout.sizes(&self.doc.model);

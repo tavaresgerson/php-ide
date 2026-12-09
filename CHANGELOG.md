@@ -4,6 +4,14 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased]
 
+## [0.28.0] — the Modeler (2026-12-09)
+
+The database modeler becomes a tool of its own, like the HTTP Client
+(PLANO-3X, Phases 37 to 39): models kept in the project as DBML, drawn
+on a canvas from scratch, from an SQL dump of SQLite, PostgreSQL, MySQL
+or MariaDB, or from a connected schema, with the DBML text beside the
+canvas — no database needed.
+
 ### Added — the Modeler, a tool of its own (Phases 37 and 38)
 
 - A model is a `<name>.dbml` file — the open format of dbdiagram.io, also
@@ -47,6 +55,26 @@ All notable changes to PHP IDE. Dates are UTC.
   15 ms, laid out in 7 ms, frames at a median of 4.1 ms (worst 9.2 ms)
   while panning — a CI step records it.
 
+### Added — DBML side by side (Phase 39)
+
+- A DBML panel beside the canvas (the `</>` button of the toolbar), in
+  the IDE's own editor: DBML highlighting, completion (block keywords,
+  column types and the model's enums, settings inside `[…]`, tables after
+  `Ref:` and in areas, a table's columns after `table.`; Ctrl+Space),
+  undo and redo of the typing.
+- Text and canvas follow each other: a pause in typing reads the text
+  into the model as one undo step (elements keep their identity, so the
+  selection and the undo steps still recognize them); a change on the
+  canvas writes the text again with the smallest change, and undoing it
+  gives back the text as it was typed. A text that does not read is
+  underlined where the reader stopped, with the reason under the editor,
+  and the canvas keeps the model it had.
+- Ctrl+click on a table's name shows it on the canvas; selecting a table,
+  enum, area or note on the canvas takes the caret to its block.
+- `.dbml` files are highlighted wherever they open, and opening one from
+  the Project or Search Everywhere opens the Modeler (Open as Text in the
+  Project's context menu opens the text).
+
 ### Fixed
 
 - Shift+click (adding to a selection) no longer counts as a Shift tap:
@@ -54,6 +82,10 @@ All notable changes to PHP IDE. Dates are UTC.
 - Chords kept by a panel (the HTTP Client tree, the data grid, the model
   canvas) are matched against the keymap's Ctrl as well as Command, so
   the IDE's own command no longer takes them first.
+- The model canvas takes keys only when it has the keyboard (or nothing
+  has): keys meant for another widget with the keyboard (the Project
+  tree, the DBML editor) no longer switch its tools or delete its
+  selection.
 
 ### Removed from the plan
 

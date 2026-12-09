@@ -1,6 +1,7 @@
-//! View of a model tab (38.3): the toolbar on top; the Outline, the canvas
-//! and the Inspector side by side; the tool dock floating over the canvas
-//! and the status line under it. Draws the state and returns actions (D33).
+//! View of a model tab (38.3): the toolbar on top; the Outline, the DBML
+//! panel (39.1), the canvas and the Inspector side by side; the tool dock
+//! floating over the canvas and the status line under it. Draws the state
+//! and returns actions (D33).
 
 mod dock;
 pub(crate) mod fields;
@@ -11,6 +12,8 @@ mod menus;
 mod outline;
 pub(crate) mod paint;
 pub(crate) mod paint_extra;
+mod text_complete;
+pub(crate) mod text_panel;
 mod toolbar;
 
 use eframe::egui::{self, CornerRadius, Sense, Stroke};
@@ -30,7 +33,11 @@ pub(crate) const OUTLINE_WIDTH: f32 = 236.0;
 pub(crate) const INSPECTOR_WIDTH: f32 = 304.0;
 const MINIMAP: egui::Vec2 = egui::vec2(196.0, 128.0);
 
-pub(crate) fn show(tab: &ModelTab, ui: &mut egui::Ui) -> Vec<Action> {
+pub(crate) fn show(
+    tab: &ModelTab,
+    texts: &mut text_panel::TextEditors,
+    ui: &mut egui::Ui,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     let full = ui.available_rect_before_wrap();
     let bar = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), TOOLBAR));
@@ -57,6 +64,12 @@ pub(crate) fn show(tab: &ModelTab, ui: &mut egui::Ui) -> Vec<Action> {
         area.min.x = left.max.x;
         outline::show(tab, ui, left, canvas_of(&area, tab), &mut actions);
     }
+    let text = tab.text.open.then(|| {
+        let width = text_panel::width(body.width());
+        let rect = egui::Rect::from_min_size(area.min, egui::vec2(width, area.height()));
+        area.min.x = rect.max.x;
+        rect
+    });
     if inspector_open {
         let right = egui::Rect::from_min_max(
             egui::pos2(body.max.x - INSPECTOR_WIDTH, body.min.y),
@@ -68,6 +81,9 @@ pub(crate) fn show(tab: &ModelTab, ui: &mut egui::Ui) -> Vec<Action> {
     let canvas = canvas_of(&area, tab);
     if tab.fit_pending {
         actions.push(Action::Fit(canvas));
+    }
+    if let Some(rect) = text {
+        text_panel::show(tab, texts, ui, rect, canvas, &mut actions);
     }
     canvas_area(tab, ui, area, canvas, &mut actions);
     toolbar::show(tab, ui, bar, canvas, &mut actions);
@@ -109,7 +125,7 @@ fn canvas_area(
         hit: hit.as_ref(),
     };
     input::pointer(&pointer, ui, actions);
-    input::keys(tab, ui, canvas, actions);
+    input::keys(tab, ui, (canvas, response.id), actions);
     menus::context(tab, &response, hit.as_ref(), area, actions);
     let theme = crate::design::current(ui.ctx());
     let frame = Frame {
@@ -168,11 +184,9 @@ fn column_rect(tab: &ModelTab, frame: &Frame, id: u32, column: &str) -> Option<e
     ))
 }
 
-fn rename_box(tab: &ModelTab, ui: &mut egui::Ui, frame: &Frame, actions: &mut Vec<Action>) {
-    let Some(rename) = &tab.rename else {
-        return;
-    };
-    let rect = match (rename.item, &rename.column) {
+/// Where the name being edited is drawn, on screen.
+fn rename_rect(tab: &ModelTab, frame: &Frame, rename: &super::state::Rename) -> Option<egui::Rect> {
+    match (rename.item, &rename.column) {
         (Item::Table(id), Some(column)) => column_rect(tab, frame, id, column),
         (Item::Table(id), None) => tab.table_rect(id).map(|r| {
             let header = frame.screen_rect(&r);
@@ -192,7 +206,14 @@ fn rename_box(tab: &ModelTab, ui: &mut egui::Ui, frame: &Frame, actions: &mut Ve
             )
         }),
         _ => None,
+    }
+}
+
+fn rename_box(tab: &ModelTab, ui: &mut egui::Ui, frame: &Frame, actions: &mut Vec<Action>) {
+    let Some(rename) = &tab.rename else {
+        return;
     };
+    let rect = rename_rect(tab, frame, rename);
     let Some(rect) = rect.filter(|r| frame.clip.intersects(*r)) else {
         return;
     };
@@ -315,31 +336,36 @@ fn notice(tab: &ModelTab, ui: &mut egui::Ui, area: egui::Rect, actions: &mut Vec
             ui.add_space(space::S3);
             ui.label(egui::RichText::new(&notice.text).color(p.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if IconButton::new(phpide_icons::IconId::Close, "Dismiss")
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(Action::DismissNotice);
-                }
-                if notice.reload {
-                    if Button::new("Keep Mine")
-                        .kind(ButtonKind::Ghost)
-                        .show(ui)
-                        .clicked()
-                    {
-                        actions.push(Action::KeepMine);
-                    }
-                    if Button::new("Reload")
-                        .kind(ButtonKind::Secondary)
-                        .show(ui)
-                        .clicked()
-                    {
-                        actions.push(Action::Reload);
-                    }
-                }
+                notice_buttons(notice.reload, ui, actions);
             });
         },
     );
+}
+
+/// Dismiss, and Reload or Keep Mine when the file changed on disk.
+fn notice_buttons(reload: bool, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    if IconButton::new(phpide_icons::IconId::Close, "Dismiss")
+        .show(ui)
+        .clicked()
+    {
+        actions.push(Action::DismissNotice);
+    }
+    if reload {
+        if Button::new("Keep Mine")
+            .kind(ButtonKind::Ghost)
+            .show(ui)
+            .clicked()
+        {
+            actions.push(Action::KeepMine);
+        }
+        if Button::new("Reload")
+            .kind(ButtonKind::Secondary)
+            .show(ui)
+            .clicked()
+        {
+            actions.push(Action::Reload);
+        }
+    }
 }
 
 /// What to do on an empty model, in the middle of the canvas.

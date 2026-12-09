@@ -81,7 +81,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, index: usize) {
     let Some(tab) = app.db.modeler.tabs.get(index).and_then(ModelerTab::model) else {
         return;
     };
-    let actions = view::show(tab, ui);
+    let actions = view::show(tab, &mut app.models.texts, ui);
     if actions.is_empty() {
         return;
     }
@@ -200,6 +200,8 @@ fn reload(app: &mut PhpIdeApp, index: usize) {
             fresh.disk = modified(&fresh.path);
             fresh.zoom = tab.zoom;
             fresh.pan = tab.pan;
+            fresh.text.open = tab.text.open;
+            fresh.sync_text();
             fresh.fit_pending = false;
             *tab = fresh;
         }
@@ -220,7 +222,10 @@ pub(crate) fn save_front(app: &mut PhpIdeApp, ctx: &egui::Context) -> bool {
     };
     let mut router = Router::default();
     if let Some(tab) = tab_mut(&mut app.db, index) {
-        router.actions(tab, [super::update::Action::Save]);
+        // What was typed in the DBML panel a moment ago is saved too.
+        let typed = app.models.texts.take_pending(&tab.path);
+        let read = typed.map(super::update::Action::TextEdited);
+        router.actions(tab, read.into_iter().chain([super::update::Action::Save]));
     }
     run_effects(app, ctx, index, router.take());
     true

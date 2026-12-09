@@ -8,6 +8,8 @@
 //! in the canonical form; new ones go at the end. Blocks the modeler does
 //! not edit (`TablePartial`, `records`, `Metadata`…) are kept as read.
 
+mod complete;
+mod ids;
 mod lexer;
 mod parser;
 mod refs;
@@ -18,6 +20,7 @@ mod writer;
 
 use crate::dbmodel::Model;
 
+pub use complete::{complete, Completions, Suggestion, SuggestionKind};
 pub use writer::render_model;
 
 /// A parse error, with the place it was found (1-based).
@@ -88,6 +91,15 @@ impl Document {
 /// Reads a DBML text.
 pub fn parse(text: &str) -> Result<Document, ParseError> {
     parser::parse(text)
+}
+
+/// Reads `text` as a new version of `previous` (the text panel, 39.1):
+/// what kept its name keeps its id, so a selection, the undo steps and
+/// the minimal rewrite still recognize it.
+pub fn reparse(text: &str, previous: &Model) -> Result<Document, ParseError> {
+    let mut document = parser::parse(text)?;
+    ids::keep_ids(&mut document, previous);
+    Ok(document)
 }
 
 /// The document's text with the model's current content, written with the

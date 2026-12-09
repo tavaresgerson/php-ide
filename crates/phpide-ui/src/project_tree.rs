@@ -262,6 +262,8 @@ enum Action {
     Mark(PathBuf, Option<crate::project_marks::Mark>),
     Preview(PathBuf),
     FindIn(PathBuf, bool),
+    /// A model (`.dbml`) in the editor, as text.
+    OpenAsText(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -964,6 +966,22 @@ fn context_menu(app: &mut PhpIdeApp, ui: &mut egui::Ui, is_dir: bool, actions: &
             });
         }
     }
+    if let Some(model) = app
+        .tree
+        .lead
+        .clone()
+        .filter(|path| single && !is_dir && crate::modeler::model_editor::is_model(path))
+    {
+        item(
+            actions,
+            ui,
+            Some(IconId::FileText),
+            "Open as Text",
+            "",
+            true,
+            Action::OpenAsText(model),
+        );
+    }
     if !is_dir {
         item(
             actions,
@@ -1497,6 +1515,7 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             app.files.refresh(&app.jobs, ctx);
         }
         Action::FindIn(dir, replace) => app.find_in_files(Some(dir), replace),
+        Action::OpenAsText(path) => app.open_file_tab(&path, false),
         Action::Preview(path) => {
             let open = app.tree.preview.as_ref().is_some_and(|p| p.path == path);
             app.tree.preview = if open {
@@ -1928,7 +1947,13 @@ fn delete(app: &mut PhpIdeApp, ctx: &egui::Context, paths: &[PathBuf]) {
 impl PhpIdeApp {
     /// Opens a file selected in the tree (preview tab on single click).
     pub(crate) fn open_file_from_tree(&mut self, path: &Path, preview: bool) {
-        self.open_file_tab(path, preview);
+        // A database model opens in the Modeler (39.2); Open as Text in
+        // the context menu opens its text.
+        if crate::modeler::model_editor::is_model(path) {
+            crate::modeler::model_editor::service::open(self, path);
+        } else {
+            self.open_file_tab(path, preview);
+        }
         self.tree.followed = Some(path.to_path_buf());
     }
 

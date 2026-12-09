@@ -1,0 +1,124 @@
+%YAML 1.2
+---
+# DBML, the database models' format (dbdiagram.io, ChartDB), for the
+# Modeler's text panel and .dbml files opened as text (PLANO-3X, 39.1).
+name: DBML
+file_extensions: [dbml]
+scope: source.dbml
+
+contexts:
+  main:
+    - include: comments
+    - match: '(?i)^\s*(Table|TablePartial|Enum|TableGroup|Project)\b\s*("[^"]*"(?:\."[^"]*")?|[\w.]+)?'
+      captures:
+        1: keyword.declaration.dbml
+        2: entity.name.type.dbml
+    - match: '(?i)^\s*(Ref)\b\s*(\w+)?'
+      captures:
+        1: keyword.declaration.dbml
+        2: variable.other.constant.dbml
+    - match: '(?i)^\s*(Note)\s+(\w+)(?=\s*\{)'
+      captures:
+        1: keyword.declaration.dbml
+        2: entity.name.type.dbml
+    - match: '(?i)^\s*(Note|indexes|checks|Records)\b'
+      captures:
+        1: keyword.other.dbml
+    - match: '(?i)\b(as)\b'
+      scope: keyword.other.dbml
+    - match: '^\s*(~)(\w+)'
+      captures:
+        1: keyword.operator.dbml
+        2: entity.name.type.dbml
+    - match: '^\s*(\w+)\s*(:)(?!\s*\w+\.)'
+      captures:
+        1: variable.other.property.dbml
+        2: punctuation.separator.dbml
+    - match: '^\s*("[^"]+"|\w+)\s+("[^"]+"|[\w.]+(?:\([^)]*\))?(?:\[\])?)'
+      captures:
+        1: variable.other.member.dbml
+        2: support.type.dbml
+    - include: values
+
+  values:
+    - include: strings
+    - match: '\['
+      scope: punctuation.section.brackets.begin.dbml
+      push: settings
+    - match: '#[0-9A-Fa-f]{3,8}\b'
+      scope: constant.other.color.dbml
+    - match: '(?<![\w.])-?\d+(?:\.\d+)?\b'
+      scope: constant.numeric.dbml
+    - match: '(?i)\b(true|false|null)\b'
+      scope: constant.language.dbml
+    - match: '<>|(?<=\s)[<>-](?=\s)'
+      scope: keyword.operator.dbml
+    - match: '[{}]'
+      scope: punctuation.section.block.dbml
+
+  settings:
+    - meta_scope: meta.settings.dbml
+    - match: '\]'
+      scope: punctuation.section.brackets.end.dbml
+      pop: true
+    - include: comments
+    - include: strings
+    - match: '(?i)\b(primary key|pk|increment|not null|unique|default|note|ref|delete|update|check|name|type|color|headercolor)\b'
+      scope: entity.other.attribute-name.dbml
+    - match: '(?i)\b(cascade|restrict|set null|set default|no action|asc|desc|btree|hash|gin|gist|brin)\b'
+      scope: constant.language.dbml
+    - match: '#[0-9A-Fa-f]{3,8}\b'
+      scope: constant.other.color.dbml
+    - match: '(?<![\w.])-?\d+(?:\.\d+)?\b'
+      scope: constant.numeric.dbml
+    - match: '(?i)\b(true|false|null)\b'
+      scope: constant.language.dbml
+    - match: '<>|[<>-](?=\s)'
+      scope: keyword.operator.dbml
+
+  strings:
+    - match: "'''"
+      scope: punctuation.definition.string.begin.dbml
+      push:
+        - meta_scope: string.quoted.triple.dbml
+        - match: "'''"
+          scope: punctuation.definition.string.end.dbml
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.dbml
+      push:
+        - meta_scope: string.quoted.single.dbml
+        - match: '\\.'
+          scope: constant.character.escape.dbml
+        - match: "'"
+          scope: punctuation.definition.string.end.dbml
+          pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.dbml
+      push:
+        - meta_scope: string.quoted.double.dbml
+        - match: '"'
+          scope: punctuation.definition.string.end.dbml
+          pop: true
+    - match: '`'
+      scope: punctuation.definition.string.begin.dbml
+      push:
+        - meta_scope: string.quoted.other.backtick.dbml
+        - match: '`'
+          scope: punctuation.definition.string.end.dbml
+          pop: true
+
+  comments:
+    - match: '//'
+      scope: punctuation.definition.comment.dbml
+      push:
+        - meta_scope: comment.line.double-slash.dbml
+        - match: '$\n?'
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.dbml
+      push:
+        - meta_scope: comment.block.dbml
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.dbml
+          pop: true

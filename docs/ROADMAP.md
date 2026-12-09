@@ -8,9 +8,9 @@ not count.
 
 ## Order of work (2026-12-09)
 
-1. **Database modeler — Phases 39–41, next** (37 and 38 done on
-   2026-12-09: the DBML model and the Modeler tool window with its
-   editor). The maintainer moved it
+1. **Database modeler — Phases 40–41, next** (37 to 39 done on
+   2026-12-09 and released in `v0.28.0`: the DBML model, the Modeler tool
+   window with its editor, and the DBML text beside the canvas). The maintainer moved it
    ahead of the stabilization on 2026-12-08. Part 1 (Phases 24–27) shipped
    in `v0.27.0`; the Laravel and Doctrine migrations (Phase 28) were
    dropped on 2026-12-09 — the IDE does not need that level of integration
@@ -857,7 +857,13 @@ CI run.
     median of 4.1 ms a frame (worst 9.2 ms).
   - **Phase 39 — DBML side by side (M):** a DBML panel in the IDE's own
     editor (highlight, completion, errors), kept in sync with the canvas
-    both ways.
+    both ways. **Done (2026-12-09):** typing is read into the model after
+    a pause, as one undo step that keeps the elements' identity; a change
+    on the canvas rewrites the text with the smallest change; a text that
+    does not read is underlined and the canvas keeps its model;
+    Ctrl+click and the canvas selection move between the two;
+    `gate_modeler_dbml` drives it through the window. Released in
+    `v0.28.0` with Phases 37 and 38.
   - **Phase 40 — Import and export (M):** import a schema, an SQL file or
     another tool's DBML into an open model; export SQL for the model's or
     another dialect, DBML, PNG/SVG and HTML or Markdown documentation of

@@ -37,6 +37,27 @@ fn syntax_set() -> &'static SyntaxSet {
     SS.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+/// Grammars of our own, in a set of their own: adding them to the default
+/// set would link all of its grammars again at startup.
+fn own_syntax_set() -> &'static SyntaxSet {
+    static SS: OnceLock<SyntaxSet> = OnceLock::new();
+    SS.get_or_init(|| {
+        let mut builder = syntect::parsing::SyntaxSetBuilder::new();
+        let dbml = include_str!("dbml.sublime-syntax");
+        if let Ok(syntax) = syntect::parsing::SyntaxDefinition::load_from_str(dbml, true, None) {
+            builder.add(syntax);
+        }
+        builder.build()
+    })
+}
+
+/// A grammar by name, ours first, with the set it belongs to.
+fn syntax_named(name: &str) -> Option<(&'static SyntaxSet, &'static SyntaxReference)> {
+    [own_syntax_set(), syntax_set()]
+        .into_iter()
+        .find_map(|set| set.find_syntax_by_name(name).map(|syntax| (set, syntax)))
+}
+
 /// Semantic role of a highlighted fragment. The UI maps each role to a
 /// color of the active theme, so highlighting follows Dark/Light/High
 /// Contrast without a separate syntect theme per palette.
@@ -283,6 +304,8 @@ pub type LineSpan = (usize, usize, SyntaxRole);
 /// only highlights what becomes visible. Used for non-PHP files (PHP goes
 /// through tree-sitter in the editor).
 pub struct LineHighlighter {
+    /// The set `syntax` belongs to (parsing needs it).
+    set: &'static SyntaxSet,
     syntax: &'static SyntaxReference,
     /// `states[i]`: parser and highlighter state at the start of line `i`.
     states: Vec<(
@@ -303,6 +326,7 @@ impl LineHighlighter {
             return None;
         }
         Some(LineHighlighter {
+            set: ss,
             syntax,
             states: Vec::new(),
         })
@@ -310,8 +334,9 @@ impl LineHighlighter {
 
     /// Highlighter for a syntect grammar by its name (`"YAML"`).
     pub fn for_syntax_name(name: &str) -> Option<Self> {
-        let syntax = syntax_set().find_syntax_by_name(name)?;
+        let (set, syntax) = syntax_named(name)?;
         Some(LineHighlighter {
+            set,
             syntax,
             states: Vec::new(),
         })
@@ -336,7 +361,7 @@ impl LineHighlighter {
     ) -> Vec<Vec<LineSpan>> {
         use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
         use syntect::parsing::{ParseState, ScopeStack};
-        let ss = syntax_set();
+        let ss = self.set;
         let highlighter = Highlighter::new(role_theme());
         if self.states.is_empty() {
             self.states.push((
@@ -457,6 +482,28 @@ pub mod filetype;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbml_is_highlighted_by_our_own_grammar() {
+        let text = "Table orders { // the orders\n  customer_id integer [ref: > customers.id, not null]\n  note varchar(80) [default: 'none']\n}\n";
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut highlighter = LineHighlighter::for_syntax_name("DBML").expect("the DBML grammar");
+        let spans = highlighter.highlight_lines(0, lines.len() - 1, |i| lines[i].to_string());
+        let role_of = |line: usize, word: &str| {
+            let column = lines[line].find(word).unwrap();
+            spans[line]
+                .iter()
+                .find(|(start, end, _)| *start <= column && column < *end)
+                .map(|(_, _, role)| *role)
+        };
+        assert_eq!(role_of(0, "Table"), Some(SyntaxRole::Keyword));
+        assert_eq!(role_of(0, "orders"), Some(SyntaxRole::Type));
+        assert_eq!(role_of(0, "the orders"), Some(SyntaxRole::Comment));
+        assert_eq!(role_of(1, "customer_id"), Some(SyntaxRole::Property));
+        assert_eq!(role_of(1, "integer"), Some(SyntaxRole::Type));
+        assert_eq!(role_of(1, "not null"), Some(SyntaxRole::Attribute));
+        assert_eq!(role_of(2, "'none'"), Some(SyntaxRole::String));
+    }
 
     #[test]
     fn detects_php_files() {

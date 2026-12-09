@@ -664,6 +664,9 @@ impl PhpIdeApp {
             &self.symbol_results,
         ) {
             match action {
+                PaletteAction::Open(path) if crate::modeler::model_editor::is_model(&path) => {
+                    crate::modeler::model_editor::service::open(self, &path)
+                }
                 PaletteAction::Open(path) => self.open_file_tab(&path, false),
                 PaletteAction::OpenAt(path, line0, col0) => {
                     self.ws.open_file_at(&path, line0, col0);
@@ -878,6 +881,8 @@ mod gate_menus;
 mod gate_minimap;
 #[cfg(test)]
 mod gate_modeler;
+#[cfg(test)]
+mod gate_modeler_dbml;
 #[cfg(test)]
 mod gate_parity;
 #[cfg(test)]

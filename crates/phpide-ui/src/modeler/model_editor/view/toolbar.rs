@@ -37,48 +37,66 @@ pub(super) fn show(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = space::S2;
-            if IconButton::new(IconId::SidebarLeft, "Outline")
-                .selected(tab.outline_open)
-                .show(ui)
-                .clicked()
-            {
-                actions.push(Action::ToggleOutline);
-            }
-            separator(ui);
-            let undo = IconButton::new(IconId::Undo, "Undo")
-                .shortcut("Ctrl+Z")
-                .enabled(tab.history.can_undo());
-            if undo.show(ui).clicked() {
-                actions.push(Action::Undo);
-            }
-            let redo = IconButton::new(IconId::Redo, "Redo")
-                .shortcut("Ctrl+Shift+Z")
-                .enabled(tab.history.can_redo());
-            if redo.show(ui).clicked() {
-                actions.push(Action::Redo);
-            }
-            separator(ui);
-            if tool(ui, compact, IconId::TableAdd, "New Table", false) {
-                actions.push(Action::OpenTable(None));
-            }
-            if tool(ui, compact, IconId::Arrange, "Arrange", false) {
-                actions.push(Action::Arrange(canvas));
-            }
-            align_menu(tab, ui, actions);
-            separator(ui);
-            for (detail, icon, label) in [
-                (Detail::AllColumns, IconId::Column, "All Columns"),
-                (Detail::KeysOnly, IconId::Key, "Keys Only"),
-            ] {
-                if tool(ui, compact, icon, label, tab.layout.detail == detail) {
-                    actions.push(Action::SetDetail(detail));
-                }
-            }
+            left(tab, ui, compact, canvas, actions);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 right(tab, ui, compact, actions);
             });
         },
     );
+}
+
+/// Side panels, undo and redo, new table, arranging and the detail.
+fn left(
+    tab: &ModelTab,
+    ui: &mut egui::Ui,
+    compact: bool,
+    canvas: Canvas,
+    actions: &mut Vec<Action>,
+) {
+    if IconButton::new(IconId::SidebarLeft, "Outline")
+        .selected(tab.outline_open)
+        .show(ui)
+        .clicked()
+    {
+        actions.push(Action::ToggleOutline);
+    }
+    if IconButton::new(IconId::Code, "DBML")
+        .selected(tab.text.open)
+        .show(ui)
+        .clicked()
+    {
+        actions.push(Action::ToggleText);
+    }
+    separator(ui);
+    let undo = IconButton::new(IconId::Undo, "Undo")
+        .shortcut("Ctrl+Z")
+        .enabled(tab.history.can_undo());
+    if undo.show(ui).clicked() {
+        actions.push(Action::Undo);
+    }
+    let redo = IconButton::new(IconId::Redo, "Redo")
+        .shortcut("Ctrl+Shift+Z")
+        .enabled(tab.history.can_redo());
+    if redo.show(ui).clicked() {
+        actions.push(Action::Redo);
+    }
+    separator(ui);
+    if tool(ui, compact, IconId::TableAdd, "New Table", false) {
+        actions.push(Action::OpenTable(None));
+    }
+    if tool(ui, compact, IconId::Arrange, "Arrange", false) {
+        actions.push(Action::Arrange(canvas));
+    }
+    align_menu(tab, ui, actions);
+    separator(ui);
+    for (detail, icon, label) in [
+        (Detail::AllColumns, IconId::Column, "All Columns"),
+        (Detail::KeysOnly, IconId::Key, "Keys Only"),
+    ] {
+        if tool(ui, compact, icon, label, tab.layout.detail == detail) {
+            actions.push(Action::SetDetail(detail));
+        }
+    }
 }
 
 fn right(tab: &ModelTab, ui: &mut egui::Ui, compact: bool, actions: &mut Vec<Action>) {

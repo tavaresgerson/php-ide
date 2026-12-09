@@ -15,11 +15,13 @@ use crate::design::components::{
 };
 use crate::design::tokens::space;
 
-pub(super) fn table(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
-    let Some(found) = tab.table(id) else {
-        return;
-    };
-    title(ui, IconId::Table, &found.qualified(), "Table");
+/// Name and schema of a table.
+fn names(
+    ui: &mut egui::Ui,
+    id: u32,
+    found: &phpide_schema::dbmodel::ModelTable,
+    actions: &mut Vec<Action>,
+) {
     ui.horizontal(|ui| {
         label(ui, "Name");
         if let Some(name) = committed(
@@ -45,14 +47,10 @@ pub(super) fn table(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Ve
             actions.push(Action::Edit(Field::TableSchema { id, schema }));
         }
     });
-    heading(ui, "Color");
-    if let Some(color) = swatch_row(ui, found.color.as_deref()) {
-        actions.push(Action::Color(color));
-    }
-    heading(ui, "Columns");
-    for at in 0..found.table.columns.len() {
-        column_row(tab, ui, id, at, actions);
-    }
+}
+
+/// Add Column and the table dialog.
+fn table_buttons(ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         if Button::new("Add Column")
             .kind(ButtonKind::Ghost)
@@ -72,6 +70,59 @@ pub(super) fn table(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Ve
             actions.push(Action::OpenTable(Some(id)));
         }
     });
+}
+
+/// Moving and removing a column (its menu).
+fn column_moves(
+    ui: &mut egui::Ui,
+    (id, at, count): (u32, usize, usize),
+    actions: &mut Vec<Action>,
+) {
+    if menu_item(ui, Some(IconId::ChevronUp), "Move Up", "", at > 0).clicked() {
+        actions.push(Action::Edit(Field::MoveColumn {
+            id,
+            from: at,
+            to: at - 1,
+        }));
+        ui.close();
+    }
+    if menu_item(
+        ui,
+        Some(IconId::ChevronDown),
+        "Move Down",
+        "",
+        at + 1 < count,
+    )
+    .clicked()
+    {
+        actions.push(Action::Edit(Field::MoveColumn {
+            id,
+            from: at,
+            to: at + 1,
+        }));
+        ui.close();
+    }
+    if menu_item(ui, Some(IconId::Trash), "Remove Column", "", true).clicked() {
+        actions.push(Action::Edit(Field::RemoveColumn { id, at }));
+        ui.close();
+    }
+}
+
+pub(super) fn table(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
+    let Some(found) = tab.table(id) else {
+        return;
+    };
+    title(ui, IconId::Table, &found.qualified(), "Table");
+    names(ui, id, found, actions);
+    heading(ui, "Color");
+    if let Some(color) = swatch_row(ui, found.color.as_deref()) {
+        actions.push(Action::Color(color));
+    }
+    heading(ui, "Columns");
+    for at in 0..found.table.columns.len() {
+        column_row(tab, ui, id, at, actions);
+    }
+    table_buttons(ui, id, actions);
     heading(ui, "Note");
     let note = found.table.comment.clone().unwrap_or_default();
     if let Some(text) = multiline(
@@ -175,34 +226,7 @@ fn column_menu(tab: &ModelTab, ui: &mut egui::Ui, id: u32, at: usize, actions: &
             }
         });
         menu_separator(ui);
-        if menu_item(ui, Some(IconId::ChevronUp), "Move Up", "", at > 0).clicked() {
-            actions.push(Action::Edit(Field::MoveColumn {
-                id,
-                from: at,
-                to: at - 1,
-            }));
-            ui.close();
-        }
-        if menu_item(
-            ui,
-            Some(IconId::ChevronDown),
-            "Move Down",
-            "",
-            at + 1 < count,
-        )
-        .clicked()
-        {
-            actions.push(Action::Edit(Field::MoveColumn {
-                id,
-                from: at,
-                to: at + 1,
-            }));
-            ui.close();
-        }
-        if menu_item(ui, Some(IconId::Trash), "Remove Column", "", true).clicked() {
-            actions.push(Action::Edit(Field::RemoveColumn { id, at }));
-            ui.close();
-        }
+        column_moves(ui, (id, at, count), actions);
     });
 }
 
@@ -246,26 +270,14 @@ const ACTIONS: [&str; 5] = [
     "Set default",
 ];
 
-pub(super) fn relation(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
-    let Some(line) = tab.relations.iter().find(|l| l.item == Item::Relation(id)) else {
-        return;
-    };
-    let r = &line.relation;
-    let Some(key) = tab.model().table(&r.child).and_then(|t| {
-        t.table
-            .foreign_keys
-            .iter()
-            .find(|k| k.columns == r.child_columns)
-    }) else {
-        return;
-    };
-    title(
-        ui,
-        IconId::RelationOneToMany,
-        &format!("{} → {}", r.child, r.parent),
-        "Relationship",
-    );
+/// What a relationship joins, read only.
+fn facts(ui: &mut egui::Ui, r: &phpide_schema::diagram::Relation) {
     let p = crate::design::current(ui.ctx()).palette;
+    let kind = if r.one_to_one {
+        "One to one"
+    } else {
+        "Many to one"
+    };
     for (caption, value) in [
         (
             "From",
@@ -275,20 +287,22 @@ pub(super) fn relation(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut
             "To",
             format!("{}.{}", r.parent, r.parent_columns.join(", ")),
         ),
-        (
-            "Kind",
-            if r.one_to_one {
-                "One to one".into()
-            } else {
-                "Many to one".into()
-            },
-        ),
+        ("Kind", kind.to_string()),
     ] {
         ui.horizontal(|ui| {
             label(ui, caption);
             ui.label(egui::RichText::new(value).color(p.text_primary));
         });
     }
+}
+
+/// ON DELETE and ON UPDATE of a foreign key.
+fn key_actions(
+    ui: &mut egui::Ui,
+    id: u32,
+    key: &phpide_schema::ForeignKey,
+    actions: &mut Vec<Action>,
+) {
     for (caption, current, delete) in [
         ("On delete", key.on_delete, true),
         ("On update", key.on_update, false),
@@ -313,6 +327,29 @@ pub(super) fn relation(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut
             }
         });
     }
+}
+
+pub(super) fn relation(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
+    let Some(line) = tab.relations.iter().find(|l| l.item == Item::Relation(id)) else {
+        return;
+    };
+    let r = &line.relation;
+    let Some(key) = tab.model().table(&r.child).and_then(|t| {
+        t.table
+            .foreign_keys
+            .iter()
+            .find(|k| k.columns == r.child_columns)
+    }) else {
+        return;
+    };
+    title(
+        ui,
+        IconId::RelationOneToMany,
+        &format!("{} → {}", r.child, r.parent),
+        "Relationship",
+    );
+    facts(ui, r);
+    key_actions(ui, id, key, actions);
     ui.horizontal(|ui| {
         label(ui, "Name");
         let name = key.name.clone().unwrap_or_default();

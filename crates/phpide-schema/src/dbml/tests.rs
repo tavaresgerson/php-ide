@@ -339,3 +339,34 @@ fn a_new_model_is_written_in_the_canonical_form() {
     );
     assert_eq!(parse(&text).unwrap().model.dialect, Dialect::MySql);
 }
+
+#[test]
+fn a_new_reading_keeps_the_ids_of_what_kept_its_name() {
+    let before = parse(SHOP).unwrap();
+    let edited = SHOP.replace("Table core.users as U", "Table core.people as U");
+    let after = reparse(&edited, &before.model).unwrap();
+    let id_of = |doc: &Document, name: &str| doc.model.table(name).map(|t| t.id);
+    for table in &before.model.tables {
+        let name = table.qualified();
+        if name != "core.users" {
+            assert_eq!(id_of(&after, &name), Some(table.id), "{name} keeps its id");
+        }
+    }
+    let renamed = id_of(&after, "core.people").unwrap();
+    assert!(
+        before.model.tables.iter().all(|t| t.id != renamed),
+        "a renamed table is a new one, with an id of its own"
+    );
+    for e in &after.model.enums {
+        let old = before
+            .model
+            .enums
+            .iter()
+            .find(|o| o.name == e.name)
+            .unwrap();
+        assert_eq!(e.id, old.id);
+    }
+    // The text writes back as typed: the blocks still match their ids.
+    let mut after = after;
+    assert_eq!(write(&mut after), edited);
+}

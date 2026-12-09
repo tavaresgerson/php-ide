@@ -52,6 +52,10 @@ pub(crate) enum Action {
     ToggleOutline,
     ToggleInspector,
     SetFilter(String),
+    /// Shows or hides the DBML panel (39.1).
+    ToggleText,
+    /// The DBML panel's text after a pause in typing.
+    TextEdited(String),
     SetTool(Tool),
     SetCardinality(Cardinality),
     // Selection.
@@ -184,10 +188,12 @@ impl Component for ModelTab {
     type Effect = Effect;
 
     fn update(&mut self, msg: Msg<Action, Event>) -> Vec<Effect> {
-        match msg {
+        let effects = match msg {
             Msg::Action(action) => self.act(action),
             Msg::Event(event) => self.on_event(event),
-        }
+        };
+        self.sync_text();
+        effects
     }
 }
 
@@ -212,6 +218,8 @@ impl ModelTab {
             Action::Save => return vec![self.save()],
             Action::Reload => return vec![Effect::Reload],
             Action::KeepMine => self.notice = None,
+            Action::ToggleText => self.toggle_text(),
+            Action::TextEdited(text) => self.text_edited(text),
             Action::OpenTable(id) => return self.open_table(id),
             Action::Copy => return self.copy().into_iter().collect(),
             Action::Cut => {

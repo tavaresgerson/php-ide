@@ -260,9 +260,14 @@ fn wheel(p: &Pointer, ui: &egui::Ui, actions: &mut Vec<Action>) {
     }
 }
 
-/// The keys of the canvas, when no field has the keyboard.
-pub(crate) fn keys(tab: &ModelTab, ui: &egui::Ui, canvas: Canvas, actions: &mut Vec<Action>) {
-    if focus_elsewhere(ui) {
+/// The keys of the canvas, when it has the keyboard or nothing has.
+pub(crate) fn keys(
+    tab: &ModelTab,
+    ui: &egui::Ui,
+    (canvas, id): (Canvas, egui::Id),
+    actions: &mut Vec<Action>,
+) {
+    if focus_elsewhere(ui, id) {
         return;
     }
     ui.input(|i| {
@@ -308,9 +313,11 @@ pub(crate) fn keys(tab: &ModelTab, ui: &egui::Ui, canvas: Canvas, actions: &mut 
     });
 }
 
-/// Whether a text field (the Inspector, the rename box) has the keyboard.
-fn focus_elsewhere(ui: &egui::Ui) -> bool {
-    ui.ctx().text_edit_focused()
+/// Whether another widget has the keyboard: a field of the Inspector, the
+/// rename box, the DBML panel's editor.
+fn focus_elsewhere(ui: &egui::Ui, canvas: egui::Id) -> bool {
+    ui.memory(|m| m.focused())
+        .is_some_and(|focused| focused != canvas)
 }
 
 fn plain_keys(tab: &ModelTab, i: &egui::InputState, actions: &mut Vec<Action>) {

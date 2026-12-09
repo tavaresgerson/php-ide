@@ -1,8 +1,11 @@
-//! Undo and redo of a model tab (38.6), as whole snapshots of the model
+//! Undo and redo of a model tab (38.6), as whole snapshots of the document
 //! and its layout (Command pattern over snapshots: every edit is one step).
+//! The document keeps the text each block was read from, so undoing an
+//! edit made in the DBML panel (39.1) gives back the text as it was typed.
 //! Typing in a field joins the steps of the same field into one, and a
 //! drag is one step however many frames it lasts.
 
+use phpide_schema::dbml::Document;
 use phpide_schema::dbmodel::layout::ModelLayout;
 use phpide_schema::dbmodel::Model;
 
@@ -13,7 +16,7 @@ const LIMIT: usize = 200;
 
 #[derive(Debug, Clone)]
 struct Snapshot {
-    model: Model,
+    doc: Document,
     layout: ModelLayout,
 }
 
@@ -58,7 +61,7 @@ impl ModelTab {
     /// Keeps the current state for undo (the start of a drag).
     pub(crate) fn checkpoint(&mut self, key: Option<String>) {
         self.history.undo.push(Snapshot {
-            model: self.doc.model.clone(),
+            doc: self.doc.clone(),
             layout: self.layout.clone(),
         });
         if self.history.undo.len() > LIMIT {
@@ -66,6 +69,14 @@ impl ModelTab {
         }
         self.history.redo.clear();
         self.history.last_key = key;
+    }
+
+    /// One step that replaces the whole document (the DBML panel's text).
+    pub(crate) fn replace_doc(&mut self, doc: Document) {
+        self.checkpoint(None);
+        self.doc = doc;
+        self.dirty = true;
+        self.measure();
     }
 
     fn apply(&mut self, edit: impl FnOnce(&mut Model, &mut ModelLayout)) {
@@ -92,7 +103,7 @@ impl ModelTab {
 
     fn swap(&mut self, snapshot: Snapshot) -> Snapshot {
         let current = Snapshot {
-            model: std::mem::replace(&mut self.doc.model, snapshot.model),
+            doc: std::mem::replace(&mut self.doc, snapshot.doc),
             layout: std::mem::replace(&mut self.layout, snapshot.layout),
         };
         self.history.last_key = None;

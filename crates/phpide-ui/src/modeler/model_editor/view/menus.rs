@@ -95,30 +95,6 @@ fn colors(ui: &mut egui::Ui, current: Option<&str>, actions: &mut Vec<Action>) {
 
 fn table_menu(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Action>) {
     let several = tab.selected_tables().len() > 1;
-    item(
-        ui,
-        IconId::Edit,
-        "Edit Table…",
-        "Enter",
-        Action::OpenTable(Some(id)),
-        actions,
-    );
-    item(
-        ui,
-        IconId::Edit,
-        "Rename",
-        "F2",
-        Action::StartRename(Item::Table(id)),
-        actions,
-    );
-    item(
-        ui,
-        IconId::Plus,
-        "Add Column",
-        "",
-        Action::AddColumn(id),
-        actions,
-    );
     let collapsed = tab
         .name_of(id)
         .is_some_and(|n| tab.layout.collapsed.contains(&n));
@@ -127,14 +103,23 @@ fn table_menu(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Acti
     } else {
         "Hide Columns"
     };
-    item(
-        ui,
-        IconId::CollapseAll,
-        fold,
-        "",
-        Action::ToggleCollapse(id),
-        actions,
-    );
+    let edit = [
+        (
+            IconId::Edit,
+            "Edit Table…",
+            "Enter",
+            Action::OpenTable(Some(id)),
+        ),
+        (
+            IconId::Edit,
+            "Rename",
+            "F2",
+            Action::StartRename(Item::Table(id)),
+        ),
+        (IconId::Plus, "Add Column", "", Action::AddColumn(id)),
+        (IconId::CollapseAll, fold, "", Action::ToggleCollapse(id)),
+    ];
+    items(ui, edit, actions);
     menu_separator(ui);
     colors(ui, tab.table(id).and_then(|t| t.color.as_deref()), actions);
     item(
@@ -146,64 +131,59 @@ fn table_menu(tab: &ModelTab, ui: &mut egui::Ui, id: u32, actions: &mut Vec<Acti
         actions,
     );
     if several {
-        menu_submenu(ui, Some(IconId::AlignLeft), "Align", true, |ui| {
-            item(
-                ui,
-                IconId::AlignLeft,
-                "Left Edges",
-                "",
-                Action::Align(Align::Left),
-                actions,
-            );
-            item(
-                ui,
-                IconId::AlignTop,
-                "Top Edges",
-                "",
-                Action::Align(Align::Top),
-                actions,
-            );
-            item(
-                ui,
-                IconId::DistributeHorizontal,
-                "Distribute Horizontally",
-                "",
-                Action::Align(Align::DistributeHorizontally),
-                actions,
-            );
-            item(
-                ui,
-                IconId::DistributeVertical,
-                "Distribute Vertically",
-                "",
-                Action::Align(Align::DistributeVertically),
-                actions,
-            );
-        });
+        align_submenu(ui, actions);
     }
     menu_separator(ui);
-    item(
-        ui,
-        IconId::Copy,
-        "Copy as DBML",
-        "Ctrl+C",
-        Action::Copy,
-        actions,
-    );
-    item(
-        ui,
-        IconId::Copy,
-        "Duplicate",
-        "Ctrl+D",
-        Action::Duplicate,
-        actions,
-    );
-    let label = if several {
+    let delete = if several {
         "Delete Tables"
     } else {
         "Delete Table"
     };
-    item(ui, IconId::Trash, label, "Delete", Action::Delete, actions);
+    let rest = [
+        (IconId::Copy, "Copy as DBML", "Ctrl+C", Action::Copy),
+        (IconId::Copy, "Duplicate", "Ctrl+D", Action::Duplicate),
+        (IconId::Trash, delete, "Delete", Action::Delete),
+    ];
+    items(ui, rest, actions);
+}
+
+/// Align ▸ for several tables.
+fn align_submenu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    menu_submenu(ui, Some(IconId::AlignLeft), "Align", true, |ui| {
+        let align = [
+            (
+                IconId::AlignLeft,
+                "Left Edges",
+                "",
+                Action::Align(Align::Left),
+            ),
+            (IconId::AlignTop, "Top Edges", "", Action::Align(Align::Top)),
+            (
+                IconId::DistributeHorizontal,
+                "Distribute Horizontally",
+                "",
+                Action::Align(Align::DistributeHorizontally),
+            ),
+            (
+                IconId::DistributeVertical,
+                "Distribute Vertically",
+                "",
+                Action::Align(Align::DistributeVertically),
+            ),
+        ];
+        items(ui, align, actions);
+    });
+}
+
+/// Menu items in a row: icon, label, shortcut and what each does.
+fn items<const N: usize>(
+    ui: &mut egui::Ui,
+    list: [(IconId, &str, &str, Action); N],
+    actions: &mut Vec<Action>,
+) {
+    for (icon, label, shortcut, action) in list {
+        item(ui, icon, label, shortcut, action, actions);
+    }
 }
 
 fn line_menu(tab: &ModelTab, ui: &mut egui::Ui, line: Item, actions: &mut Vec<Action>) {

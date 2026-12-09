@@ -9,7 +9,7 @@ use phpide_schema::diagram::layout::Spacing;
 use phpide_schema::diagram::Point;
 use phpide_schema::{Column, Dialect, Identity, PrimaryKey, Table};
 
-use super::state::{Gesture, Item, ModelTab, Rename, Tool, NOTE_SIZE};
+use super::state::{Item, ModelTab, Rename, Tool, NOTE_SIZE};
 use super::update::Action;
 
 /// A table with an `id` key, as the dialect writes it.
@@ -59,19 +59,9 @@ impl ModelTab {
             Action::ResizeNote { id, dx, dy } => self.resize_note(id, dx, dy),
             Action::PlaceTable(point) => self.place_table(point),
             Action::PlaceNote(point) => self.place_note(point),
-            Action::LinkStart { table, column, at } => {
-                self.gesture = Some(Gesture::Link {
-                    table,
-                    column,
-                    to: at,
-                });
+            Action::LinkStart { .. } | Action::LinkMove(_) | Action::LinkEnd { .. } => {
+                self.link_action(action)
             }
-            Action::LinkMove(point) => {
-                if let Some(Gesture::Link { to, .. }) = &mut self.gesture {
-                    *to = point;
-                }
-            }
-            Action::LinkEnd { target } => self.link_end(target),
             Action::GroupSelection => self.group_selection(),
             Action::Delete => self.delete_selection(),
             Action::Duplicate => self.duplicate(),
@@ -86,6 +76,20 @@ impl ModelTab {
             Action::Redo => self.redo(),
             Action::Edit(field) => self.edit_field(field),
             Action::EndTyping => self.end_joined(),
+            Action::StartRename(_)
+            | Action::StartColumnRename { .. }
+            | Action::RenameText(_)
+            | Action::CommitRename
+            | Action::CancelRename => self.rename_action(action),
+            Action::AddColumn(id) => self.add_column(id),
+            Action::AddEnum => self.add_enum(),
+            _ => {}
+        }
+    }
+
+    /// A name edited on the canvas: a table's, an area's or a column's.
+    fn rename_action(&mut self, action: Action) {
+        match action {
             Action::StartRename(item) => self.start_rename(item),
             Action::StartColumnRename { id, column } => {
                 self.rename = Some(Rename {
@@ -101,8 +105,6 @@ impl ModelTab {
             }
             Action::CommitRename => self.commit_rename(),
             Action::CancelRename => self.rename = None,
-            Action::AddColumn(id) => self.add_column(id),
-            Action::AddEnum => self.add_enum(),
             _ => {}
         }
     }

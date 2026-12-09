@@ -70,13 +70,7 @@ fn sections(tab: &ModelTab, ui: &mut egui::Ui, canvas: Canvas, actions: &mut Vec
         .tables
         .iter()
         .filter(|t| keep(&t.qualified()))
-        .map(|t| Row {
-            item: Item::Table(t.id),
-            icon: IconId::Table,
-            label: t.qualified(),
-            detail: t.table.columns.len().to_string(),
-            color: model_color(t.header_color()),
-        })
+        .map(table_row)
         .collect();
     let relations: Vec<Row> = tab
         .relations
@@ -88,25 +82,13 @@ fn sections(tab: &ModelTab, ui: &mut egui::Ui, canvas: Canvas, actions: &mut Vec
         .enums
         .iter()
         .filter(|e| keep(&e.qualified()))
-        .map(|e| Row {
-            item: Item::Enum(e.id),
-            icon: IconId::Enum,
-            label: e.qualified(),
-            detail: e.values.len().to_string(),
-            color: None,
-        })
+        .map(enum_row)
         .collect();
     let areas: Vec<Row> = model
         .groups
         .iter()
         .filter(|g| keep(&g.name))
-        .map(|g| Row {
-            item: Item::Area(g.id),
-            icon: IconId::Area,
-            label: g.name.clone(),
-            detail: g.tables.len().to_string(),
-            color: model_color(g.color.as_deref()),
-        })
+        .map(area_row)
         .collect();
     let notes: Vec<Row> = model
         .notes
@@ -122,6 +104,36 @@ fn sections(tab: &ModelTab, ui: &mut egui::Ui, canvas: Canvas, actions: &mut Vec
         ("Notes", notes),
     ] {
         section(tab, ui, title, rows, canvas, actions);
+    }
+}
+
+fn table_row(t: &phpide_schema::dbmodel::ModelTable) -> Row {
+    Row {
+        item: Item::Table(t.id),
+        icon: IconId::Table,
+        label: t.qualified(),
+        detail: t.table.columns.len().to_string(),
+        color: model_color(t.header_color()),
+    }
+}
+
+fn enum_row(e: &phpide_schema::dbmodel::Enum) -> Row {
+    Row {
+        item: Item::Enum(e.id),
+        icon: IconId::Enum,
+        label: e.qualified(),
+        detail: e.values.len().to_string(),
+        color: None,
+    }
+}
+
+fn area_row(g: &phpide_schema::dbmodel::Group) -> Row {
+    Row {
+        item: Item::Area(g.id),
+        icon: IconId::Area,
+        label: g.name.clone(),
+        detail: g.tables.len().to_string(),
+        color: model_color(g.color.as_deref()),
     }
 }
 

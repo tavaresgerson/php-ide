@@ -55,6 +55,8 @@ pub(crate) struct ModelsState {
     /// A model tab with unsaved changes asked to close.
     pub(crate) confirm_close: Option<usize>,
     pub(crate) status: String,
+    /// The editors of the DBML panels (view state, 39.1).
+    pub(crate) texts: super::view::text_panel::TextEditors,
 }
 
 impl ModelsState {

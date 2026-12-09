@@ -430,3 +430,92 @@ fn a_change_on_disk_reloads_a_clean_tab_and_warns_a_dirty_one() {
     }));
     assert!(tab.notice.as_ref().is_some_and(|n| n.reload));
 }
+
+#[test]
+fn text_typed_in_the_panel_is_one_step_and_keeps_the_ids() {
+    let mut tab = example();
+    act(&mut tab, Action::ToggleText);
+    assert_eq!(
+        tab.text.dbml,
+        super::new_model::EXAMPLE,
+        "the file as it is"
+    );
+    let customers = id_of(&tab, "customers");
+    act(
+        &mut tab,
+        Action::Select {
+            item: Some(Item::Table(customers)),
+            additive: false,
+        },
+    );
+    let typed = format!(
+        "{}\nTable invoices {{\n  id integer [pk]\n}}\n",
+        tab.text.dbml
+    );
+    let version = tab.text.version;
+    act(&mut tab, Action::TextEdited(typed.clone()));
+    assert!(tab.model().table("invoices").is_some());
+    assert_eq!(id_of(&tab, "customers"), customers, "the same id");
+    assert!(
+        tab.selection.contains(&Item::Table(customers)),
+        "still selected"
+    );
+    assert_eq!(tab.text.version, version, "the panel already shows it");
+    assert!(
+        tab.layout.positions.contains_key("invoices"),
+        "placed on the canvas"
+    );
+    act(&mut tab, Action::Undo);
+    assert!(tab.model().table("invoices").is_none());
+    assert_ne!(
+        tab.text.version, version,
+        "undoing on the canvas writes the text again"
+    );
+    assert_eq!(tab.text.dbml, super::new_model::EXAMPLE);
+    act(&mut tab, Action::Redo);
+    assert_eq!(tab.text.dbml, typed, "redo gives back the text as typed");
+}
+
+#[test]
+fn a_text_that_does_not_read_keeps_the_model() {
+    let mut tab = example();
+    act(&mut tab, Action::ToggleText);
+    let before = tab.model().clone();
+    act(
+        &mut tab,
+        Action::TextEdited("Table broken {\n  id integer\n".into()),
+    );
+    assert!(tab.text.error.is_some(), "the reason is kept");
+    assert_eq!(tab.model(), &before);
+    assert!(!tab.history.can_undo(), "no step");
+    let good = tab.text.dbml.clone();
+    act(&mut tab, Action::TextEdited(good));
+    assert!(tab.text.error.is_none());
+}
+
+#[test]
+fn a_change_on_the_canvas_writes_the_text_with_the_smallest_change() {
+    let mut tab = example();
+    act(&mut tab, Action::ToggleText);
+    let typed = tab
+        .text
+        .dbml
+        .replace("Table customers [", "// Who buys.\nTable customers [");
+    act(&mut tab, Action::TextEdited(typed));
+    let orders = id_of(&tab, "orders");
+    act(
+        &mut tab,
+        Action::Edit(Field::TableNote {
+            id: orders,
+            text: "One per checkout".into(),
+        }),
+    );
+    let text = &tab.text.dbml;
+    assert!(
+        text.contains("// Who buys.\nTable customers ["),
+        "untouched blocks stay"
+    );
+    assert!(text.contains("One per checkout"));
+    let line = text.lines().position(|l| l.starts_with("Table orders"));
+    assert_eq!(tab.block_line(Item::Table(orders)), line);
+}

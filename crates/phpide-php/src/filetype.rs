@@ -208,6 +208,12 @@ pub const FILE_TYPES: &[FileType] = &[
         patterns: &["*.sql", "*.ddl", "*.dml"],
     },
     FileType {
+        id: "dbml",
+        name: "DBML",
+        highlighting: Highlighting::Syntect("DBML"),
+        patterns: &["*.dbml"],
+    },
+    FileType {
         id: "shell",
         name: "Shell Script",
         highlighting: Highlighting::Syntect("Bourne Again Shell (bash)"),
