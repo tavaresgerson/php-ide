@@ -26,6 +26,8 @@ pub(super) enum Command {
     Schemas,
     Schema(String),
     Ddl(String, ObjectRef),
+    /// A modeler script (PLANO-3X, D23), its names already qualified.
+    Script(phpide_schema::Script),
     /// A statement without rows (DROP); the schema to refresh after it.
     Execute {
         sql: String,
@@ -73,6 +75,8 @@ pub(super) enum Event {
     Schemas(Result<SchemaList, String>),
     Schema(String, Result<Schema, String>),
     Ddl(String, ObjectRef, Result<String, String>),
+    /// A modeler script ran, or which statement failed.
+    Script(Result<(), crate::modeler::script_runner::ScriptFailure>),
     Executed {
         sql: String,
         schema: String,
@@ -304,7 +308,7 @@ fn read_held(
 
 /// What a console shows for a failed statement: the server's own words
 /// (`relation "x" does not exist`), not the IDE's summary of the failure.
-fn statement_error(error: &phpide_core::IdeError) -> String {
+pub(crate) fn statement_error(error: &phpide_core::IdeError) -> String {
     match &error.detail {
         Some(detail) if !detail.trim().is_empty() => {
             detail.trim().trim_start_matches("db error: ").to_string()
@@ -415,6 +419,9 @@ impl Worker {
                                 .map_err(|e| e.to_string());
                             Event::Ddl(schema, object, result)
                         }
+                        Command::Script(script) => Event::Script(
+                            crate::modeler::script_runner::run_script(&mut *session, &script),
+                        ),
                         Command::Execute { sql, schema } => {
                             let result = session
                                 .execute(&sql, &QueryOptions::default())

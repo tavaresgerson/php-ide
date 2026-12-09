@@ -4839,6 +4839,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phpide-schema"
+version = "0.1.0"
+dependencies = [
+ "phpide-db",
+ "serde",
+]
+
+[[package]]
 name = "phpide-sql"
 version = "0.1.0"
 
@@ -4878,6 +4886,7 @@ dependencies = [
  "phpide-lsp",
  "phpide-php",
  "phpide-run",
+ "phpide-schema",
  "phpide-sql",
  "phpide-syntax",
  "phpide-term",

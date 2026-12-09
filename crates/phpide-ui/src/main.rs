@@ -47,6 +47,7 @@ mod lsp_features;
 mod markdown;
 mod markdown_doc;
 mod markdown_view;
+mod modeler;
 mod notifications;
 mod palette;
 mod plugins;
@@ -844,9 +845,15 @@ mod gate_a11y;
 #[cfg(test)]
 mod gate_data_editor;
 #[cfg(test)]
+mod gate_db_diagram;
+#[cfg(test)]
 mod gate_db_explorer;
 #[cfg(test)]
+mod gate_db_modeling;
+#[cfg(test)]
 mod gate_db_nosql;
+#[cfg(test)]
+mod gate_db_table_editor;
 #[cfg(test)]
 mod gate_db_transfer;
 #[cfg(test)]

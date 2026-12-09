@@ -524,6 +524,16 @@ impl PhpIdeApp {
                 .show(ui, |ui| crate::http_client::request_view::show(self, ui));
             return;
         }
+        // And a modeler tab: a diagram or a comparison (PLANO-3X).
+        self.db
+            .modeler
+            .follow_editor(self.ws.active_buffer().map(|b| b.id));
+        if crate::modeler::service::tab_shown(self) {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(editor_bg))
+                .show(ui, |ui| crate::modeler::service::show_tab(self, ui));
+            return;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(editor_bg))
             .show(ui, |ui| {

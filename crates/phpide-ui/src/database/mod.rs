@@ -23,7 +23,7 @@ mod sql_assist;
 mod sql_pane;
 mod table_edits;
 mod transfer;
-mod worker;
+pub(crate) mod worker;
 mod writer;
 
 pub(crate) use console::GuardedClose;
@@ -167,6 +167,10 @@ pub struct DatabaseState {
     nosql: HashMap<String, nosql::NosqlConnection>,
     /// The explorer's small NoSQL dialog (key pattern, new key…).
     pub(crate) nosql_prompt: Option<nosql::Prompt>,
+    /// New Table… or Modify Table… (the modeler, PLANO-3X Phase 25).
+    pub(crate) table_dialog: Option<crate::modeler::table_dialog::TableDialog>,
+    /// The modeler's tabs: diagrams and comparisons (PLANO-3X).
+    pub(crate) modeler: crate::modeler::tabs::ModelerTabs,
 }
 
 /// `$XDG_CACHE_HOME/phpide/db/ddl`, or `~/.cache/phpide/db/ddl`.
@@ -281,6 +285,8 @@ impl DatabaseState {
             writer: writer::Writer::default(),
             nosql: HashMap::new(),
             nosql_prompt: None,
+            table_dialog: None,
+            modeler: Default::default(),
             confirm_remove: None,
             detected: Vec::new(),
             tabs: DataTabs::default(),
@@ -630,6 +636,44 @@ impl DatabaseState {
         });
     }
 
+    /// Runs a modeler script on the data source's explorer session; the
+    /// answer goes to the table dialog.
+    pub(crate) fn run_script(&mut self, id: &str, schema: &str, script: phpide_schema::Script) {
+        self.status = format!("Running the DDL in {schema}…");
+        self.send(id, worker::Command::Script(script));
+    }
+
+    /// Opens `text` as a `.sql` file bound to `id` and `schema` (the
+    /// modeler's Open in Console).
+    pub(crate) fn open_sql_text(&mut self, id: &str, schema: &str, name: &str, text: &str) {
+        let source = self
+            .source(id)
+            .map(|source| source.name.clone())
+            .unwrap_or_default();
+        let safe = |text: &str| -> String {
+            text.chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let dir = self.ddl_dir.join(safe(&source));
+        let path = dir.join(format!("{}.{}.sql", safe(schema), safe(name)));
+        match std::fs::create_dir_all(&dir)
+            .and_then(|_| phpide_core::fsutil::write_atomic(&path, text.as_bytes()))
+        {
+            Ok(()) => {
+                self.bind_sql(&path, Some(id.to_string()), Some(schema.to_string()));
+                self.open_requests.push(path);
+            }
+            Err(error) => self.status = format!("Could not write the DDL: {error}"),
+        }
+    }
+
     fn write_ddl(&mut self, id: &str, schema: &str, object: &ObjectRef, ddl: &str) {
         let name = match object {
             ObjectRef::Table(name)
@@ -805,6 +849,7 @@ impl DatabaseState {
                 }
                 Err(error) => self.notice = Some(error),
             },
+            Event::Script(result) => crate::modeler::service::on_executed(self, result),
             // Data tab and console events come from their own workers.
             Event::Page(_)
             | Event::Count(_)

@@ -700,7 +700,8 @@ mod sqlite {
             rows(
                 session,
                 &format!(
-                    "SELECT m.name, il.name, il.\"unique\", il.origin, ii.name \
+                    "SELECT m.name, il.name, il.\"unique\", il.origin, ii.name, \
+                            (SELECT x.sql FROM {master} x WHERE x.type = 'index' AND x.name = il.name) \
                      FROM {master} m JOIN pragma_index_list(m.name, {arg}) il \
                      JOIN pragma_index_info(il.name, {arg}) ii \
                      WHERE m.type = 'table' AND {user}{} ORDER BY m.name, il.name, ii.seqno",
@@ -725,7 +726,9 @@ mod sqlite {
                 unique: flag(row, 2),
                 primary: origin == "pk",
                 constraint: origin != "c",
-                definition: None,
+                // The `CREATE INDEX` of an index made by one (partial and
+                // expression indexes), for the modeler (PLANO-3X, 24.1).
+                definition: optional(row, 5),
             });
         }
 

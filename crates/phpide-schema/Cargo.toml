@@ -1,0 +1,11 @@
+[package]
+name = "phpide-schema"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Database modeler core (PLANO-3X, D21): editable table model, DDL per dialect, table diff and migration scripts. No UI and no connection."
+
+[dependencies]
+# Only the catalog types of the introspection (24.1); no session is opened here.
+phpide-db = { path = "../phpide-db" }
+serde = { version = "1", features = ["derive"] }

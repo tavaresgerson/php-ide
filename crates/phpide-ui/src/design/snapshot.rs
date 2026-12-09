@@ -1,4 +1,5 @@
-//! CPU snapshots of egui frames, for tests.
+//! CPU snapshots of egui frames: the tests' review images and the
+//! diagram's PNG export (PLANO-3X, D25).
 //!
 //! Runs a context headlessly, tessellates the output and rasterizes the
 //! meshes in software (gamma-space, premultiplied alpha — the same blending
@@ -6,7 +7,9 @@
 //! dependencies, and render the same on every machine.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use eframe::egui::{self, epaint, Color32, Pos2, Rect, TextureId};
 
@@ -49,6 +52,17 @@ pub struct Image {
 }
 
 impl Image {
+    /// Writes the image as PNG (the app's export; tests use `write_png`).
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        let image =
+            image::RgbaImage::from_raw(self.width as u32, self.height as u32, self.rgba.clone())
+                .ok_or("the image has the wrong size")?;
+        image
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
     pub fn crop_height(mut self, height: usize) -> Image {
         let height = height.min(self.height);
         self.rgba.truncate(self.width * height * 4);
@@ -56,6 +70,7 @@ impl Image {
         self
     }
 
+    #[cfg(test)]
     pub fn write_png(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -76,6 +91,7 @@ impl Image {
             .unwrap();
     }
 
+    #[cfg(test)]
     pub fn read_png(path: &Path) -> Option<Image> {
         let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
         let mut reader = decoder.read_info().ok()?;
@@ -93,6 +109,7 @@ impl Image {
     }
 
     /// Number of pixels whose channels differ by more than `tolerance`.
+    #[cfg(test)]
     pub fn diff_count(&self, other: &Image, tolerance: u8) -> usize {
         if (self.width, self.height) != (other.width, other.height) {
             return usize::MAX;
@@ -272,6 +289,7 @@ fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
 /// Compares `image` with the committed snapshot `name`. Set
 /// `UPDATE_SNAPSHOTS=1` to (re)write it. On mismatch the new image is saved
 /// under `target/snapshots/` for review.
+#[cfg(test)]
 pub fn assert_snapshot(name: &str, image: &Image) {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let expected_path = manifest.join("tests/snapshots").join(format!("{name}.png"));

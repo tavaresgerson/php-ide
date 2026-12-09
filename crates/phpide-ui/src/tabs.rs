@@ -35,6 +35,8 @@ enum TabAction {
     DataClose(usize),
     HttpFocus(usize),
     HttpClose(usize),
+    DiagramFocus(usize),
+    DiagramClose(usize),
 }
 
 /// Tab labels: the file name, with the parent folder in front when two
@@ -93,6 +95,7 @@ pub fn tab_strip(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                             diff_tabs(app, ui, &mut actions);
                             data_tabs(app, ui, &mut actions);
                             http_tabs(app, ui, &mut actions);
+                            diagram_tabs(app, ui, &mut actions);
                         },
                     );
                 } else {
@@ -115,6 +118,7 @@ pub fn tab_strip(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                                 diff_tabs(app, ui, &mut actions);
                                 data_tabs(app, ui, &mut actions);
                                 http_tabs(app, ui, &mut actions);
+                                diagram_tabs(app, ui, &mut actions);
                             });
                         });
                 }
@@ -172,6 +176,18 @@ fn data_tabs(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<TabAction>) {
     }
 }
 
+/// The modeler's diagrams and comparisons after the request tabs.
+fn diagram_tabs(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<TabAction>) {
+    use crate::modeler::tabs::{strip_tabs, StripAction};
+    let shown = crate::modeler::service::tab_shown(app);
+    for action in strip_tabs(&app.db.modeler, shown, ui) {
+        actions.push(match action {
+            StripAction::Focus(k) => TabAction::DiagramFocus(k),
+            StripAction::Close(k) => TabAction::DiagramClose(k),
+        });
+    }
+}
+
 /// Request tabs (HTTP Client) after the data tabs.
 fn http_tabs(app: &PhpIdeApp, ui: &mut egui::Ui, actions: &mut Vec<TabAction>) {
     for action in crate::http_client::strip_tabs(app, ui) {
@@ -206,7 +222,8 @@ fn tab(
             i == app.ws.active
                 && app.diffs.active.is_none()
                 && app.db.tabs.active.is_none()
-                && app.http.tabs.active.is_none(),
+                && app.http.tabs.active.is_none()
+                && app.db.modeler.active.is_none(),
         )
         .modified(buffer.dirty)
         .preview(buffer.preview)
@@ -398,10 +415,12 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: TabAction) {
                 app.diffs.active = None;
                 app.db.tabs.active = None;
                 app.http.tabs.active = None;
+                app.db.modeler.active = None;
             }
         }
         TabAction::DiffFocus(k) => {
             let active = app.ws.active_buffer().map(|b| b.id);
+            app.db.modeler.active = None;
             app.db.tabs.active = None;
             app.http.tabs.active = None;
             app.diffs.focus(k, active);
@@ -409,12 +428,24 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: TabAction) {
         TabAction::DiffClose(k) => app.diffs.close(k),
         TabAction::DataFocus(k) => {
             let active = app.ws.active_buffer().map(|b| b.id);
+            app.db.modeler.active = None;
             app.diffs.active = None;
             app.http.tabs.active = None;
             app.db.tabs.focus(k, active);
         }
         TabAction::DataClose(k) => app.db.tabs.request_close(k),
-        TabAction::HttpFocus(k) => crate::http_client::focus_tab(app, k),
+        TabAction::HttpFocus(k) => {
+            app.db.modeler.active = None;
+            crate::http_client::focus_tab(app, k);
+        }
+        TabAction::DiagramFocus(k) => {
+            let active = app.ws.active_buffer().map(|b| b.id);
+            app.diffs.active = None;
+            app.db.tabs.active = None;
+            app.http.tabs.active = None;
+            app.db.modeler.focus(k, active);
+        }
+        TabAction::DiagramClose(k) => app.db.modeler.close(k),
         TabAction::HttpClose(k) => crate::http_client::close_tab(app, k),
         TabAction::Close(i) => app.request_close_tab(i),
         TabAction::CloseOthers(i) => app.request_close_others(i),

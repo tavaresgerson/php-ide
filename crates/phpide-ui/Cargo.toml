@@ -15,6 +15,7 @@ regex = "1"
 libc = "0.2"
 phpide-core = { path = "../phpide-core" }
 phpide-db = { path = "../phpide-db" }
+phpide-schema = { path = "../phpide-schema" }
 phpide-sql = { path = "../phpide-sql" }
 phpide-dbgp = { path = "../phpide-dbgp" }
 phpide-exec = { path = "../phpide-exec" }

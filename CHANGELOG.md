@@ -2,6 +2,84 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [0.27.0] — database modeler (2026-12-09)
+
+The database modeler (PLANO-3X, Phases 24 to 27): tables created and
+changed through a dialog with the DDL in sight, schema diagrams, and
+schema comparison with a migration script, on SQLite, PostgreSQL, MySQL
+and MariaDB.
+
+### Added — database modeler (Phase 24)
+
+- New crate `phpide-schema`: an editable table model (columns with
+  identity, defaults and comments; primary, foreign and unique keys;
+  indexes by column or expression, partial where the server has them;
+  checks) read from the introspection, with the servers' differences of
+  form removed (MariaDB's `int(11)` and JSON stored as `LONGTEXT`,
+  PostgreSQL's `serial` and casts, MySQL's unquoted defaults, escaped
+  checks and RESTRICT/NO ACTION).
+- `CREATE`, `ALTER` and `DROP TABLE` for SQLite, PostgreSQL, MySQL and
+  MariaDB from the smallest diff between two versions of a table; foreign
+  keys always as table clauses in MySQL/MariaDB; in SQLite, what `ALTER
+  TABLE` cannot do rebuilds the table (create, copy, swap, indexes and
+  triggers again), shown in full.
+- The DDL is checked by a round trip on the four servers (create, and
+  every kind of alter, read back to the same model), in the `database` CI
+  job.
+- SQLite's introspection keeps each index's `CREATE INDEX` text.
+
+### Added — schema comparison and migration (Phase 27)
+
+- Compare With… on a schema opens a comparison tab: the source (a schema
+  of any data source, or a DDL file) against the target (a schema of any
+  data source). Tables are sorted into those to create, to change and
+  only in the target; each change can be picked or left out, and a column
+  that only changed its name is offered as a rename (refused, it becomes a
+  drop and an add). Dropping a table is never picked by default.
+- The selected table's DDL on both sides, line by line; the migration
+  script, written in an order every server accepts (changes to existing
+  tables, new tables, new foreign keys, drops), editable, opened in a
+  console or run on the target (D23). The target is read again and
+  compared after the run.
+- DDL files (`pg_dump --schema-only`, `mysqldump --no-data`, SQLite's
+  `.schema`, the modeler's own) are read into tables: `CREATE TABLE`,
+  `CREATE INDEX`, `ALTER TABLE … ADD CONSTRAINT`, identities and
+  `COMMENT ON`.
+
+### Added — schema diagrams (Phase 26)
+
+- Diagram… on a schema in the Database tool window opens a tab with the
+  tables as boxes (columns, types, key marks) and the foreign keys as
+  lines with crow's foot cardinality, drawn by the IDE itself. Hovering or
+  selecting a table lights its relations and fades the rest.
+- Arrange lays the tables out in layers (referenced tables to the left);
+  boxes are dragged by hand; the layout and the detail (all columns or
+  keys only) are kept in `.phpide/diagrams/<source>.<schema>.json`, shared
+  with the project. Tables new in the database get a place when the schema
+  is read again; removed ones go, with a notice.
+- Zoom (Ctrl+scroll or pinch), pan (scroll or drag the background), fit to
+  window, a minimap when part of the diagram is out of sight, and Find a
+  table. Double click opens Modify Table…; New Table and Link Tables (two
+  clicks: the referencing table, then the referenced one) go through the
+  table dialog with the foreign key filled in.
+- Export as PNG (the snapshot renderer) or SVG, next to the diagram's file.
+- A 500-table schema pans in 1.0 ms per frame (median, release build).
+
+### Added — table editor (Phase 25)
+
+- Database tool window: New › Table… on a schema and Modify Table…
+  (Ctrl+F6) on a table, for SQLite, PostgreSQL, MySQL and MariaDB. Tabs
+  for columns, keys, foreign keys, indexes and checks; the DDL preview is
+  always in sight and follows every change (a renamed column is a rename,
+  and its keys, indexes and checks follow it). Execute runs the script in
+  one transaction on SQLite and PostgreSQL; MySQL and MariaDB ask first
+  and run it statement by statement, stopping at the first error. The
+  server's error stays in the dialog with the statement that failed;
+  read-only data sources refuse; Open in Console opens the script instead.
+- The dialog is the first component in Model–View–Update form; its
+  common types (`modeler/mvu.rs`) are the ones the rest of the interface
+  will adopt.
+
 ## [0.26.0] — limitations removed (2026-12-09)
 
 The known limitations of the HTTP Client, the databases and the frontend

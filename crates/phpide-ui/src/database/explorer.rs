@@ -755,6 +755,20 @@ pub(crate) enum Action {
     FilterClear,
     /// Redis and MongoDB (Phase 22).
     Nosql(super::nosql::NosqlAction),
+    /// New › Table… in a schema (the modeler, Phase 25): source, schema.
+    NewTable(String, String),
+    /// Modify Table… of a table node (Ctrl+F6).
+    ModifyTable(Node),
+    /// Diagram… of a schema (Phase 26): source, schema.
+    Diagram(String, String),
+    /// Compare With… of a schema (Phase 27): source, schema.
+    Compare(String, String),
+}
+
+/// Whether the modeler supports the node's data source (D24).
+fn modeled(db: &DatabaseState, node: &Node) -> bool {
+    db.source(node.source())
+        .is_some_and(|source| crate::modeler::service::dialect_of(source.driver, None).is_some())
 }
 
 /// The routine or table behind an object node.
@@ -1141,6 +1155,24 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             if menu_item(ui, Some(IconId::Copy), "Copy Name", "Ctrl+C", true).clicked() {
                 push(ui, actions, Action::Copy(schema.clone()));
             }
+            if crate::modeler::service::dialect_of(
+                db.source(id).map_or(DriverKind::Fake, |s| s.driver),
+                None,
+            )
+            .is_some()
+            {
+                menu_submenu(ui, Some(IconId::Plus), "New", true, |ui| {
+                    if menu_item(ui, Some(IconId::Table), "Table…", "", !read_only).clicked() {
+                        push(ui, actions, Action::NewTable(id.clone(), schema.clone()));
+                    }
+                });
+                if menu_item(ui, Some(IconId::Schema), "Diagram…", "", true).clicked() {
+                    push(ui, actions, Action::Diagram(id.clone(), schema.clone()));
+                }
+                if menu_item(ui, Some(IconId::Diff), "Compare With…", "", true).clicked() {
+                    push(ui, actions, Action::Compare(id.clone(), schema.clone()));
+                }
+            }
             menu_separator(ui);
             if menu_item(ui, Some(IconId::Import), "Import Data…", "", !read_only).clicked() {
                 push(ui, actions, Action::Import(node.clone()));
@@ -1170,6 +1202,19 @@ fn context_menu(db: &DatabaseState, ui: &mut egui::Ui, node: &Node, actions: &mu
             }
             if menu_item(ui, Some(IconId::Code), "Generate DDL", "Ctrl+B", true).clicked() {
                 push(ui, actions, Action::Ddl(node.clone()));
+            }
+            if *kind == ObjectKind::Table
+                && modeled(db, node)
+                && menu_item(
+                    ui,
+                    Some(IconId::Edit),
+                    "Modify Table…",
+                    "Ctrl+F6",
+                    !read_only,
+                )
+                .clicked()
+            {
+                push(ui, actions, Action::ModifyTable(node.clone()));
             }
             if kind.has_data() {
                 menu_separator(ui);
@@ -1329,6 +1374,11 @@ fn keyboard(db: &DatabaseState, ctx: &egui::Context, rows: &[Row], actions: &mut
                             actions.push(Action::Ddl(node));
                         }
                     }
+                    egui::Key::F6 if modifiers.command => {
+                        if let Some(node @ Node::Object(_, _, ObjectKind::Table, _)) = node {
+                            actions.push(Action::ModifyTable(node));
+                        }
+                    }
                     egui::Key::D if modifiers.command => {
                         if let Some(Node::Source(id)) = node {
                             actions.push(Action::Duplicate(id));
@@ -1461,6 +1511,7 @@ pub(crate) fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     }
     keyboard(&app.db, &ctx, &rows, &mut actions);
     super::dialog::show(app, &ctx);
+    crate::modeler::service::show(app, &ctx);
     confirmations(app, &ctx, &mut actions);
     for action in actions {
         apply(app, &ctx, action);
@@ -1644,6 +1695,18 @@ pub(crate) fn apply(app: &mut PhpIdeApp, ctx: &egui::Context, action: Action) {
             _ => {}
         },
         Action::Nosql(action) => super::nosql::apply(app, action),
+        Action::NewTable(id, schema) => crate::modeler::service::open_new(db, &id, &schema),
+        Action::Diagram(id, schema) => crate::modeler::diagram::service::open(app, &id, &schema),
+        Action::Compare(id, schema) => crate::modeler::compare::service::open(app, &id, &schema),
+        Action::ModifyTable(node) => {
+            if let Node::Object(id, schema, ObjectKind::Table, table) = &node {
+                if db.source(id).is_some_and(|s| s.read_only) {
+                    db.status = "The data source is read-only".into();
+                } else {
+                    crate::modeler::service::open_modify(db, id, schema, table);
+                }
+            }
+        }
         Action::Dump(node, restore) => match &node {
             Node::Source(id) => db.open_dump(id, None, None, restore),
             Node::Schema(id, schema) => db.open_dump(id, Some(schema), None, restore),

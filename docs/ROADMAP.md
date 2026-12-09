@@ -6,6 +6,27 @@ the shell are rebuilt. Each phase closes only with a screenshot, an
 interaction test and a measurement — a ticked box without that evidence does
 not count.
 
+## Order of work (2026-12-08)
+
+1. **Database modeler — Phases 24–28, next.** The maintainer moved it ahead
+   of the stabilization on 2026-12-08. It is new code in a crate and a UI
+   module of its own (`phpide-schema`, `phpide-ui/src/modeler/`), written
+   from the start with the stabilization's code rules (D33–D35), so it does
+   not add to the refactor of Phases 34–36. See [3.x](#3x).
+2. **Stabilization — Phases 29–36:** feature freeze and `v1.0.0`, a
+   feedback channel, data integrity, robustness, code rules, the refactor
+   to Model–View–Update, lean files and English documentation. See
+   [Stabilization](#stabilization--phases-29-to-36-after-the-modeler).
+3. **Everything else — after the freeze ends:** Phase 23 (WebSocket and
+   gRPC), the open limitations and the items under "Not scheduled yet", in
+   an order chosen then.
+
+Releases stay `0.x` until `v1.0.0` is tagged at the start of the freeze
+(step 29.5); the 3.0, 3.1 and 3.2 cuts of the modeler plan are milestones,
+not tags. The detailed plans are in the claude.ai project, in Portuguese:
+`PLANO-3X.md` (modeler) and `PLANO-ESTABILIZACAO.md` (stabilization);
+open defects in `PROBLEMAS.md`, limitations in `LIMITACOES.md`.
+
 ## Decisions
 
 - **Toolkit:** stay on Rust + egui/eframe; upgrade egui to the current stable
@@ -13,13 +34,26 @@ not count.
 - **Editor:** a custom widget (`phpide-editor` crate) replaces `egui::TextEdit`:
   rope as source of truth, only visible lines rendered, grouped undo,
   multi-cursor, incremental tree-sitter highlighting.
-- **Scope until v1.0:** PHP editing, intelligence, run/debug/test, Git.
-  Only the Welcome screen's Plugins and Learn tabs remain frozen behind the
+- **Scope of v1.0:** what is in the default build when the freeze starts
+  (Phase 29): PHP editing, intelligence, run/debug/test and Git (the core,
+  done on 2026-11-24), the 2.x database tools and HTTP Client, the
+  frontend language servers and the database modeler. SQL Server, Oracle,
+  ClickHouse and the frontend servers carry a Beta badge (D28). Only the
+  Welcome screen's Plugins and Learn tabs remain frozen behind the
   `experimental` Cargo feature. The Database tool window and the HTTP
   Client left it with the Phase 15 and Phase 19 gates (2.x); the frontend
   language servers and the Services tool window on 2026-12-01; Remote
   Host, Deployment and the Remote Development tab were removed that day
   (they did nothing). Frameworks, Docker and AI were never started.
+- **Platform:** Linux only, X11 and Wayland (D32, 2026-12-08: the code
+  that existed only for Windows was removed). macOS is not planned.
+- **Distribution:** GitHub releases only (D31, 2026-12-08): the `.deb`,
+  the AppImage, the Flatpak bundle and `SHA256SUMS` on `v*` tags, and a
+  nightly pre-release on every green push to `master`. No Snap Store,
+  Flathub or other store.
+- **Code:** Model–View–Update in the UI, size limits and English comments
+  (D33–D35, in the [stabilization](#stabilization--phases-29-to-36-after-the-modeler)),
+  for new code from the modeler on and for the rest in Phases 34–36.
 - **Design system first:** tokens, bundled fonts (Inter and JetBrains Mono,
   both OFL 1.1), [Tabler Icons](https://tabler.io/icons) (MIT) and shared
   components before any new screen.
@@ -439,11 +473,13 @@ manifest. The version
 stays 0.1.0 until the maintainer tags 1.0. The workflow itself did not run
 either: it was not in `.github/workflows/` (fixed in Phase 9).
 
-### After v1.0
+### Feature plans: 1.x, 2.x and 3.x
 
 The maintainer's post-1.0 list (2026-11-24). Each item is planned as a
 phase of its own, with the same rule as before: a gate through UI
-interaction tests and screenshots in the three themes.
+interaction tests and screenshots in the three themes. `v1.0.0` was never
+tagged, so 1.x, 2.x and 3.x are plan names, not versions: what is done
+here ships in `v1.0.0` (see [Order of work](#order-of-work-2026-12-08)).
 
 #### 1.x — Phases 9 to 13 (plan of 2026-11-25)
 
@@ -462,6 +498,9 @@ CI run.
       tree), refresh the gallery snapshots, tag `v1.0.0`.
   - **Done when:** CI passes on `master` with the `.deb` and AppImage as
     artifacts and the `v1.0.0` release is published.
+  - **Status (2026-12-08):** the workflow has run green on `master` since
+    2026-11-29 and publishes 0.x releases and the nightly; tagging
+    `v1.0.0` moved to step 29.5 of the stabilization, after the modeler.
 - [x] **Phase 10 — Icons and menus (M) — done (2026-11-25).**
   - `CommandSpec` gains `icon`, shared by the main menu, Find Action,
     Search Everywhere and buttons; a test requires an icon on every menu
@@ -731,24 +770,51 @@ CI run.
 
 #### 3.x
 
-- [ ] **Database modeler** (moved out of the 2.x database item on
-      2026-11-28: it is practically a tool of its own; planned in phases
-      24–28 of `PLANO-3X.md`, independent of the 2.x plan — it does not
-      wait for phases 21 and 23), in the spirit of the JetBrains
-      modeler, MySQL Workbench and ChartDB: database diagrams (tables and
-      relations) generated from a schema and editable, with the layout
-      saved in the project and PNG/SVG export; create and alter tables,
-      columns, keys and indexes through dialogs that show the DDL before
-      running it; schema compare and migration script between two data
-      sources (later, Laravel/Doctrine migrations generated from the
-      compare). Builds on the catalog introspection and read-only DDL
-      already in `phpide-db`.
+- [ ] **Database modeler — next (2026-12-08), before the stabilization.**
+      Moved out of the 2.x database item on 2026-11-28 (it is practically
+      a tool of its own) and planned in Phases 24–28 of `PLANO-3X.md`, in
+      the spirit of the JetBrains modeler, MySQL Workbench and ChartDB.
+      Builds on the catalog introspection and read-only DDL already in
+      `phpide-db`; SQLite, PostgreSQL and MySQL/MariaDB first. Decisions
+      D21–D25 of that plan: a new crate, `phpide-schema` (model, DDL per
+      dialect, diff and migration script; no UI, no connection) and a UI
+      module of its own, without changing what 2.x delivers; diagrams
+      saved in `.phpide/diagrams/` (shareable in Git, no secrets); nothing
+      runs without the DDL shown first; diagrams drawn by the IDE itself
+      (no Graphviz).
+  - **Phase 24 — Editable model and DDL per dialect (L):** the model built
+    from the introspection; `CREATE`, `ALTER` and `DROP` per dialect, the
+    smallest list of `ALTER`s between two versions of a table, SQLite's
+    table rebuild where it cannot alter; round-trip tests on the four
+    databases.
+  - **Phase 25 — Create and alter tables through dialogs (M):** Columns,
+    Keys, Foreign Keys, Indexes and Checks tabs with the DDL always
+    visible; Execute in a transaction where DDL is transactional,
+    statement by statement with a warning on MySQL/MariaDB; New › Table…
+    and Modify Table… (Ctrl+F6) in the explorer.
+  - **Phase 26 — Diagrams (L):** generated from a schema or chosen tables,
+    relations with cardinality, automatic layered layout and free layout
+    saved in the project, zoom, minimap, search, editing (new table,
+    column, relation) through the Phase 25 dialog, PNG and SVG export; a
+    500-table schema measured. **Closes the 3.0 milestone.**
+  - **Phase 27 — Schema compare and migration script (L):** two data
+    sources, two schemas or a schema and a DDL file; a tree of
+    differences, the DDL side by side, an editable migration script with
+    the differences to include, renames offered as renames. **Closes the
+    3.1 milestone** and the modeler item.
+  - **Phase 28 — Laravel and Doctrine migrations (M)** generated from the
+    compare, run by the framework in the gate. **Closes the 3.2
+    milestone.**
+  - **Code rules from the start:** the modeler follows D33–D35 of the
+    stabilization (Model–View–Update, size limits, English comments). Its
+    first component defines the shared MVU types that Phase 34.1 then
+    adopts for the whole UI.
   - **Done when:** a gate against SQLite (always) and PostgreSQL/MySQL in
     containers (CI) creates a schema from the modeler, compares it with
     another schema and applies the migration, with diagram screenshots in
     the three themes.
 
-#### Frontend language servers (2026-12-01, version to be placed in 3.x)
+#### Frontend language servers (2026-12-01, in v1.0 with a Beta badge)
 
 - [x] TypeScript/JavaScript through the project's TypeScript: TypeScript
       7's own server (`tsc --lsp --stdio`) or typescript-language-server
@@ -787,24 +853,144 @@ CI run.
 
 #### Not scheduled yet
 
-Not started, to be ordered later: framework support (Laravel/Symfony),
-Docker.
+Not started, to be ordered after the freeze: framework support
+(Laravel/Symfony), Docker.
+
+### Stabilization — Phases 29 to 36 (after the modeler)
+
+Plan of 2026-12-08 (`PLANO-ESTABILIZACAO.md`), every decision confirmed by
+the maintainer that day; it starts when the modeler (Phases 24–28) is done.
+It trades new features for fewer defects, readable code and real use, and
+it closes by the exit criteria below, not by its last phase. On
+2026-12-08: about 233,000 lines of Rust (107,000 in `phpide-ui`), about
+1,200 `unwrap()` outside tests, 122 of 366 files above 500 lines of
+production code, no outside users yet.
+
+**Decisions**
+
+- **D26 — Feature freeze** from Phase 29 until the exit criteria: only bug
+  fixes, security, packaging, tests and refactoring that keeps behavior.
+  Feature requests become issues labelled `after-stabilization`; a
+  limitation only if it loses data or crashes. The one exception is files
+  that are not UTF-8 (31.5), which keep real projects from opening.
+- **D27 — `v1.0.0` at the start of the freeze** (step 29.5), with the
+  modeler in it; fixes then ship as 1.0.x.
+- **D28 — Beta badge** on SQL Server, Oracle, ClickHouse and the frontend
+  language servers, and a Status section in the README.
+- **D29 — Fix order:** data loss; crashes and frozen windows; the PHP core
+  (editor, intelligence, run/debug/test, Git); database tools and HTTP
+  Client; Beta areas.
+- **D30 — Feedback without telemetry:** nothing leaves the machine on its
+  own; Report a Problem shows the text, the user edits it, the browser
+  opens the issue.
+- **D31 — GitHub releases only; D32 — Linux only:** see
+  [Decisions](#decisions).
+- **D33 — Model–View–Update in the UI.** Each component has a `State`
+  (no egui), a `view` that only draws and returns `Action`s (no I/O, no
+  services, no other component's state) and an `update` that applies an
+  action or a service event and returns `Effect`s (no egui, tested without
+  a UI); services run the effects in the background and send events back.
+  Chosen because egui is immediate mode — no retained widgets or data
+  binding, which MVC and MVVM assume — and the code already does part of
+  it (`Action` enums in the Project view, the Database Explorer, the data
+  tabs and the HTTP Client panel; `Command`/`Event` in the database
+  worker). Command (the command registry), Strategy (database drivers,
+  language servers), Ports and Adapters (`Host`, `SecretStore`, `DocStore`,
+  `FileSystem`) and Observer (job channels) are named where they are used.
+- **D34 — Size limits** for production code: files up to 500 lines, with
+  tests in a file of their own; functions up to 60 lines
+  (`clippy::too_many_lines`); up to 7 parameters
+  (`clippy::too_many_arguments`); one folder per area in `phpide-ui`.
+  Exceptions only for generated code and data tables, listed in
+  `docs/CODE-GUIDE.md`.
+- **D35 — English comments, only where they help:** `//!` on every
+  module, `///` on every public item, body comments only for the why; no
+  comments that repeat the code, no history (that goes in the commit), no
+  commented-out code.
+
+**Phases**
+
+- [ ] **Phase 29 — Freeze and `v1.0.0` (S):** merge the work in progress
+      into `master`; this file and the README with the freeze and a Status
+      section (stable and Beta); the open items of Phases 0 and 9 closed;
+      Beta badges; issue templates, labels and `SECURITY.md`; `v1.0.0`
+      tagged after the release checklist (30.2).
+  - **Done when:** the `v1.0.0` release is published by the CI with the
+    `.deb`, the AppImage, the Flatpak and `SHA256SUMS`.
+- [ ] **Phase 30 — Feedback and daily use (S, then ongoing):**
+      Help › Report a Problem… (version, distribution, install type, PHP
+      language server, last crash report and log lines, shown and editable,
+      then opened as a GitHub issue); `docs/RELEASE-CHECKLIST.md` run on
+      the nightly before every tag; the maintainer uses only PHP IDE for
+      PHP work; issues triaged weekly; an announcement after `v1.0.0`.
+- [ ] **Phase 31 — File and editor integrity (M):** property tests of the
+      text model and the editor (edits, multiple carets, Unicode, CRLF,
+      undo/redo); nightly fuzzing of file reading, change sets, LSP and
+      DBGp messages and the SQL splitter; saving keeps the file's mode,
+      symlinks and hard links (P-19); killing the IDE while typing and
+      saving leaves no truncated file and loses nothing older than 2 s;
+      files that are not UTF-8 open and save in their own encoding (P-20).
+- [ ] **Phase 32 — Robustness (L):** a CI ratchet on `unwrap`/`expect`
+      outside tests, zero in `phpide-core`, `phpide-editor`, `phpide-lsp`
+      and `phpide-dbgp`; background jobs catch their panics and report
+      them; opening and saving off the UI thread through a `FileSystem`
+      port; a nightly corpus of real projects (Laravel, Symfony,
+      WordPress, Magento) with time, memory and frame budgets; a weekly
+      two-hour session (memory, file descriptors, orphan processes); a
+      weekly flaky-test run.
+- [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
+      (MVU with a small component end to end, the patterns, the limits,
+      the comment rules, the folder layout); a script that measures file
+      and function size, parameters, Portuguese comments and loose files,
+      with a baseline that may only shrink; `[workspace.lints]`,
+      `clippy.toml`, `missing_docs` and `cargo doc` without warnings in
+      the CI.
+- [ ] **Phase 34 — Model–View–Update in the UI (L):** the shared MVU
+      types (from the modeler); the Project view as the pilot and the
+      reference; `PhpIdeApp` (115 fields) as the composition root; one
+      area at a time — shell, editor, PHP intelligence, run/debug/test,
+      Git, Settings, database, HTTP Client, frontend; a guard test (no
+      `view` calls a service, the file system, a process or the network;
+      no `update` uses egui). Gates stay green and reference screenshots
+      do not change.
+- [ ] **Phase 35 — Lean files and crates (L):** feature folders in
+      `phpide-ui`, nothing loose at its root but the entry point; tests and
+      gates out of production files; the large files split by
+      responsibility (`graphql.rs`, `nosql_tabs.rs`, `transfer.rs`,
+      `request_view.rs`, the editor's `widget.rs`, `script_crypto.rs`,
+      `introspect.rs`, `phpide-lsp`); database, HTTP Client, frontend and
+      design as crates of their own, with build times measured.
+- [ ] **Phase 36 — Comments and teaching documentation (M):** comments in
+      English (about 1,460 lines in 90 files today); module and public
+      item docs; `docs/ARCHITECTURE.md` with the MVU flow;
+      `docs/CODE-TOUR.md` (opening a file, Go to Definition, running a
+      PHPUnit test, end to end); `CONTRIBUTING.md` and ten good first
+      issues.
+
+Phases 29 and 30 start together; 31, 32 and 33 can run in parallel; 34,
+35 and 36 need them and run together, one area at a time.
+
+**Exit criteria** (all at once): Phases 29–36 closed; four weeks without
+an open data-loss or reproducible crash issue, counted after the last
+refactor reaches `master`; the real-project corpus green for 14 nights in
+a row; no flaky test in the weekly run; every outside issue triaged within
+7 days; at least 20 people besides the maintainer using the IDE (distinct
+people in issues and discussions). After that, the ratchets, the
+architecture guard and the corpus stay on for every new phase.
 
 ## Deferred work
 
 Everything postponed in Phases 0–7, in one place (2026-11-24). The
 Portuguese plan in the claude.ai project keeps the same list.
 
-### After v1.0, not scheduled yet
+### After the stabilization, not scheduled yet
 
-On top of the 1.x/2.x/3.x list above:
+On top of the feature plans above:
 
 - Editor and intelligence: code font ligatures (the text engine does not
   shape them; off by decision today).
 - Terminal: mouse reporting to programs; its own window (dropped from 1.x by the maintainer)
   (1.x).
-- Packaging: Flathub submission (offline cargo sources). (The Flatpak
-  runtime moved to 26.08, supported until 2028-09, on 2026-11-29.)
 - Recent Locations with syntax colors in the snippets; IntelliJ `.icls`
   color scheme import.
 - Git: line-by-line staging inside a hunk; editing the right side of a
@@ -819,7 +1005,11 @@ On top of the 1.x/2.x/3.x list above:
   patterns), RF-HL-05 (UI for custom file types), RF-HL-06 (user TextMate
   grammars), RF-HL-07 (configurable ignore patterns), RF-UI-07 (mnemonic
   bookmarks).
-- Not planned: RF-PRJ-13 (macOS-only in PhpStorm).
+- Not planned: RF-PRJ-13 (macOS-only in PhpStorm); Windows and macOS
+  versions (D32); store packages — Snap Store, Flathub and others — and
+  the Flathub submission that was deferred here (D31; the Flatpak bundle
+  stays in the GitHub releases, on runtime 26.08, supported until
+  2028-09).
 
 ## Known issues carried over
 
@@ -827,6 +1017,12 @@ On top of the 1.x/2.x/3.x list above:
   count action is pending (Phase 17).
 - MariaDB stores JSON as LONGTEXT: its documents read as text (MySQL's
   as JSON).
+- Saving writes a new file over the old one: an executable such as
+  `artisan` or `bin/console` loses its execute bit, and a symlink becomes
+  a plain file (P-19, found in the code on 2026-12-08; the fix is step
+  31.3).
+- A file that is not valid UTF-8 (ISO-8859-1, Windows-1252) does not open
+  (P-20, found in the code on 2026-12-08; the fix is step 31.5).
 
 ## Baseline results
 

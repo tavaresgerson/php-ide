@@ -15,7 +15,6 @@ pub mod theme;
 #[allow(dead_code)]
 pub mod tokens;
 
-#[cfg(test)]
 pub(crate) mod snapshot;
 
 pub use theme::{current, install, Theme, ThemeId};
