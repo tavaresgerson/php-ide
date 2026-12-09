@@ -23,6 +23,7 @@ pub enum ToolWindow {
     Database,
     Notifications,
     HttpClient,
+    Modeler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub fn dock(
 }
 
 impl ToolWindow {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
     pub const ALL: [ToolWindow; Self::COUNT] = [
         ToolWindow::Project,
         ToolWindow::Bookmarks,
@@ -123,6 +124,7 @@ impl ToolWindow {
         ToolWindow::Database,
         ToolWindow::Notifications,
         ToolWindow::HttpClient,
+        ToolWindow::Modeler,
     ];
 
     pub fn title(self) -> &'static str {
@@ -142,6 +144,7 @@ impl ToolWindow {
             ToolWindow::Database => "Database",
             ToolWindow::Notifications => "Notifications",
             ToolWindow::HttpClient => "HTTP Client",
+            ToolWindow::Modeler => "Modeler",
         }
     }
 
@@ -162,6 +165,7 @@ impl ToolWindow {
             ToolWindow::Database => IconId::Database,
             ToolWindow::Notifications => IconId::Notifications,
             ToolWindow::HttpClient => IconId::HttpClient,
+            ToolWindow::Modeler => IconId::Modeler,
         }
     }
 
@@ -179,7 +183,8 @@ impl ToolWindow {
             ToolWindow::Structure
             | ToolWindow::Hierarchy
             | ToolWindow::Database
-            | ToolWindow::HttpClient => Anchor::Right,
+            | ToolWindow::HttpClient
+            | ToolWindow::Modeler => Anchor::Right,
             _ => Anchor::Bottom,
         }
     }

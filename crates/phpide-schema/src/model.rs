@@ -8,9 +8,10 @@
 use serde::{Deserialize, Serialize};
 
 /// The SQL dialects the modeler writes (D24).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Dialect {
     Sqlite,
+    #[default]
     PostgreSql,
     MySql,
     MariaDb,
@@ -44,6 +45,25 @@ impl Dialect {
             Dialect::MariaDb => "MariaDB",
         }
     }
+
+    /// The dialect a label names (DBML's `database_type`, any case).
+    pub fn from_label(label: &str) -> Option<Dialect> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "sqlite" | "sqlite3" => Some(Dialect::Sqlite),
+            "postgresql" | "postgres" | "pg" => Some(Dialect::PostgreSql),
+            "mysql" => Some(Dialect::MySql),
+            "mariadb" => Some(Dialect::MariaDb),
+            _ => None,
+        }
+    }
+
+    /// All dialects, in menu order.
+    pub const ALL: [Dialect; 4] = [
+        Dialect::PostgreSql,
+        Dialect::MySql,
+        Dialect::MariaDb,
+        Dialect::Sqlite,
+    ];
 }
 
 /// A base table (views are not modeled).

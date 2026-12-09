@@ -14,6 +14,7 @@ pub fn show(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
         ToolWindow::Database => 360.0,
         ToolWindow::Services => 380.0,
         ToolWindow::HttpClient => 320.0,
+        ToolWindow::Modeler => 300.0,
         ToolWindow::Commit => 330.0,
         ToolWindow::VersionControl => 300.0,
         _ => 240.0,
@@ -33,6 +34,7 @@ fn panel(app: &mut PhpIdeApp, ui: &mut egui::Ui, tw: ToolWindow) {
         ToolWindow::Database => database(app, ui),
         ToolWindow::Notifications => notifications(app, ui),
         ToolWindow::HttpClient => crate::http_client::show(app, ui),
+        ToolWindow::Modeler => crate::modeler::model_editor::panel::show(app, ui),
         _ => {}
     }
 }

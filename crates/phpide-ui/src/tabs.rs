@@ -445,7 +445,7 @@ fn run(app: &mut PhpIdeApp, ctx: &egui::Context, action: TabAction) {
             app.http.tabs.active = None;
             app.db.modeler.focus(k, active);
         }
-        TabAction::DiagramClose(k) => app.db.modeler.close(k),
+        TabAction::DiagramClose(k) => crate::modeler::model_editor::service::request_close(app, k),
         TabAction::HttpClose(k) => crate::http_client::close_tab(app, k),
         TabAction::Close(i) => app.request_close_tab(i),
         TabAction::CloseOthers(i) => app.request_close_others(i),

@@ -206,6 +206,27 @@ icons! {
     Example => "example", "bookmarks", "Saved example";
     Cookie => "cookie", "cookie", "Cookies";
     Variable => "variable", "variable", "Variable";
+    Pointer => "pointer", "pointer", "Select";
+    Hand => "hand", "hand-stop", "Hand";
+    TableAdd => "table-add", "table-plus", "New table";
+    RelationOneToOne => "relation-one-to-one", "relation-one-to-one", "One-to-one relation";
+    RelationOneToMany => "relation-one-to-many", "relation-one-to-many", "One-to-many relation";
+    RelationManyToMany => "relation-many-to-many", "relation-many-to-many", "Many-to-many relation";
+    Area => "area", "square-dashed", "Area";
+    StickyNote => "sticky-note", "note", "Note";
+    Arrange => "arrange", "sitemap", "Arrange";
+    AlignLeft => "align-left", "layout-align-left", "Align left";
+    AlignTop => "align-top", "layout-align-top", "Align top";
+    DistributeHorizontal => "distribute-horizontal", "layout-distribute-horizontal", "Distribute horizontally";
+    DistributeVertical => "distribute-vertical", "layout-distribute-vertical", "Distribute vertically";
+    ZoomIn => "zoom-in", "zoom-in", "Zoom in";
+    ZoomOut => "zoom-out", "zoom-out", "Zoom out";
+    Fit => "fit", "arrows-maximize", "Fit to window";
+    ColorSwatch => "color-swatch", "color-swatch", "Color";
+    Enum => "enum", "list-letters", "Enum";
+    Modeler => "modeler", "file-database", "Database model";
+    DatabaseImport => "database-import", "database-import", "Import from database";
+    DatabaseExport => "database-export", "database-export", "Create in database";
 }
 
 /// Neutral fallback: a circle with a dot.

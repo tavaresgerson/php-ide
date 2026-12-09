@@ -9,3 +9,4 @@ description = "Database modeler core (PLANO-3X, D21): editable table model, DDL 
 # Only the catalog types of the introspection (24.1); no session is opened here.
 phpide-db = { path = "../phpide-db" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"

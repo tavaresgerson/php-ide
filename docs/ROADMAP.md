@@ -6,13 +6,21 @@ the shell are rebuilt. Each phase closes only with a screenshot, an
 interaction test and a measurement — a ticked box without that evidence does
 not count.
 
-## Order of work (2026-12-08)
+## Order of work (2026-12-09)
 
-1. **Database modeler — Phases 24–28, next.** The maintainer moved it ahead
-   of the stabilization on 2026-12-08. It is new code in a crate and a UI
-   module of its own (`phpide-schema`, `phpide-ui/src/modeler/`), written
-   from the start with the stabilization's code rules (D33–D35), so it does
-   not add to the refactor of Phases 34–36. See [3.x](#3x).
+1. **Database modeler — Phases 39–41, next** (37 and 38 done on
+   2026-12-09: the DBML model and the Modeler tool window with its
+   editor). The maintainer moved it
+   ahead of the stabilization on 2026-12-08. Part 1 (Phases 24–27) shipped
+   in `v0.27.0`; the Laravel and Doctrine migrations (Phase 28) were
+   dropped on 2026-12-09 — the IDE does not need that level of integration
+   with a framework. The same day the modeler became a tool of its own,
+   like the HTTP Client (Part 2, Phases 37–41): models kept in the project
+   as DBML, drawn from scratch or imported from a database, an SQL dump or
+   another DBML, and synchronized with a database. It is new code in a
+   crate and a UI module of its own (`phpide-schema`,
+   `phpide-ui/src/modeler/`), written from the start with the
+   stabilization's code rules (D33–D35). See [3.x](#3x).
 2. **Stabilization — Phases 29–36:** feature freeze and `v1.0.0`, a
    feedback channel, data integrity, robustness, code rules, the refactor
    to Model–View–Update, lean files and English documentation. See
@@ -22,7 +30,7 @@ not count.
    an order chosen then.
 
 Releases stay `0.x` until `v1.0.0` is tagged at the start of the freeze
-(step 29.5); the 3.0, 3.1 and 3.2 cuts of the modeler plan are milestones,
+(step 29.5); the 3.0 to 3.3 cuts of the modeler plan are milestones,
 not tags. The detailed plans are in the claude.ai project, in Portuguese:
 `PLANO-3X.md` (modeler) and `PLANO-ESTABILIZACAO.md` (stabilization);
 open defects in `PROBLEMAS.md`, limitations in `LIMITACOES.md`.
@@ -479,7 +487,7 @@ The maintainer's post-1.0 list (2026-11-24). Each item is planned as a
 phase of its own, with the same rule as before: a gate through UI
 interaction tests and screenshots in the three themes. `v1.0.0` was never
 tagged, so 1.x, 2.x and 3.x are plan names, not versions: what is done
-here ships in `v1.0.0` (see [Order of work](#order-of-work-2026-12-08)).
+here ships in `v1.0.0` (see [Order of work](#order-of-work-2026-12-09)).
 
 #### 1.x — Phases 9 to 13 (plan of 2026-11-25)
 
@@ -770,7 +778,7 @@ CI run.
 
 #### 3.x
 
-- [ ] **Database modeler — next (2026-12-08), before the stabilization.**
+- [x] **Database modeler, Part 1 — Phases 24–27 (`v0.27.0`).**
       Moved out of the 2.x database item on 2026-11-28 (it is practically
       a tool of its own) and planned in Phases 24–28 of `PLANO-3X.md`, in
       the spirit of the JetBrains modeler, MySQL Workbench and ChartDB.
@@ -802,17 +810,75 @@ CI run.
     differences, the DDL side by side, an editable migration script with
     the differences to include, renames offered as renames. **Closes the
     3.1 milestone** and the modeler item.
-  - **Phase 28 — Laravel and Doctrine migrations (M)** generated from the
-    compare, run by the framework in the gate. **Closes the 3.2
-    milestone.**
+  - ~~**Phase 28 — Laravel and Doctrine migrations (M)**~~ — **cancelled
+    on 2026-12-09** (decision D36 of `PLANO-3X.md`): the IDE does not need
+    that level of integration with a framework, so the modeler stops at
+    SQL — the migration script of Phase 27, opened in a console or run on
+    the target. Framework migrations, entities and models generated from
+    the database are out of scope, not just postponed.
+- [ ] **Part 2 — the modeler as a tool of its own (2026-12-09), next.**
+      The maintainer asked for a standalone tool, like the HTTP Client,
+      with requirements taken from MySQL Workbench and ChartDB. Decisions
+      D37–D39 of `PLANO-3X.md`: a **Modeler** tool window on the right
+      with the project's models (found by a background scan; the home
+      folder without a project), each opened in a tab in place of the
+      editor, working without a project or a data source; the model is a
+      `<name>.dbml` file (the open format of dbdiagram.io, also read and
+      written by ChartDB) with positions, sizes and the view in
+      `<name>.dbml.layout.json` beside it, rewritten minimally (unchanged
+      blocks byte for byte, unknown blocks kept); one canvas for a model
+      file and for a connected schema (Phase 26's Diagram…), edits to a
+      file undoable and saved with Ctrl+S, edits to a schema run as DDL
+      (D23).
+  - **Phase 37 — The project's model in DBML (L):** model with enums,
+    areas (`TableGroup`), sticky notes and relations with DBML
+    cardinality; DBML reader and writer (the full syntax: refs in every
+    form, composite and expression indexes, checks, enums, multi-line
+    notes, comments); the layout file; the model to SQL per dialect
+    (enums per dialect, type translation to another dialect) and back
+    from the catalog or **an SQL dump of any of the four databases**;
+    round trips on the four servers. **Done (2026-12-09):** `dbml`
+    and `dbmodel` in `phpide-schema`; `model_round_trip` creates each
+    model on SQLite, PostgreSQL 17, MySQL 8.4 and MariaDB 11.4, reads it
+    back and reads the servers' own dumps.
+  - **Phase 38 — Modeler tool window and model editor (L):** the model
+    tree; New Model… from scratch, **from an SQL file or pasted SQL**,
+    from a data source's schema or from an example; a tab with Outline,
+    canvas and Inspector; tools Select, Hand, Table, Relationship (1:1,
+    1:N, N:M with a junction table), Area and Note; drag from column to
+    column to create a foreign key, quick edit on the canvas, the Phase 25
+    dialog in model mode, multi-select, align, colors, undo/redo, Ctrl+S.
+    A 500-table model measured. **Closes the 3.2 milestone.**
+    **Done (2026-12-09):** `gate_modeler` draws the model from scratch
+    through the window (tables placed and named on the canvas, a 1:N
+    relationship by dragging, undo and redo, a note, an area with a color,
+    Ctrl+S to the expected DBML, reopened in the same places) and creates
+    models from a pg_dump file and a pasted mysqldump; 500 tables at a
+    median of 4.1 ms a frame (worst 9.2 ms).
+  - **Phase 39 — DBML side by side (M):** a DBML panel in the IDE's own
+    editor (highlight, completion, errors), kept in sync with the canvas
+    both ways.
+  - **Phase 40 — Import and export (M):** import a schema, an SQL file or
+    another tool's DBML into an open model; export SQL for the model's or
+    another dialect, DBML, PNG/SVG and HTML or Markdown documentation of
+    the model.
+  - **Phase 41 — Synchronize with a database (L):** create the model in a
+    database, synchronize both ways per table and change (update
+    database, update model, ignore) with the Phase 27 engine; Diagram… on
+    a schema opens the same editor, with Save as Model…. **Closes the 3.3
+    milestone** and the modeler plan.
   - **Code rules from the start:** the modeler follows D33–D35 of the
     stabilization (Model–View–Update, size limits, English comments). Its
     first component defines the shared MVU types that Phase 34.1 then
     adopts for the whole UI.
-  - **Done when:** a gate against SQLite (always) and PostgreSQL/MySQL in
-    containers (CI) creates a schema from the modeler, compares it with
-    another schema and applies the migration, with diagram screenshots in
-    the three themes.
+  - **Done when:** Part 1 — a gate against SQLite (always) and
+    PostgreSQL/MySQL in containers (CI) creates a schema from the modeler,
+    compares it with another schema and applies the migration (done,
+    `gate_db_modeling`). Part 2 — `gate_modeler` draws a model from
+    scratch and from SQL dumps through the window and saves the expected
+    DBML; `gate_modeler_sync` creates a database from a model and
+    synchronizes both ways on the four databases; screenshots in the three
+    themes and a 500-table model within the frame budget.
 
 #### Frontend language servers (2026-12-01, in v1.0 with a Beta badge)
 
@@ -859,7 +925,7 @@ Not started, to be ordered after the freeze: framework support
 ### Stabilization — Phases 29 to 36 (after the modeler)
 
 Plan of 2026-12-08 (`PLANO-ESTABILIZACAO.md`), every decision confirmed by
-the maintainer that day; it starts when the modeler (Phases 24–28) is done.
+the maintainer that day; it starts when the modeler is done.
 It trades new features for fewer defects, readable code and real use, and
 it closes by the exit criteria below, not by its last phase. On
 2026-12-08: about 233,000 lines of Rust (107,000 in `phpide-ui`), about

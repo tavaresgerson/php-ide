@@ -49,6 +49,15 @@ pub(crate) enum Phase {
     },
 }
 
+/// A table of a model file (Phase 38) instead of a data source: Apply
+/// changes the model, nothing runs on a server.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModelTarget {
+    pub(crate) path: std::path::PathBuf,
+    /// The table's id in the model; `None` for a new table.
+    pub(crate) id: Option<u32>,
+}
+
 /// The table dialog: New Table… (no `original`) or Modify Table….
 #[derive(Debug, Clone)]
 pub(crate) struct TableDialog {
@@ -71,6 +80,8 @@ pub(crate) struct TableDialog {
     pub(crate) preview: Script,
     /// What keeps Execute disabled (an empty name, a column without type).
     pub(crate) problems: Vec<String>,
+    /// Editing a model's table, not a server's.
+    pub(crate) model: Option<ModelTarget>,
 }
 
 impl TableDialog {
@@ -144,12 +155,37 @@ impl TableDialog {
             phase: Phase::Editing,
             preview: Script::default(),
             problems: Vec::new(),
+            model: None,
         };
         dialog.refresh();
         dialog
     }
 
+    /// A table of a model (Phase 38): `id` None for a new one.
+    pub(crate) fn for_model(
+        target: ModelTarget,
+        dialect: Dialect,
+        table: Table,
+        tables: Vec<String>,
+    ) -> Self {
+        let mut dialog = match target.id {
+            Some(_) => Self::modify("", "", dialect, table, tables),
+            None => {
+                let origins = vec![None; table.columns.len()];
+                Self::with("", "", dialect, None, table, origins, tables)
+            }
+        };
+        dialog.model = Some(target);
+        dialog
+    }
+
     pub(crate) fn title(&self) -> String {
+        if self.model.is_some() {
+            return match &self.original {
+                None => "New Table".to_string(),
+                Some(table) => format!("Edit Table {}", table.name),
+            };
+        }
         match &self.original {
             None => format!("New Table in {}", self.schema),
             Some(table) => format!("Modify Table {}.{}", self.schema, table.name),
@@ -171,7 +207,7 @@ impl TableDialog {
     /// The preview and the problems, after any change.
     pub(crate) fn refresh(&mut self) {
         self.problems = self.check();
-        let schema = Some(self.schema.as_str());
+        let schema = (!self.schema.is_empty()).then_some(self.schema.as_str());
         self.preview = match &self.original {
             None => generator(self.dialect).create_table(schema, &self.table),
             Some(original) => {

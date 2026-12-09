@@ -116,7 +116,11 @@ impl PhpIdeApp {
             }
             Command::Save => match crate::http_client::front(self) {
                 Some(index) => crate::http_client::save_tab(self, index),
-                None => self.save_command(),
+                None => {
+                    if !crate::modeler::model_editor::service::save_front(self, ctx) {
+                        self.save_command();
+                    }
+                }
             },
             Command::SaveAll => self.save_all_command(),
             Command::NewFile => {
@@ -135,6 +139,8 @@ impl PhpIdeApp {
                     self.diffs.close(index);
                 } else if let Some(index) = self.http.tabs.active {
                     crate::http_client::close_tab(self, index);
+                } else if let Some(index) = crate::modeler::model_editor::service::front(self) {
+                    crate::modeler::model_editor::service::request_close(self, index);
                 } else {
                     self.request_close_active();
                 }
@@ -587,9 +593,9 @@ impl PhpIdeApp {
     pub(crate) fn any_dirty(&self) -> bool {
         self.ws.buffers.iter().any(|b| b.dirty)
     }
-    /// Shift×2 abre o Search Everywhere (edge da tecla Shift, janela de 400ms).
     /// Search Everywhere on Shift tapped twice. A tap is Shift pressed and
-    /// released alone: Shift+letters, Ctrl+Shift+F10 and the like do not count.
+    /// released alone: Shift+letters, Ctrl+Shift+F10, Shift+click (adding to
+    /// a selection) and the like do not count.
     pub(crate) fn detect_double_shift(&mut self, ctx: &egui::Context) {
         let (down, other_modifier, key_event) = ctx.input(|i| {
             (
@@ -598,7 +604,10 @@ impl PhpIdeApp {
                 i.events.iter().any(|e| {
                     matches!(
                         e,
-                        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::MouseWheel { .. }
                     )
                 }),
             )
@@ -719,6 +728,9 @@ impl PhpIdeApp {
         let http_tree = self.http.tree.active
             && self.tw.is_visible(ToolWindow::HttpClient)
             && !self.editors.editor_focused;
+        // And a model tab in front keeps the canvas's keys (Phase 38).
+        let model_front = crate::modeler::model_editor::service::front(self).is_some()
+            && !ctx.text_edit_focused();
         ctx.input_mut(|i| {
             for (shortcut, command) in &pairs {
                 if other_focus && command.is_text_command() {
@@ -728,6 +740,9 @@ impl PhpIdeApp {
                     continue;
                 }
                 if http_tree && crate::http_client::owns_shortcut(shortcut) {
+                    continue;
+                }
+                if model_front && crate::modeler::model_editor::owns_shortcut(shortcut) {
                     continue;
                 }
                 if terminal_focused

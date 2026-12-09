@@ -177,6 +177,7 @@ fn messages(dialog: &TableDialog, ui: &mut egui::Ui) {
 
 fn footer(dialog: &TableDialog, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     let (label, action) = match dialog.phase {
+        _ if dialog.model.is_some() => ("Apply", Action::Execute),
         Phase::Confirming => ("Execute Anyway", Action::ConfirmExecute),
         _ => ("Execute", Action::Execute),
     };
@@ -189,6 +190,9 @@ fn footer(dialog: &TableDialog, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     }
     if Button::new("Cancel").show(ui).clicked() {
         actions.push(Action::Cancel);
+    }
+    if dialog.model.is_some() {
+        return;
     }
     let console = Button::new("Open in Console").kind(ButtonKind::Secondary);
     if console

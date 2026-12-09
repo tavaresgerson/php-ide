@@ -93,6 +93,13 @@ pub(crate) enum Effect {
         schema: String,
         text: String,
     },
+    /// The model's table changed (model mode, Phase 38).
+    ApplyToModel {
+        path: std::path::PathBuf,
+        id: Option<u32>,
+        table: phpide_schema::Table,
+        renames: Vec<(String, String)>,
+    },
     /// Read the schema again (the explorer shows the change).
     Refresh {
         source: String,
@@ -258,6 +265,20 @@ impl TableDialog {
 
     /// Execute (D23): read-only sources refuse; MySQL and MariaDB ask first.
     fn execute(&mut self, confirmed: bool) -> Vec<Effect> {
+        if let Some(target) = &self.model {
+            if !self.can_execute() {
+                return Vec::new();
+            }
+            return vec![
+                Effect::ApplyToModel {
+                    path: target.path.clone(),
+                    id: target.id,
+                    table: self.table.clone(),
+                    renames: self.renames(),
+                },
+                Effect::Close,
+            ];
+        }
         if self.read_only {
             self.phase = Phase::Failed {
                 statement: None,

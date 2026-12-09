@@ -2,6 +2,66 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased]
+
+### Added — the Modeler, a tool of its own (Phases 37 and 38)
+
+- A model is a `<name>.dbml` file — the open format of dbdiagram.io, also
+  read and written by ChartDB — with the places, sizes and view in
+  `<name>.dbml.layout.json` beside it (sorted keys, whole units, so moving
+  a table changes two lines in Git). Saving rewrites only what changed:
+  untouched blocks stay byte for byte, blocks the IDE does not know are
+  kept as they are.
+- DBML reader and writer for the full syntax: refs in every form
+  (inline, short, long, composite, with actions), enums, `TableGroup`
+  areas with colors, sticky notes, partial tables, composite and
+  expression indexes, checks, multi-line notes and comments; errors with
+  line and column.
+- The model to SQL for SQLite, PostgreSQL, MySQL and MariaDB, translating
+  types and defaults from the model's dialect (enums as types, inline
+  `ENUM` or a check; junction tables for N:M; MySQL's indexes on foreign
+  keys; SQLite's rowid keys), and back: a model from a data source's
+  schema or from **an SQL dump of any of the four databases** (pg_dump,
+  mysqldump, mariadb-dump, `.dump`), the dialect detected. Checked by
+  round trips on the four servers, real dumps included.
+- **Modeler** tool window (right side): the project's models found by a
+  background scan (again when the project changes on disk), grouped by
+  folder, with New Model…, Import SQL…, rename, duplicate, Reveal in
+  Project and delete. New Model… starts empty, from an SQL file,
+  from pasted SQL, from a data source's schema or from an example, with a
+  preview of what the SQL holds.
+- The model opens in a tab of its own: Outline (tables, relationships,
+  enums, areas, notes, with a filter), canvas and Inspector. Tools Select
+  (V), Hand (H), Table (T), Relationship (R; 1:1, 1:N, N:M with a junction
+  table), Area (A) and Note (N); drag from a column's handle to another
+  table to create the foreign key (the column is added when needed, a
+  warning when types differ); tables and columns renamed in place (F2, a
+  double click on the header or on the column); a grid of 12 that drags
+  and new items land on (the arrow keys move in finer steps); the Phase
+  25 table dialog in model mode (Enter); multi-select, marquee,
+  align and distribute, colors, collapse, copy and paste as DBML (SQL is
+  pasted as tables), Copy as SQL, undo and redo, Ctrl+S, reload when the
+  file changes on disk. Works without a project and without a data
+  source.
+- Measured on a 500-table model (release, CPU renderer): DBML read in
+  15 ms, laid out in 7 ms, frames at a median of 4.1 ms (worst 9.2 ms)
+  while panning — a CI step records it.
+
+### Fixed
+
+- Shift+click (adding to a selection) no longer counts as a Shift tap:
+  two quick Shift+clicks opened Search Everywhere.
+- Chords kept by a panel (the HTTP Client tree, the data grid, the model
+  canvas) are matched against the keymap's Ctrl as well as Command, so
+  the IDE's own command no longer takes them first.
+
+### Removed from the plan
+
+- Laravel and Doctrine migrations generated from the schema compare
+  (Phase 28 of the modeler plan), dropped on 2026-12-09: the IDE does not
+  need that level of integration with a framework. The modeler stops at
+  SQL — the migration script, opened in a console or run on the target.
+
 ## [0.27.0] — database modeler (2026-12-09)
 
 The database modeler (PLANO-3X, Phases 24 to 27): tables created and

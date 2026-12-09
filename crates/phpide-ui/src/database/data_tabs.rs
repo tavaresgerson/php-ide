@@ -161,9 +161,7 @@ pub(crate) fn owns_shortcut(shortcut: &egui::KeyboardShortcut) -> bool {
         (ctrl_alt, Key::Z),
     ]
     .iter()
-    .any(|(modifiers, key)| {
-        shortcut.logical_key == *key && shortcut.modifiers.matches_exact(*modifiers)
-    })
+    .any(|(modifiers, key)| crate::commands::is_chord(shortcut, *modifiers, *key))
 }
 
 impl DataTabs {

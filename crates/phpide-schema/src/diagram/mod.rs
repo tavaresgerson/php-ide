@@ -105,7 +105,7 @@ pub fn relations(tables: &[Table]) -> Vec<Relation> {
 }
 
 /// Whether `columns` are the primary key or a unique index, exactly.
-fn unique_columns(table: &Table, columns: &[String]) -> bool {
+pub fn unique_columns(table: &Table, columns: &[String]) -> bool {
     let same = |other: &[String]| {
         other.len() == columns.len() && other.iter().all(|name| columns.contains(name))
     };

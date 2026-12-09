@@ -19,6 +19,8 @@ use crate::sql;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DdlFile {
     pub tables: Vec<Table>,
+    /// `CREATE TYPE name AS ENUM (…)`: the name and the values.
+    pub enums: Vec<(String, Vec<String>)>,
     /// Statements that are not about tables (views, functions, data…).
     pub skipped: usize,
 }
@@ -28,7 +30,9 @@ pub fn parse(text: &str, dialect: Dialect) -> DdlFile {
     let mut file = DdlFile::default();
     for statement in statements(text) {
         let mut cursor = Cursor::new(&statement);
-        let understood = if cursor.eat(&["CREATE"]) {
+        let understood = if cursor.eat(&["CREATE", "TYPE"]) {
+            enum_type(&mut file.enums, &mut cursor)
+        } else if cursor.eat(&["CREATE"]) {
             create(&mut file.tables, &mut cursor)
         } else if cursor.eat(&["ALTER", "TABLE"]) {
             alter(&mut file.tables, &mut cursor)
@@ -94,6 +98,23 @@ fn create(tables: &mut Vec<Table>, cursor: &mut Cursor) -> bool {
         constraint: false,
         predicate,
     });
+    true
+}
+
+/// `CREATE TYPE [schema.]name AS ENUM ('a', 'b')` (PostgreSQL).
+fn enum_type(enums: &mut Vec<(String, Vec<String>)>, cursor: &mut Cursor) -> bool {
+    let Some(name) = cursor.name() else {
+        return false;
+    };
+    if !cursor.eat(&["AS", "ENUM"]) {
+        return false;
+    }
+    let values = tokens::split_list(cursor.group().unwrap_or_default())
+        .iter()
+        .map(|value| unquote(&join(value)))
+        .collect();
+    enums.retain(|(other, _)| *other != name);
+    enums.push((name, values));
     true
 }
 

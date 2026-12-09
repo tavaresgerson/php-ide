@@ -142,9 +142,17 @@ fn run_effects(db: &mut DatabaseState, effects: Vec<Effect>) {
                 db.open_sql_text(&source, &schema, &format!("{name}.modify"), &text);
             }
             Effect::Refresh { source, schema } => db.load_schema(&source, &schema),
+            Effect::ApplyToModel {
+                path,
+                id,
+                table,
+                renames,
+            } => super::model_editor::service::table_edited(db, &path, id, table, renames),
             Effect::Close => {
                 if let Some(dialog) = db.table_dialog.take() {
-                    db.status = format!("{} written to {}", dialog.table.name, dialog.schema);
+                    if dialog.model.is_none() {
+                        db.status = format!("{} written to {}", dialog.table.name, dialog.schema);
+                    }
                 }
             }
         }
@@ -175,6 +183,9 @@ pub(crate) fn show_tab(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         }
         crate::modeler::tabs::ModelerTab::Compare(_) => {
             super::compare::service::show(app, ui, index)
+        }
+        crate::modeler::tabs::ModelerTab::Model(_) => {
+            super::model_editor::service::show(app, ui, index)
         }
     }
 }

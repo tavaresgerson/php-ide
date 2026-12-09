@@ -170,8 +170,9 @@ fn drop_casts(text: &str) -> String {
         if !rest.starts_with("::") {
             return 0;
         }
+        // Schema-qualified types too (`::app.status`).
         let mut length = 2 + rest[2..]
-            .find(|c: char| !is_word(c))
+            .find(|c: char| !is_word(c) && c != '.')
             .unwrap_or(rest.len() - 2);
         if rest[length..].starts_with('(') {
             if let Some(close) = closing_of(rest, length) {
@@ -227,7 +228,21 @@ fn atom_parens(text: &str) -> Option<(usize, usize)> {
 
 /// Whether two expressions differ only in form.
 pub(crate) fn same_expression(a: &str, b: &str) -> bool {
-    canonical_expression(a) == canonical_expression(b)
+    let (a, b) = (canonical_expression(a), canonical_expression(b));
+    a == b || same_number(&a, &b)
+}
+
+/// `0` and `0.00` (a decimal default as MySQL reports it), possibly quoted.
+fn same_number(a: &str, b: &str) -> bool {
+    let number = |text: &str| -> Option<f64> {
+        let text = text.trim_matches('\'');
+        let plain = !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+        plain.then(|| text.parse().ok()).flatten()
+    };
+    matches!((number(a), number(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Integer types whose display width (`int(11)`) means nothing.

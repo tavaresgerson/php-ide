@@ -1147,9 +1147,7 @@ pub(crate) fn owns_shortcut(shortcut: &egui::KeyboardShortcut) -> bool {
         (Modifiers::COMMAND, Key::D),
     ]
     .iter()
-    .any(|(modifiers, key)| {
-        shortcut.logical_key == *key && shortcut.modifiers.matches_exact(*modifiers)
-    })
+    .any(|(modifiers, key)| crate::commands::is_chord(shortcut, *modifiers, *key))
 }
 
 /// The color of a request method, as Bruno colors them.

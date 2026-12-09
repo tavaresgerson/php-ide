@@ -1,0 +1,70 @@
+Project shop {
+  database_type: 'PostgreSQL'
+  Note: 'A small shop: who buys, what they order, what is sold.'
+}
+
+enum order_status {
+  pending
+  paid
+  shipped
+  cancelled
+}
+
+Table customers [headercolor: #4C8DF0] {
+  id integer [pk, increment]
+  email varchar(255) [not null, unique]
+  name varchar(120) [not null]
+  created_at timestamp [not null, default: `now()`]
+
+  Note: 'People who buy'
+}
+
+Table orders [headercolor: #5FB86B] {
+  id integer [pk, increment]
+  customer_id integer [not null]
+  status order_status [not null, default: 'pending']
+  placed_at timestamp [not null, default: `now()`]
+}
+
+Table order_items [headercolor: #5FB86B] {
+  order_id integer [not null]
+  product_id integer [not null]
+  quantity integer [not null, default: 1]
+  unit_price numeric(10,2) [not null]
+
+  indexes {
+    (order_id, product_id) [pk]
+  }
+}
+
+Table products [headercolor: #E88A3C] {
+  id integer [pk, increment]
+  sku varchar(40) [not null, unique]
+  title varchar(200) [not null]
+  price numeric(10,2) [not null]
+  category_id integer
+}
+
+Table categories [headercolor: #E88A3C] {
+  id integer [pk, increment]
+  name varchar(80) [not null]
+}
+
+Ref: orders.customer_id > customers.id
+Ref: order_items.order_id > orders.id [delete: cascade]
+Ref: order_items.product_id > products.id
+Ref: products.category_id > categories.id
+
+TableGroup sales [color: #5FB86B] {
+  orders
+  order_items
+}
+
+TableGroup catalog [color: #E88A3C] {
+  products
+  categories
+}
+
+Note shipping {
+  'Shipping addresses come next: one per customer, or one per order?'
+}

@@ -285,6 +285,8 @@ struct PhpIdeApp {
     db: database::DatabaseState,
     /// HTTP Client: the project's Bruno collections (Phase 19).
     http: http_client::HttpState,
+    /// Modeler: the project's `.dbml` models (PLANO-3X, Phase 38).
+    models: crate::modeler::model_editor::panel::ModelsState,
     tree: project_tree::TreeState,
     /// A project is loaded (false on the Home screen before the first one
     /// and after Close Project).
@@ -801,6 +803,9 @@ impl PhpIdeApp {
         if self.tw.is_visible(ToolWindow::HttpClient) {
             tool_panels::show(self, ui, ToolWindow::HttpClient);
         }
+        if self.tw.is_visible(ToolWindow::Modeler) {
+            tool_panels::show(self, ui, ToolWindow::Modeler);
+        }
 
         if self.tw.is_visible(ToolWindow::Find) {
             self.search_panel(ui);
@@ -828,6 +833,7 @@ impl PhpIdeApp {
         crate::database::show_transfer(self, ctx);
         crate::database::show_nosql_prompt(self, ctx);
         http_client::dialogs::show(self, ctx);
+        crate::modeler::model_editor::panel::dialogs(self, ctx);
         self.data_close_guard(ctx);
         self.sql_close_guard(ctx);
 
@@ -870,6 +876,8 @@ mod gate_markdown;
 mod gate_menus;
 #[cfg(test)]
 mod gate_minimap;
+#[cfg(test)]
+mod gate_modeler;
 #[cfg(test)]
 mod gate_parity;
 #[cfg(test)]

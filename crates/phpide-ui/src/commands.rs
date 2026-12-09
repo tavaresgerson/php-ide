@@ -341,6 +341,18 @@ const fn mods(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
     }
 }
 
+/// Whether a shortcut of the keymap is the chord `key` with `modifiers`.
+/// Ctrl, Command and the Mac's Cmd count as one: the keymap writes Ctrl,
+/// the panels that keep a chord write Command.
+pub(crate) fn is_chord(shortcut: &KeyboardShortcut, modifiers: Modifiers, key: Key) -> bool {
+    let command = |m: Modifiers| m.ctrl || m.command || m.mac_cmd;
+    let a = shortcut.modifiers;
+    shortcut.logical_key == key
+        && command(a) == command(modifiers)
+        && a.shift == modifiers.shift
+        && a.alt == modifiers.alt
+}
+
 const fn key(key: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(mods(false, false, false), key)
 }
@@ -680,6 +692,13 @@ pub const REGISTRY: &[CommandSpec] = &[
         K::ToggleToolWindow(Tw::HttpClient),
         C::View,
         "HTTP Client",
+        &[],
+        true,
+    ),
+    spec(
+        K::ToggleToolWindow(Tw::Modeler),
+        C::View,
+        "Modeler",
         &[],
         true,
     ),

@@ -38,6 +38,7 @@ impl PhpIdeApp {
             },
             db,
             http,
+            models: crate::modeler::model_editor::panel::ModelsState::new(&root),
             // The file index is built in the background by `files`.
             ws: Workspace::unscanned(root.clone()),
             tree: Default::default(),
@@ -326,6 +327,7 @@ impl PhpIdeApp {
         self.db.reset_project(&root);
         self.save_http_requests();
         self.http = http_client::HttpState::new(&root, true);
+        self.models = crate::modeler::model_editor::panel::ModelsState::new(&root);
         self.ws = Workspace::unscanned(root.clone());
         self.files = services::files::ProjectFiles::new(root.clone());
         self.reload_run_configs();
@@ -468,6 +470,7 @@ impl PhpIdeApp {
         self.git = services::git::GitService::new(home.clone());
         self.save_http_requests();
         self.http = http_client::HttpState::new(&home, false);
+        self.models = crate::modeler::model_editor::panel::ModelsState::new(&home);
         self.reset_vcs(&home);
         self.tree = Default::default();
         self.editors = editor_area::EditorArea::default();
@@ -699,6 +702,10 @@ impl PhpIdeApp {
                 // Collections added, changed or removed outside the IDE.
                 self.http.start_scan();
                 self.http.tabs.reload_changed();
+                // Models too, once the Modeler has listed them (Phase 38).
+                if self.models.scanned {
+                    self.models.rescan();
+                }
                 // Mudança externa no composer.json → re-descoberta
                 // (T-PHP-030-03: alteração externa solicita reload).
                 let composer_file = self.ws.root.join("composer.json");

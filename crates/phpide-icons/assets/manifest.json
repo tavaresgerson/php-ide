@@ -720,6 +720,111 @@
       "name": "variable",
       "tabler": "variable",
       "file": "assets/variable.svg"
+    },
+    {
+      "name": "pointer",
+      "tabler": "pointer",
+      "file": "assets/pointer.svg"
+    },
+    {
+      "name": "hand",
+      "tabler": "hand-stop",
+      "file": "assets/hand.svg"
+    },
+    {
+      "name": "table-add",
+      "tabler": "table-plus",
+      "file": "assets/table-add.svg"
+    },
+    {
+      "name": "relation-one-to-one",
+      "tabler": "relation-one-to-one",
+      "file": "assets/relation-one-to-one.svg"
+    },
+    {
+      "name": "relation-one-to-many",
+      "tabler": "relation-one-to-many",
+      "file": "assets/relation-one-to-many.svg"
+    },
+    {
+      "name": "relation-many-to-many",
+      "tabler": "relation-many-to-many",
+      "file": "assets/relation-many-to-many.svg"
+    },
+    {
+      "name": "area",
+      "tabler": "square-dashed",
+      "file": "assets/area.svg"
+    },
+    {
+      "name": "sticky-note",
+      "tabler": "note",
+      "file": "assets/sticky-note.svg"
+    },
+    {
+      "name": "arrange",
+      "tabler": "sitemap",
+      "file": "assets/arrange.svg"
+    },
+    {
+      "name": "align-left",
+      "tabler": "layout-align-left",
+      "file": "assets/align-left.svg"
+    },
+    {
+      "name": "align-top",
+      "tabler": "layout-align-top",
+      "file": "assets/align-top.svg"
+    },
+    {
+      "name": "distribute-horizontal",
+      "tabler": "layout-distribute-horizontal",
+      "file": "assets/distribute-horizontal.svg"
+    },
+    {
+      "name": "distribute-vertical",
+      "tabler": "layout-distribute-vertical",
+      "file": "assets/distribute-vertical.svg"
+    },
+    {
+      "name": "zoom-in",
+      "tabler": "zoom-in",
+      "file": "assets/zoom-in.svg"
+    },
+    {
+      "name": "zoom-out",
+      "tabler": "zoom-out",
+      "file": "assets/zoom-out.svg"
+    },
+    {
+      "name": "fit",
+      "tabler": "arrows-maximize",
+      "file": "assets/fit.svg"
+    },
+    {
+      "name": "color-swatch",
+      "tabler": "color-swatch",
+      "file": "assets/color-swatch.svg"
+    },
+    {
+      "name": "enum",
+      "tabler": "list-letters",
+      "file": "assets/enum.svg"
+    },
+    {
+      "name": "modeler",
+      "tabler": "file-database",
+      "file": "assets/modeler.svg"
+    },
+    {
+      "name": "database-import",
+      "tabler": "database-import",
+      "file": "assets/database-import.svg"
+    },
+    {
+      "name": "database-export",
+      "tabler": "database-export",
+      "file": "assets/database-export.svg"
     }
   ]
 }

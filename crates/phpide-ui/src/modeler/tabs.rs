@@ -1,17 +1,19 @@
-//! The modeler's tabs — schema diagrams (Phase 26) and schema comparisons
-//! (Phase 27) — shown in place of the editor, after the file, diff, data
-//! and request tabs in the strip.
+//! The modeler's tabs — schema diagrams (Phase 26), schema comparisons
+//! (Phase 27) and models (Phase 38) — shown in place of the editor, after
+//! the file, diff, data and request tabs in the strip.
 
 use eframe::egui;
 use phpide_icons::IconId;
 
 use super::compare::state::CompareTab;
 use super::diagram::state::DiagramTab;
+use super::model_editor::state::ModelTab;
 use crate::design::components::Tab;
 
 pub(crate) enum ModelerTab {
     Diagram(Box<DiagramTab>),
     Compare(Box<CompareTab>),
+    Model(Box<ModelTab>),
 }
 
 impl ModelerTab {
@@ -19,6 +21,7 @@ impl ModelerTab {
         match self {
             ModelerTab::Diagram(tab) => &tab.title,
             ModelerTab::Compare(tab) => &tab.title,
+            ModelerTab::Model(tab) => &tab.title,
         }
     }
 
@@ -26,27 +29,47 @@ impl ModelerTab {
         match self {
             ModelerTab::Diagram(_) => IconId::Schema,
             ModelerTab::Compare(_) => IconId::Diff,
+            ModelerTab::Model(_) => IconId::Modeler,
         }
+    }
+
+    /// Unsaved changes (a model's).
+    pub(crate) fn dirty(&self) -> bool {
+        matches!(self, ModelerTab::Model(tab) if tab.dirty)
     }
 
     pub(crate) fn diagram(&self) -> Option<&DiagramTab> {
         match self {
             ModelerTab::Diagram(tab) => Some(tab),
-            ModelerTab::Compare(_) => None,
+            _ => None,
         }
     }
 
     pub(crate) fn diagram_mut(&mut self) -> Option<&mut DiagramTab> {
         match self {
             ModelerTab::Diagram(tab) => Some(tab),
-            ModelerTab::Compare(_) => None,
+            _ => None,
         }
     }
 
     pub(crate) fn compare_mut(&mut self) -> Option<&mut CompareTab> {
         match self {
             ModelerTab::Compare(tab) => Some(tab),
-            ModelerTab::Diagram(_) => None,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn model(&self) -> Option<&ModelTab> {
+        match self {
+            ModelerTab::Model(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn model_mut(&mut self) -> Option<&mut ModelTab> {
+        match self {
+            ModelerTab::Model(tab) => Some(tab),
+            _ => None,
         }
     }
 }
@@ -74,6 +97,13 @@ impl ModelerTabs {
             tab.diagram()
                 .is_some_and(|d| d.source == source && d.schema == schema)
         })
+    }
+
+    /// The model of file `path`, if open.
+    pub(crate) fn find_model(&self, path: &std::path::Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.model().is_some_and(|m| m.path == path))
     }
 
     /// Adds `tab` and shows it.
@@ -123,6 +153,7 @@ pub(crate) fn strip_tabs(tabs: &ModelerTabs, shown: bool, ui: &mut egui::Ui) -> 
         let response = Tab::new(tab.title())
             .icon(tab.icon(), palette.accent)
             .active(active)
+            .modified(tab.dirty())
             .show(ui);
         if active {
             response.response.scroll_to_me(None);
