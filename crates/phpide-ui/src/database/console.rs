@@ -900,6 +900,14 @@ impl DatabaseState {
                 file.link = Some(Link::Failed(error));
                 file.view = ResultView::Output;
             }
+            Event::Lost(error) => {
+                self.status = format!("{name}: {error}");
+                let file = self.sql.file(path);
+                file.log(LogKind::Error, None, format!("Disconnected: {error}"));
+                file.close_worker();
+                file.link = Some(Link::Failed(error));
+                file.view = ResultView::Output;
+            }
             Event::Statement {
                 run,
                 index,

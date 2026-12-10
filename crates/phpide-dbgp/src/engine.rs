@@ -63,6 +63,10 @@ pub enum EngineEvent {
     Ended(SessionEnd),
     /// Falha de I/O ou protocolo (mensagem curta; detalhes no log da UI).
     Error(String),
+    /// The engine stopped for good (the port could not be bound, or it
+    /// failed): nothing listens any more (32.2). Before, the UI kept
+    /// waiting for a connection that could not come.
+    Failed(String),
     /// Resultado de Evaluate por frame.
     Evaluated {
         expression: String,
@@ -152,8 +156,16 @@ impl DebugEngine {
         let (cmd_tx, cmd_rx) = channel::<EngineCommand>();
         let state: Arc<Mutex<SessionState>> = Arc::new(Mutex::new(SessionState::default()));
         let thread_state = state.clone();
+        let failed = event_tx.clone();
         let handle = std::thread::spawn(move || {
-            engine_loop(config, mappings, store, event_tx, cmd_rx, thread_state);
+            let run = phpide_core::diag::recover(|| {
+                engine_loop(config, mappings, store, event_tx, cmd_rx, thread_state)
+            });
+            if let Err(message) = run {
+                let _ = failed.send(EngineEvent::Failed(format!(
+                    "the debugger failed: {message}"
+                )));
+            }
         });
         Ok(DebugEngine {
             events: event_rx,
@@ -235,7 +247,9 @@ fn engine_loop(
     let listener = match DebugListener::bind(config) {
         Ok(l) => l,
         Err(e) => {
-            let _ = events.send(EngineEvent::Error(format!("listener: {e}")));
+            let _ = events.send(EngineEvent::Failed(format!(
+                "could not listen for Xdebug connections: {e}"
+            )));
             return;
         }
     };
@@ -248,7 +262,9 @@ fn engine_loop(
         let outcome = match listener.accept(Duration::from_millis(150)) {
             Ok(outcome) => outcome,
             Err(e) => {
-                let _ = events.send(EngineEvent::Error(format!("accept: {e}")));
+                let _ = events.send(EngineEvent::Failed(format!(
+                    "the Xdebug listener stopped: {e}"
+                )));
                 return;
             }
         };

@@ -478,7 +478,7 @@ impl DatabaseState {
                 continue;
             };
             match event {
-                worker::Event::Connected(Err(error)) => {
+                worker::Event::Connected(Err(error)) | worker::Event::Lost(error) => {
                     tab.worker = None;
                     tab.loading = false;
                     tab.counting = false;

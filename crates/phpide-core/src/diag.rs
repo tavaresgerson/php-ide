@@ -158,31 +158,48 @@ pub struct BuildInfo {
 
 static CRASH_HOOK: OnceLock<()> = OnceLock::new();
 
+thread_local! {
+    /// Inside [`recover`]: a panic here is handled, not a crash.
+    static RECOVERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work`; a panic in it becomes `Err(message)` instead of ending the
+/// thread (step 32.2). The crash hook writes no crash report for it — the
+/// IDE goes on — and keeps the panic in the recent lines instead, so the
+/// next report (Help › Report a Problem…) has it.
+pub fn recover<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    let before = RECOVERING.with(|r| r.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    RECOVERING.with(|r| r.set(before));
+    result.map_err(|payload| panic_message(payload.as_ref()))
+}
+
+/// The text a panic was raised with.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string())
+}
+
 /// Writes a crash report into `dir` when a thread panics, then lets the
-/// previous hook run. Installed once per process. A job thread's panic is
-/// caught by the job system and the IDE goes on: it goes to the recent
-/// lines (and so into the next report) instead of a crash report, which
-/// would say at the next start that the IDE closed.
+/// previous hook run. Installed once per process. A panic inside
+/// [`recover`] is handled and the IDE goes on: it goes to the recent lines
+/// (and so into the next report) instead of a crash report, which would
+/// say at the next start that the IDE closed.
 pub fn install_crash_hook(dir: PathBuf, build: BuildInfo, recent: RecentLines) {
     if CRASH_HOOK.set(()).is_err() {
         return;
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(no message)".to_string());
+        let message = panic_message(info.payload());
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
-        let job = std::thread::current()
-            .name()
-            .is_some_and(|name| name.starts_with(crate::jobs::JOB_THREAD_PREFIX));
-        if job {
+        if RECOVERING.with(|r| r.get()) {
             recent.push(&format!(
                 "[error] a background task panicked at {location}: {message}"
             ));
@@ -317,6 +334,17 @@ pub fn crash_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_turns_a_panic_into_its_message_and_the_thread_goes_on() {
+        let caught = recover(|| -> u32 { panic!("boom {}", 7) });
+        assert_eq!(caught, Err("boom 7".to_string()));
+        assert_eq!(recover(|| 5), Ok(5));
+        let nested = recover(|| recover(|| panic!("inner")).unwrap_err());
+        assert_eq!(nested, Ok("inner".to_string()));
+        // Out of `recover` the hook sees an ordinary panic again.
+        assert!(!RECOVERING.with(|r| r.get()));
+    }
 
     #[test]
     fn the_log_rotates_and_keeps_recent_lines() {

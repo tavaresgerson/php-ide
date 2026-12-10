@@ -117,6 +117,8 @@ pub struct RunDebugState {
     /// Listening for Xdebug without a debug run (the status bar's debug
     /// item, see [`listen`]): the listener stays up between connections.
     pub listen_mode: bool,
+    /// Something the status bar should say (taken by the app each frame).
+    pub notice: Option<String>,
 }
 
 mod listen;
@@ -157,6 +159,7 @@ impl Default for RunDebugState {
             test_seen: HashMap::new(),
             port: Self::configured_port(),
             listen_mode: false,
+            notice: None,
         }
     }
 }
@@ -438,6 +441,18 @@ impl RunDebugState {
                             drop(engine);
                         }
                     }
+                }
+                EngineEvent::Failed(message) => {
+                    if let Some(id) = self.debug_session.take() {
+                        self.manager.stop(id);
+                    }
+                    self.engine = None;
+                    self.status = DebugStatus::Idle;
+                    self.listen_mode = false;
+                    self.frames.clear();
+                    self.variables.clear();
+                    self.watch_values.clear();
+                    self.notice = Some(message);
                 }
                 EngineEvent::Error(message) => {
                     eprintln!("[debug] {message}");

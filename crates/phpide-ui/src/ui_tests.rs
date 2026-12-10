@@ -1054,24 +1054,37 @@ fn terminal_goes_back_to_the_start_when_every_shell_ends() {
     harness.run_steps(3);
     assert!(visible(&harness));
     assert_eq!(harness.state().terminal.sessions.len(), 1);
-    // The tool window opens over a few frames: click the button once it
-    // stays put (a click while it moved missed it on CI, run 46).
+    // The tool window opens over a few frames, and the shell's prompt can
+    // set the tab's title (OSC 0/2), which widens the tab and moves the
+    // button after it: click once the prompt is there and the button stays
+    // put (a click while it moved missed it on CI, runs 46 and 51), and
+    // again if the click still came while it moved — the session opens in
+    // the frame of the click, so a second click is never one too many.
     let mut last = None;
     let mut steady = 0;
     step_until(&mut harness, "the New Session button to settle", |h| {
+        let prompt = !h.state().terminal.sessions[0]
+            .screen_text()
+            .trim()
+            .is_empty();
         let rect = h.query_by_label("New Session").map(|node| node.rect());
-        steady = if rect.is_some() && rect == last {
+        steady = if prompt && rect.is_some() && rect == last {
             steady + 1
         } else {
             0
         };
         last = rect;
-        steady >= 3
+        steady >= 5
     });
-    harness.get_by_label("New Session").click();
-    step_until(&mut harness, "the second shell", |h| {
-        h.state().terminal.sessions.len() == 2
-    });
+    for attempt in 1.. {
+        harness.get_by_label("New Session").click();
+        harness.run_steps(2);
+        if harness.state().terminal.sessions.len() == 2 {
+            break;
+        }
+        assert!(attempt < 10, "the New Session button never took the click");
+        harness.run_steps(5);
+    }
 
     // `exit` in the second shell closes its tab; the window stays.
     let second = harness.state().terminal.sessions[1].id;

@@ -573,7 +573,16 @@ impl LspClient {
                 let mut reader = io::BufReader::new(output);
                 while let Ok(Some(body)) = read_frame(&mut reader) {
                     if let Ok(msg) = serde_json::from_str::<Value>(&body) {
-                        route_message(msg, &pending, &shared, &writer_tx);
+                        // A message the client cannot handle is skipped,
+                        // not the end of the server's output (32.2).
+                        let routed = phpide_core::diag::recover(|| {
+                            route_message(msg, &pending, &shared, &writer_tx)
+                        });
+                        if let Err(message) = routed {
+                            shared.push_log(format!(
+                                "[error] a message from the server could not be handled: {message}"
+                            ));
+                        }
                     }
                 }
                 // A crash only when the stop was not ours (NFR-007).

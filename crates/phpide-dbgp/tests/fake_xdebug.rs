@@ -553,3 +553,44 @@ fn an_interrupt_right_after_the_run_starts_is_never_lost() {
         fake.handle.join().unwrap();
     }
 }
+
+#[test]
+fn a_connection_that_is_not_xdebug_does_not_stop_the_listener() {
+    // A client that connects and sends nothing (a port scanner, a browser
+    // tab on the debug port): its init never comes, the read times out,
+    // and that used to end the listener — Xdebug then had nobody to talk
+    // to until the IDE was restarted.
+    let shared = Arc::new(Mutex::new(BreakpointStore::new()));
+    let mut engine = DebugEngine::start(
+        ListenerConfig {
+            port: 0,
+            init_timeout: Duration::from_millis(200),
+            ..Default::default()
+        },
+        PathMappings::new(PathBuf::from(PROJECT)),
+        shared,
+    )
+    .unwrap();
+    let port = match engine.wait_event(Duration::from_secs(5)) {
+        Some(EngineEvent::Listening { port }) => port,
+        other => panic!("esperava Listening: {other:?}"),
+    };
+    let silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut garbage = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    garbage
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let fake = start_fake(port, DEFAULT_IDE_KEY, vec![("run", None)]);
+    match engine.wait_event(Duration::from_secs(5)) {
+        Some(EngineEvent::Connected { .. }) => {}
+        other => panic!("esperava Connected depois das conexões estranhas: {other:?}"),
+    }
+    engine.send(EngineCommand::Detach);
+    drop((silent, garbage));
+    fake.disconnected
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fake vê socket fechado");
+    fake.handle.join().unwrap();
+    engine.shutdown();
+}

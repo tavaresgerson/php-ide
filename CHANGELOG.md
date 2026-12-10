@@ -21,6 +21,21 @@ All notable changes to PHP IDE. Dates are UTC.
 - A failure in one part of the IDE no longer takes down every other part
   that shares data with it (the log, the jobs, the language server's
   state, the debug session).
+- The Xdebug listener no longer stops for good when something else
+  connects to its port (a port scanner, a browser tab on 9003, a client
+  that never sends its first message): debugging used to need a restart
+  of the IDE after that.
+- When the IDE cannot listen for Xdebug (the port is taken), the debug run
+  stops and the status bar says why, instead of waiting for a connection
+  that cannot come.
+- A failure in a database connection's thread (a driver that meets a
+  value it does not expect) ends the console's run with "Disconnected" in
+  its log, and the next run connects again: the console used to stay
+  "Running…". A Redis or MongoDB command that fails that way says what
+  failed and leaves no crash report.
+- A message from a language server that the IDE fails to handle is
+  skipped, with a line in the server's log, instead of silencing
+  everything the server says afterwards.
 - Text that still showed in Portuguese is in English: the Find tool
   window's status, the Problems list marks (W for warnings, H for hints),
   the SQL console history, the data grid's NULL filter and a console

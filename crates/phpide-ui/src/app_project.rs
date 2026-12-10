@@ -1042,100 +1042,10 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
     }
     let handler = |tx: mpsc::Sender<WatchBatch>| {
         move |res: notify::Result<notify::Event>| {
-            if let Ok(event) = res {
-                // Reading a file is not a change (and the IDE's own reads
-                // would otherwise trigger endless reloads); Git's metadata is
-                // not project content. composer.json and the files of HTTP
-                // collections (.bru, YAML, bruno.json) count: a change to
-                // them alone has to reach the Composer discovery and the
-                // HTTP Client.
-                if matches!(event.kind, notify::EventKind::Access(_)) {
-                    return;
-                }
-                let outside_git = |p: &PathBuf| !p.components().any(|c| c.as_os_str() == ".git");
-                let relevant = event.paths.iter().filter(|p| outside_git(p)).any(|p| {
-                    p.is_dir()
-                        || phpide_php::Php::is_php_file(p)
-                        || watched_file(p)
-                        || crate::fe_servers::is_frontend_file(p)
-                });
-                use phpide_lsp::FileChange;
-                let files: Vec<(PathBuf, FileChange)> = event
-                    .paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| outside_git(p))
-                    .map(|(index, p)| {
-                        use notify::event::{ModifyKind, RenameMode};
-                        let change = match event.kind {
-                            notify::EventKind::Create(_) => FileChange::Created,
-                            notify::EventKind::Remove(_) => FileChange::Deleted,
-                            // The halves of a rename say which they are (the
-                            // file may have moved again by now: no guessing
-                            // from what is on disk).
-                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                                FileChange::Deleted
-                            }
-                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                                FileChange::Created
-                            }
-                            notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-                                if index == 0 {
-                                    FileChange::Deleted
-                                } else {
-                                    FileChange::Created
-                                }
-                            }
-                            notify::EventKind::Modify(ModifyKind::Name(_)) => {
-                                if p.exists() {
-                                    FileChange::Created
-                                } else {
-                                    FileChange::Deleted
-                                }
-                            }
-                            _ => FileChange::Changed,
-                        };
-                        (p.clone(), change)
-                    })
-                    .collect();
-                // Both halves of a rename (inotify pairs them): a move.
-                let renames = match (&event.kind, event.paths.as_slice()) {
-                    (
-                        notify::EventKind::Modify(notify::event::ModifyKind::Name(
-                            notify::event::RenameMode::Both,
-                        )),
-                        [from, to],
-                    ) if outside_git(from) && outside_git(to) => {
-                        crate::fe_moves::rename_seen(from, to, to.is_dir())
-                            .into_iter()
-                            .collect()
-                    }
-                    _ => Vec::new(),
-                };
-                let dirs = files
-                    .iter()
-                    .filter(|(path, change)| *change == FileChange::Created && path.is_dir())
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                let sigs = files
-                    .iter()
-                    .filter(|(_, change)| *change != FileChange::Deleted)
-                    .filter_map(|(path, _)| {
-                        crate::fe_moves::signature(path).map(|sig| (path.clone(), sig))
-                    })
-                    .collect();
-                if relevant || !files.is_empty() {
-                    let _ = tx.send(WatchBatch {
-                        relevant,
-                        files,
-                        renames,
-                        sigs,
-                        known: Vec::new(),
-                        dirs,
-                        scanned: None,
-                    });
-                }
-            }
+            // A panic here would end the watcher's thread, and changes on
+            // disk would stop reaching the IDE for the rest of the session
+            // (32.2); the crash hook keeps it in the recent lines.
+            let _ = phpide_core::diag::recover(|| on_watch_event(&tx, res));
         }
     };
     if native {
@@ -1159,6 +1069,102 @@ fn start_watcher_with(root: &Path, native: bool) -> Option<ProjectWatcher> {
         changes: rx,
         polling: true,
     })
+}
+
+/// One event of the project's watcher: what changed, sent to the UI.
+fn on_watch_event(tx: &mpsc::Sender<WatchBatch>, res: notify::Result<notify::Event>) {
+    if let Ok(event) = res {
+        // Reading a file is not a change (and the IDE's own reads
+        // would otherwise trigger endless reloads); Git's metadata is
+        // not project content. composer.json and the files of HTTP
+        // collections (.bru, YAML, bruno.json) count: a change to
+        // them alone has to reach the Composer discovery and the
+        // HTTP Client.
+        if matches!(event.kind, notify::EventKind::Access(_)) {
+            return;
+        }
+        let outside_git = |p: &PathBuf| !p.components().any(|c| c.as_os_str() == ".git");
+        let relevant = event.paths.iter().filter(|p| outside_git(p)).any(|p| {
+            p.is_dir()
+                || phpide_php::Php::is_php_file(p)
+                || watched_file(p)
+                || crate::fe_servers::is_frontend_file(p)
+        });
+        use phpide_lsp::FileChange;
+        let files: Vec<(PathBuf, FileChange)> = event
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| outside_git(p))
+            .map(|(index, p)| {
+                use notify::event::{ModifyKind, RenameMode};
+                let change = match event.kind {
+                    notify::EventKind::Create(_) => FileChange::Created,
+                    notify::EventKind::Remove(_) => FileChange::Deleted,
+                    // The halves of a rename say which they are (the
+                    // file may have moved again by now: no guessing
+                    // from what is on disk).
+                    notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                        FileChange::Deleted
+                    }
+                    notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                        FileChange::Created
+                    }
+                    notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                        if index == 0 {
+                            FileChange::Deleted
+                        } else {
+                            FileChange::Created
+                        }
+                    }
+                    notify::EventKind::Modify(ModifyKind::Name(_)) => {
+                        if p.exists() {
+                            FileChange::Created
+                        } else {
+                            FileChange::Deleted
+                        }
+                    }
+                    _ => FileChange::Changed,
+                };
+                (p.clone(), change)
+            })
+            .collect();
+        // Both halves of a rename (inotify pairs them): a move.
+        let renames = match (&event.kind, event.paths.as_slice()) {
+            (
+                notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                    notify::event::RenameMode::Both,
+                )),
+                [from, to],
+            ) if outside_git(from) && outside_git(to) => {
+                crate::fe_moves::rename_seen(from, to, to.is_dir())
+                    .into_iter()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let dirs = files
+            .iter()
+            .filter(|(path, change)| *change == FileChange::Created && path.is_dir())
+            .map(|(path, _)| path.clone())
+            .collect();
+        let sigs = files
+            .iter()
+            .filter(|(_, change)| *change != FileChange::Deleted)
+            .filter_map(|(path, _)| crate::fe_moves::signature(path).map(|sig| (path.clone(), sig)))
+            .collect();
+        if relevant || !files.is_empty() {
+            let _ = tx.send(WatchBatch {
+                relevant,
+                files,
+                renames,
+                sigs,
+                known: Vec::new(),
+                dirs,
+                scanned: None,
+            });
+        }
+    }
 }
 
 #[cfg(test)]

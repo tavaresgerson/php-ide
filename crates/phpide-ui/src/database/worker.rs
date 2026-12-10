@@ -22,6 +22,10 @@ use super::SharedSecrets;
 
 type CancelCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// A statement the tests run to have the worker panic, as a driver might.
+#[cfg(test)]
+pub(super) const TEST_PANIC: &str = "SELECT 'phpide-test-panic'";
+
 pub(super) enum Command {
     Schemas,
     Schema(String),
@@ -72,6 +76,10 @@ pub(super) enum Command {
 pub(super) enum Event {
     /// The server's name and version (`PostgreSQL 17.2`).
     Connected(Result<String, String>),
+    /// The worker failed (a panic in a driver, say) and the connection is
+    /// gone: what is waiting for an answer stops waiting (32.2). Before,
+    /// the console kept "Running…" until the IDE was closed.
+    Lost(String),
     Schemas(Result<SchemaList, String>),
     Schema(String, Result<Schema, String>),
     Ddl(String, ObjectRef, Result<String, String>),
@@ -365,9 +373,11 @@ impl Worker {
             Role::Explorer => "db",
             Role::Console => "sql",
         };
+        let lost = event_tx.clone();
         let join = std::thread::Builder::new()
             .name(format!("{prefix}-{}", source.name))
             .spawn(move || {
+                let run = phpide_core::diag::recover(move || {
                 let opened = password(&secrets, &source, None)
                     .and_then(|password| open(&source.connection_url(&root, password.as_deref())));
                 let mut session = match opened {
@@ -490,6 +500,10 @@ impl Worker {
                                 if failed || stopped() {
                                     break;
                                 }
+                                #[cfg(test)]
+                                if sql == TEST_PANIC {
+                                    panic!("a driver failed");
+                                }
                                 let started = Instant::now();
                                 let needs_transaction = manual
                                     && session.kind().has_transactions()
@@ -601,6 +615,12 @@ impl Worker {
                     if !send(&event_tx, event) {
                         break;
                     }
+                }
+                });
+                if let Err(message) = run {
+                    let _ = lost.send(Event::Lost(format!(
+                        "the connection stopped after an internal error ({message}); connect again to go on"
+                    )));
                 }
             })
             .expect("spawn database worker");

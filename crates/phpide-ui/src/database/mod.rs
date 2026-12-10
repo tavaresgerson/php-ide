@@ -781,7 +781,7 @@ impl DatabaseState {
                     self.send(id, command);
                 }
             }
-            Event::Connected(Err(error)) => {
+            Event::Connected(Err(error)) | Event::Lost(error) => {
                 let name = self.source(id).map(|s| s.name.clone()).unwrap_or_default();
                 self.status = format!("{name}: {error}");
                 if let Some(connection) = self.connections.get_mut(id) {

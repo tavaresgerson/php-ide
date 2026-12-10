@@ -4741,6 +4741,7 @@ dependencies = [
 name = "phpide-dbgp"
 version = "0.1.0"
 dependencies = [
+ "phpide-core",
  "roxmltree 0.20.0",
 ]
 

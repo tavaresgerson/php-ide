@@ -120,3 +120,40 @@ fn listening_does_not_start_twice_and_closing_the_project_ends_it() {
     state.shutdown();
     assert!(!state.listen_mode && state.engine.is_none());
 }
+
+#[test]
+fn a_listener_that_cannot_bind_ends_the_session_and_says_why() {
+    // The port is free when it is checked and taken when the engine binds
+    // it (or a debug run's port is taken): the state does not stay
+    // "Listening" for a connection that cannot come.
+    let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let mut state = RunDebugState {
+        port,
+        ..Default::default()
+    };
+    state.engine = Some(
+        phpide_dbgp::engine::DebugEngine::start(
+            phpide_dbgp::listener::ListenerConfig {
+                port,
+                ide_key: None,
+                ..Default::default()
+            },
+            phpide_dbgp::mapping::PathMappings::new("/proj".into()),
+            state.bp_store.clone(),
+        )
+        .unwrap(),
+    );
+    state.status = DebugStatus::Listening;
+    state.listen_mode = true;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.status == DebugStatus::Listening {
+        assert!(Instant::now() < deadline, "the state stays Listening");
+        std::thread::sleep(Duration::from_millis(20));
+        state.poll();
+    }
+    assert_eq!(state.status, DebugStatus::Idle);
+    assert!(state.engine.is_none() && !state.listen_mode);
+    let notice = state.notice.take().unwrap_or_default();
+    assert!(notice.contains("could not listen"), "{notice}");
+}

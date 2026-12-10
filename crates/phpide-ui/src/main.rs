@@ -635,6 +635,9 @@ impl PhpIdeApp {
         // Estágio 8: sessões de execução + engine DBGp (eventos, testes,
         // cobertura) e sync do widget de listener na status bar.
         self.rd.poll();
+        if let Some(notice) = self.rd.notice.take() {
+            self.ws.message = notice;
+        }
         // Once Xdebug connects, the "waiting" hint is stale.
         if self.rd.status != run_debug::DebugStatus::Listening
             && self.ws.message.starts_with("Debug: waiting for Xdebug")

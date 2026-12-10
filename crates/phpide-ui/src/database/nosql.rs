@@ -8,7 +8,6 @@
 //! indexes. Keys and collections open in tabs (see [`super::nosql_tabs`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -173,8 +172,10 @@ impl<T: Send + 'static> Worker<T> {
                             session = again;
                         }
                     }
-                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut session)))
-                        .unwrap_or_else(|_| Err("Internal error (see the log)".into()));
+                    // A job that panics answers with an error and the
+                    // connection goes on; no crash report (32.2).
+                    let result = phpide_core::diag::recover(|| job(&mut session))
+                        .unwrap_or_else(|message| Err(format!("internal error: {message}")));
                     if event_tx.send(Event::Done(tag, result)).is_err() {
                         break;
                     }

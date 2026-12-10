@@ -119,10 +119,13 @@ impl DebugListener {
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(outcome) = self.handshake(stream)? {
+                    // A connection that is not Xdebug (a port scanner, a
+                    // browser, a client that never sends its init) is
+                    // dropped and the listener goes on: its read error
+                    // used to end the whole listener (32.2).
+                    if let Ok(Some(outcome)) = self.handshake(stream) {
                         return Ok(outcome);
                     }
-                    // init ilegível/EOF: segue aguardando até o prazo.
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() > deadline {

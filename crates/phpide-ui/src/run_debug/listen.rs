@@ -21,8 +21,9 @@ impl RunDebugState {
         if self.status.is_active() {
             return Err("a debug session is already active".to_string());
         }
-        // The engine binds the port on its own thread, where a failure only
-        // reaches the log: find a taken port here, with a clear message.
+        // The engine binds the port on its own thread and says so only a
+        // frame later (`EngineEvent::Failed`): find a taken port here, so
+        // the item never shows a listener that is not there.
         if std::net::TcpListener::bind(("127.0.0.1", self.port)).is_err() {
             return Err(format!(
                 "port {} is in use (another IDE listening for Xdebug?)",

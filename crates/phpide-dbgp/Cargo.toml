@@ -6,4 +6,5 @@ license.workspace = true
 description = "Cliente DBGp mínimo (Xdebug): escuta TCP, breakpoints, run, pilha e variáveis"
 
 [dependencies]
+phpide-core = { path = "../phpide-core" }
 roxmltree = "0.20"

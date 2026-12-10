@@ -1093,9 +1093,13 @@ production code, no outside users yet.
     elsewhere instead of panicking too. 32.2 — the `JobSystem` catches a
     job's panic and fails the job with its message (before, the result
     never came: the recovery autosave stopped, Find in Files searched for
-    ever); the crash hook leaves no crash report for it. Left: the threads
-    outside the `JobSystem` (language server reader, Xdebug engine, file
-    watcher), 32.3 to 32.6.
+    ever); the crash hook leaves no crash report for it. Outside the
+    `JobSystem`, `phpide_core::diag::recover` guards the language server
+    reader (a message it fails on is skipped), the Xdebug engine (it ends
+    with `EngineEvent::Failed` and the UI says why; a connection that is
+    not Xdebug no longer ends the listener), the database connections
+    (the console's run ends with "Disconnected") and the file watcher.
+    Left: 32.3 to 32.6.
 - [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
       (MVU with a small component end to end, the patterns, the limits,
       the comment rules, the folder layout); a script that measures file

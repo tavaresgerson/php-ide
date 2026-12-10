@@ -21,20 +21,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Names of the job threads (`phpide-job-7`): the crash hook tells by it a
-/// panic the job system catches from one that ends the IDE.
+/// Names of the job threads (`phpide-job-7`).
 pub const JOB_THREAD_PREFIX: &str = "phpide-job-";
 
 /// A job that panicked fails like one that returned an error: the IDE goes
 /// on, and whoever waits for the job gets an answer (step 32.2). Before,
 /// the result never came, and some waited for ever (the recovery autosave
 /// stopped for the rest of the session).
-fn panicked(payload: Box<dyn std::any::Any + Send>) -> IdeError {
-    let message = payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(no message)".to_string());
+fn panicked(message: String) -> IdeError {
     IdeError::new(
         Component::Core,
         "job",
@@ -254,11 +248,10 @@ impl JobSystem {
                 let outcome = if ctx.is_cancelled() {
                     JobOutcome::Cancelled
                 } else {
-                    let run = std::panic::AssertUnwindSafe(|| work(&ctx));
-                    match std::panic::catch_unwind(run) {
+                    match crate::diag::recover(|| work(&ctx)) {
                         Ok(Ok(value)) => JobOutcome::Ok(value),
                         Ok(Err(e)) => JobOutcome::Err(e),
-                        Err(payload) => JobOutcome::Err(panicked(payload)),
+                        Err(message) => JobOutcome::Err(panicked(message)),
                     }
                 };
                 let _ = tx.send(outcome);

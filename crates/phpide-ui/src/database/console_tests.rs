@@ -440,6 +440,48 @@ fn sqlite_manual_commit_keeps_a_transaction_until_commit_or_rollback() {
     assert_eq!(count(&mut *setup, "t"), 2);
 }
 
+/// A panic in the connection's thread (a driver that fails on a value it
+/// does not expect, say) ends the run with a line in the log, and the next
+/// run connects again: the console used to stay "Running…" for good.
+#[test]
+fn a_worker_that_fails_ends_the_run_and_the_next_run_connects_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("lost.db").display());
+    let mut setup = phpide_db::drivers::remote::connect(&url).unwrap();
+    exec(&mut *setup, &["CREATE TABLE t (id INTEGER)"]);
+    let mut state = state(dir.path());
+    let mut source = DataSource::new("lost", DriverKind::Sqlite);
+    source.database = "lost.db".into();
+    let id = source.id.clone();
+    state.save_source(source, PasswordChange::Keep).unwrap();
+    state.open_console(&id, None);
+    let console = state.take_open_requests().remove(0);
+
+    run(
+        &mut state,
+        &console,
+        &["INSERT INTO t VALUES (1)", super::worker::TEST_PANIC],
+    );
+    let error = last_error(&state, &console).unwrap_or_default();
+    assert!(
+        error.contains("internal error (a driver failed)"),
+        "{error}"
+    );
+    assert!(log_text(&state, &console).contains("Disconnected:"));
+    assert!(matches!(
+        state.sql.files[&console].link,
+        Some(Link::Failed(_))
+    ));
+    assert_eq!(count(&mut *setup, "t"), 1, "what ran before stays");
+
+    run(&mut state, &console, &["INSERT INTO t VALUES (2)"]);
+    assert!(matches!(
+        state.sql.files[&console].link,
+        Some(Link::Connected(_))
+    ));
+    assert_eq!(count(&mut *setup, "t"), 2);
+}
+
 /// Schema switching, cancel of a sleeping query and a manual rollback on a
 /// real server.
 fn remote_console(variable: &str, sleep: &str) {
