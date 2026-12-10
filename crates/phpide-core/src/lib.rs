@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use ropey::Rope;
 
 pub mod diag;
+pub mod encoding;
 pub mod error;
 pub mod fixtures;
 pub mod fsutil;
@@ -61,8 +62,9 @@ impl Document {
         }
     }
 
+    /// Reads a file in the encoding it appears to be in (see [`encoding`]).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let (text, _) = encoding::read(path)?;
         Ok(Self::new(&text))
     }
 
@@ -268,6 +270,9 @@ impl LineEnding {
 
 static NEXT_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A `saved_state` no history state has: the buffer stays modified until saved.
+const UNSAVED: u64 = u64::MAX;
+
 /// Um arquivo aberto na IDE: documento + metadados + histórico.
 pub struct Buffer {
     /// Unique for the process lifetime (editor views and syntax state key on it).
@@ -284,6 +289,9 @@ pub struct Buffer {
     pub readonly: bool,
     /// Separator the file is saved with (detected on open).
     pub line_ending: LineEnding,
+    /// Encoding the file is saved with (detected on open; see
+    /// [`Buffer::reopen_with`] and [`Buffer::convert_to`]).
+    pub encoding: encoding::Encoding,
     history: history::History,
     /// History state of the text on disk (see [`history::History::state_id`]).
     saved_state: u64,
@@ -296,6 +304,7 @@ impl Buffer {
         let line_ending = LineEnding::detect(&document.text_head());
         Buffer {
             line_ending,
+            encoding: encoding::Encoding::utf8(),
             id: NEXT_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             document,
             path,
@@ -314,10 +323,10 @@ impl Buffer {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        Ok(Buffer::with_document(
-            Document::open(path)?,
-            Some(path.to_path_buf()),
-        ))
+        let (text, encoding) = encoding::read(path)?;
+        let mut buffer = Buffer::with_document(Document::new(&text), Some(path.to_path_buf()));
+        buffer.encoding = encoding;
+        Ok(buffer)
     }
 
     pub fn name(&self) -> String {
@@ -443,10 +452,13 @@ impl Buffer {
         // separator throughout.
         let text = self.document.text();
         let normalized = self.line_ending.apply(&text);
+        // Encoded first: a character the encoding cannot store fails the
+        // save before anything changes, in the buffer or on disk.
+        let bytes = self.encoding.encode(&normalized)?;
         if normalized != text {
             self.replace_all(&normalized);
         }
-        fsutil::write_atomic(&path, normalized.as_bytes())?;
+        fsutil::write_atomic(&path, &bytes)?;
         self.dirty = false;
         self.saved_state = self.history.state_id();
         self.history.break_group();
@@ -475,6 +487,62 @@ impl Buffer {
         if converted != text {
             self.replace_all(&converted);
         }
+    }
+
+    /// Reads the file again as `encoding`: the bytes on disk stay as they
+    /// are, only how they are read changes. Refused for a modified buffer
+    /// (its edits would be lost) and for bytes that are not valid in
+    /// `encoding`.
+    pub fn reopen_with(&mut self, encoding: encoding::Encoding) -> io::Result<()> {
+        if self.dirty {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "save the file before reopening it in another encoding",
+            ));
+        }
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no path"))?;
+        let (text, found) = encoding.decode(&fs::read(&path)?)?;
+        self.load(&text);
+        self.encoding = found;
+        self.line_ending = LineEnding::detect(&self.document.text_head());
+        Ok(())
+    }
+
+    /// Saves the file in `encoding` from the next save on; the buffer
+    /// becomes modified until then. Refused, changing nothing, when the
+    /// text has a character `encoding` cannot store.
+    pub fn convert_to(&mut self, encoding: encoding::Encoding) -> io::Result<()> {
+        if encoding == self.encoding {
+            return Ok(());
+        }
+        encoding.encode(&self.document.text())?;
+        self.encoding = encoding;
+        // The text on disk is in no history state any more: undoing back
+        // to it still leaves the bytes to save.
+        self.saved_state = UNSAVED;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Replaces the text with `text` read from disk, as an unmodified file
+    /// with no undo history. False when the text was already that.
+    fn load(&mut self, text: &str) -> bool {
+        // Same content: keep the document (and its revision) untouched, so
+        // diagnostics, markers and the cursor stay valid.
+        if self.document.rope == text {
+            return false;
+        }
+        // Applied as a change, so the revision keeps growing and editor views
+        // map their carets; the undo history no longer matches the file.
+        let changes = self.document.diff_to(text);
+        self.document.apply(&changes);
+        self.history.clear();
+        self.saved_state = self.history.state_id();
+        self.dirty = false;
+        true
     }
 
     /// Replaces the whole text as one undo step, changing only the part
@@ -1505,20 +1573,9 @@ impl Buffer {
         let Some(path) = self.path.clone() else {
             return Ok(false);
         };
-        let on_disk = fs::read_to_string(&path)?;
-        // Same content: keep the document (and its revision) untouched, so
-        // diagnostics, markers and the cursor stay valid.
-        if self.document.rope == on_disk.as_str() {
-            return Ok(false);
-        }
-        // Applied as a change, so the revision keeps growing and editor views
-        // map their carets; the undo history no longer matches the file.
-        let changes = self.document.diff_to(&on_disk);
-        self.document.apply(&changes);
-        self.history.clear();
-        self.saved_state = self.history.state_id();
-        self.dirty = false;
-        Ok(true)
+        let (on_disk, encoding) = encoding::redetect(&fs::read(&path)?, self.encoding)?;
+        self.encoding = encoding;
+        Ok(self.load(&on_disk))
     }
 }
 

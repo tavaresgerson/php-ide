@@ -104,10 +104,11 @@ impl PhpIdeApp {
                 }
                 continue;
             }
-            let result = std::fs::read_to_string(path).and_then(|old| {
+            // Written atomically, in the encoding the file is in.
+            let result = phpide_core::encoding::read(path).and_then(|(old, encoding)| {
                 let (text, n) = search::replace_matches(&old, &needle, &with, case);
                 if n > 0 {
-                    std::fs::write(path, text)?;
+                    phpide_core::encoding::write(path, &text, encoding)?;
                 }
                 Ok(n)
             });

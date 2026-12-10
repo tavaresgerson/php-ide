@@ -214,7 +214,8 @@ impl SearchState {
                 if bytes.len() > MAX_FILE_BYTES {
                     continue;
                 }
-                let Ok(text) = String::from_utf8(bytes) else {
+                // Files in other encodings are searched too; binary ones are not.
+                let Ok((text, _)) = phpide_core::encoding::detect(&bytes) else {
                     continue;
                 };
                 searched += 1;

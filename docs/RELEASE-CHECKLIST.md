@@ -30,6 +30,10 @@ not a fixture. Write down anything odd as an issue, even if it is small.
 - [ ] Reformat a file (Ctrl+Alt+L); Alt+Enter on a warning offers a fix.
 - [ ] Save `artisan` after an edit and check it is still executable
       (`ls -l artisan`).
+- [ ] Open a file saved in ISO-8859-1 (`printf "<?php echo 'Ol\xe1';\n" >
+      latin1.php`): the accent shows, the status bar says windows-1252;
+      add a line with "ç", save, and `file latin1.php` still says
+      ISO-8859.
 
 ## Run, test and debug
 

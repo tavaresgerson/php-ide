@@ -1054,9 +1054,24 @@ fn terminal_goes_back_to_the_start_when_every_shell_ends() {
     harness.run_steps(3);
     assert!(visible(&harness));
     assert_eq!(harness.state().terminal.sessions.len(), 1);
+    // The tool window opens over a few frames: click the button once it
+    // stays put (a click while it moved missed it on CI, run 46).
+    let mut last = None;
+    let mut steady = 0;
+    step_until(&mut harness, "the New Session button to settle", |h| {
+        let rect = h.query_by_label("New Session").map(|node| node.rect());
+        steady = if rect.is_some() && rect == last {
+            steady + 1
+        } else {
+            0
+        };
+        last = rect;
+        steady >= 3
+    });
     harness.get_by_label("New Session").click();
-    harness.run_steps(3);
-    assert_eq!(harness.state().terminal.sessions.len(), 2);
+    step_until(&mut harness, "the second shell", |h| {
+        h.state().terminal.sessions.len() == 2
+    });
 
     // `exit` in the second shell closes its tab; the window stays.
     let second = harness.state().terminal.sessions[1].id;

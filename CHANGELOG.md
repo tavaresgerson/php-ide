@@ -26,6 +26,24 @@ section of `docs/ROADMAP.md`).
   frontend servers' menu in the status bar.
 - GitHub issue forms (bug report, crash or frozen window, feature
   request) and the repository's labels kept in `.github/labels.json`.
+- The status bar shows the file's encoding. Its menu **reopens** the file
+  in another encoding (the bytes stay, only how they are read changes) or
+  **converts** it (the next save writes the new encoding): UTF-8, with or
+  without BOM, UTF-16, and eleven legacy encodings (Western, Central
+  European, Cyrillic, Japanese, Chinese, Korean).
+
+### Fixed
+
+- Files that are not UTF-8 open. A file with a byte order mark opens in
+  its encoding; one that is neither UTF-8 nor binary opens as
+  windows-1252 (ISO-8859-1), which keeps every byte, so it saves back
+  unchanged. Files save in the encoding they were in; a character that
+  encoding cannot store fails the save and leaves the file as it was.
+  Find in Files searches these files, and Replace in Files and refactoring
+  edits keep their encoding. A binary file says so instead of failing.
+- Saving keeps what the file was: an executable such as `artisan` stays
+  executable, its owner stays, a symbolic link stays a link (its target
+  gets the text), and a file with hard links keeps them.
 
 ## [0.29.0] — the Modeler meets the database (2026-12-09)
 

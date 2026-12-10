@@ -8,7 +8,10 @@ use crate::design::components::{
 };
 use crate::toolwindows::ToolWindow;
 use crate::PhpIdeApp;
+use encoding::encoding_widget;
 use phpide_icons::IconId;
+
+mod encoding;
 
 const PHP_LEVELS: [&str; 8] = ["5.3", "7.0", "7.4", "8.0", "8.1", "8.2", "8.3", "8.4"];
 const INDENTS: [&str; 4] = ["2 spaces", "4 spaces", "8 spaces", "Tab"];
@@ -340,16 +343,6 @@ fn line_ending_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             }
         }
     });
-}
-
-fn encoding_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
-    if StatusItem::new("UTF-8")
-        .tooltip("File encoding")
-        .show(ui)
-        .clicked()
-    {
-        app.ws.message = "File encoding: UTF-8".to_string();
-    }
 }
 
 fn indent_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {

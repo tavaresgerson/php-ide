@@ -909,6 +909,8 @@ mod gate_sql_console;
 mod gate_ui_ed;
 
 #[cfg(test)]
+mod gate_encoding;
+#[cfg(test)]
 mod gate_fe;
 #[cfg(test)]
 mod gate_fe_format;

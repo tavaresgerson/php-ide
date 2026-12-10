@@ -701,7 +701,8 @@ impl workspace_edit::DocStore for WsStore<'_> {
         {
             return Ok(buffer.document.text());
         }
-        std::fs::read_to_string(path).map_err(|error| {
+        let read = phpide_core::encoding::read(path).map(|(text, _)| text);
+        read.map_err(|error| {
             phpide_core::IdeError::from_io(
                 Component::Lsp,
                 "workspace_edit_read",
@@ -725,7 +726,11 @@ impl workspace_edit::DocStore for WsStore<'_> {
             buffer.replace_all(text);
             return Ok(());
         }
-        phpide_core::fsutil::write_atomic(path, text.as_bytes()).map_err(|error| {
+        // A file that is not open keeps the encoding it is in (UTF-8 when new).
+        let encoding = phpide_core::encoding::read(path)
+            .map(|(_, encoding)| encoding)
+            .unwrap_or_default();
+        phpide_core::encoding::write(path, text, encoding).map_err(|error| {
             phpide_core::IdeError::from_io(
                 Component::Lsp,
                 "workspace_edit_write",

@@ -305,9 +305,9 @@ impl PhpIdeApp {
                         .map(str::to_string)
                 })
                 .or_else(|| {
-                    std::fs::read_to_string(&loc.path)
+                    phpide_core::encoding::read(&loc.path)
                         .ok()
-                        .and_then(|t| t.lines().nth(loc.line0).map(str::to_string))
+                        .and_then(|(t, _)| t.lines().nth(loc.line0).map(str::to_string))
                 })
                 .unwrap_or_default();
             hits.push(search::SearchHit {

@@ -1053,7 +1053,17 @@ production code, no outside users yet.
     31.1 done — `tests/text_properties.rs` with `proptest`: change sets
     against a `String` model and their inverse, mapped positions, and
     edits, undos and redos against the history (checked with 2,000 cases
-    each). Left: 31.2, 31.4 and 31.5.
+    each). 31.5 done — `phpide_core::encoding`: a byte order mark wins,
+    valid UTF-8 is UTF-8, a NUL near the start is a binary file (it does
+    not open), and anything else is windows-1252, which reads every byte
+    as its own character, so the file saves back unchanged even when the
+    guess is wrong. The file saves in its own encoding; a character the
+    encoding cannot store fails the save (file untouched, buffer still
+    modified). The status bar shows the encoding, and its menu reopens the
+    file in another one or converts it (15 encodings). Find and Replace in
+    Files and workspace edits read and write other encodings too (P-20);
+    tests in `encoding/tests.rs`, `tests/encodings.rs` and
+    `gate_encoding.rs`. Left: 31.2 and 31.4.
 - [ ] **Phase 32 — Robustness (L):** a CI ratchet on `unwrap`/`expect`
       outside tests, zero in `phpide-core`, `phpide-editor`, `phpide-lsp`
       and `phpide-dbgp`; background jobs catch their panics and report
@@ -1141,12 +1151,6 @@ On top of the feature plans above:
   count action is pending (Phase 17).
 - MariaDB stores JSON as LONGTEXT: its documents read as text (MySQL's
   as JSON).
-- Saving writes a new file over the old one: an executable such as
-  `artisan` or `bin/console` loses its execute bit, and a symlink becomes
-  a plain file (P-19, found in the code on 2026-12-08; the fix is step
-  31.3).
-- A file that is not valid UTF-8 (ISO-8859-1, Windows-1252) does not open
-  (P-20, found in the code on 2026-12-08; the fix is step 31.5).
 
 ## Baseline results
 
