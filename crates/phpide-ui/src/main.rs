@@ -902,6 +902,8 @@ mod gate_report;
 #[cfg(test)]
 mod gate_run;
 #[cfg(test)]
+mod gate_save;
+#[cfg(test)]
 mod gate_sql_console;
 #[cfg(test)]
 mod gate_ui_ed;

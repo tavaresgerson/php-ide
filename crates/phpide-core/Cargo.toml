@@ -13,3 +13,6 @@ serde_json = "1"
 [[bench]]
 name = "doc_ops"
 harness = false
+
+[dev-dependencies]
+proptest = "1"

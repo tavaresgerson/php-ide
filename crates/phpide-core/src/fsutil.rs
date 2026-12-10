@@ -1,16 +1,21 @@
-//! Escrita atômica de arquivos — base do `T-NFR-007-01` (NFR-007).
+//! Saving files without ever leaving them half written (NFR-007).
 //!
-//! `write_atomic` grava num temporário do mesmo diretório, faz fsync e
-//! renomeia por cima do destino: leitores veem o arquivo antigo ou o novo,
-//! nunca conteúdo parcial. Em qualquer falha o arquivo original permanece
-//! intacto e o temporário é removido.
+//! [`write_atomic`] writes to a temporary file in the same folder, syncs it
+//! and renames it over the target: readers see the old file or the new one,
+//! never part of it. On any failure the original stays as it was and the
+//! temporary is removed. It also keeps what the file was (P-19): its mode
+//! and owner, the symbolic link that pointed to it (the link's target is
+//! written) and its other hard links (the file is rewritten in place).
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Nome do temporário usado na escrita atômica (visível apenas em crash).
-fn tmp_name(path: &Path) -> io::Result<std::path::PathBuf> {
+/// How many links a chain may have before it counts as a loop.
+const MAX_LINKS: usize = 40;
+
+/// The temporary file of a write (seen only after a crash).
+fn tmp_name(path: &Path) -> io::Result<PathBuf> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -21,53 +26,146 @@ fn tmp_name(path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(dir.join(format!(".{}.phpide-tmp", name.to_string_lossy())))
 }
 
-/// Grava `contents` em `path` de forma atômica (ou falha sem tocar em `path`).
+/// Writes `contents` to `path` atomically, or fails without touching it.
+/// The file keeps its mode and owner; a symbolic link stays a link and its
+/// target gets the text; a file with other hard links is rewritten in place.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, contents, false)
+    let target = link_target(path);
+    match fs::metadata(&target) {
+        Ok(meta) if meta.is_file() && hard_linked(&meta) => write_in_place(&target, contents),
+        Ok(meta) => write_atomic_with(&target, contents, Keep::Like(&meta)),
+        Err(_) => write_atomic_with(&target, contents, Keep::New),
+    }
 }
 
-/// Como [`write_atomic`], para arquivos de segredos (cookies, tokens,
-/// senhas): no Unix o temporário já nasce com modo 0600 — nunca há um
-/// instante em que o conteúdo fique legível por outros usuários — e o
-/// destino herda esse modo no rename.
+/// Like [`write_atomic`], for secrets (cookies, tokens, passwords): on Unix
+/// the temporary is born with mode 0600 — there is never a moment when the
+/// contents are readable by other users — and the target takes that mode
+/// with the rename.
 pub fn write_atomic_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, contents, true)
+    write_atomic_with(path, contents, Keep::Private)
 }
 
-fn write_atomic_with(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
+/// What the written file looks like.
+enum Keep<'a> {
+    /// A new file: the default mode.
+    New,
+    /// The mode and owner of the file it replaces.
+    Like(&'a fs::Metadata),
+    /// Owner only (0600), whatever was there.
+    Private,
+}
+
+fn write_atomic_with(path: &Path, contents: &[u8], keep: Keep<'_>) -> io::Result<()> {
     let tmp = tmp_name(path)?;
     let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true);
-        if private {
-            // Um temporário antigo (de um crash) pode ter outro modo: o
-            // novo é criado do zero, com O_EXCL (que também recusa links).
-            let _ = fs::remove_file(&tmp);
-            options.create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-        } else {
-            options.create(true).truncate(true);
+        write_new_file(&tmp, contents, matches!(keep, Keep::Private))?;
+        if let Keep::Like(meta) = keep {
+            copy_mode_and_owner(&tmp, meta)?;
         }
-        let mut file = options.open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
         sync_dir(path)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
-        // Nunca deixar temporário para trás nem arquivo parcial no destino.
+        // Never leave a temporary behind, nor part of a file at the target.
         let _ = fs::remove_file(&tmp);
     }
     result
 }
 
-/// fsync do diretório para durabilizar o rename (best effort; alguns FS
-/// não suportam — o rename atômico em si não depende disso).
+/// Creates `path` from scratch (a leftover from a crash is removed first,
+/// and `create_new` refuses a link planted there), writes and syncs it.
+fn write_new_file(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// Gives `tmp` the mode of the file it replaces and, where allowed, its
+/// owner and group (changing the owner needs privileges: best effort).
+fn copy_mode_and_owner(tmp: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    fs::set_permissions(tmp, meta.permissions())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()));
+    }
+    Ok(())
+}
+
+/// A file with other hard links is rewritten where it is: a rename would
+/// give this name a new file and leave the other names with the old text.
+/// A full copy is written first, which proves there is room; if the write
+/// in place still fails, the copy takes the name (the link is lost, the
+/// text is not).
+fn write_in_place(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let tmp = tmp_name(path)?;
+    write_new_file(&tmp, contents, false)?;
+    let in_place = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    })();
+    match in_place {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(error) => fs::rename(&tmp, path).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            error
+        }),
+    }
+}
+
+/// Whether the file has other names (hard links).
+fn hard_linked(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// The file `path` ends up at through its symbolic links, or `path` itself.
+/// A dangling link gives the path it points to, which the write creates.
+fn link_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match fs::read_link(&current) {
+            Ok(next) if next.is_absolute() => current = next,
+            Ok(next) => {
+                let base = current.parent().unwrap_or_else(|| Path::new("."));
+                current = base.join(next);
+            }
+            Err(_) => return current,
+        }
+    }
+    // A loop: the path as given; the write replaces the broken link.
+    path.to_path_buf()
+}
+
+/// fsync of the folder so the rename survives a power loss (best effort:
+/// some file systems do not support it; the rename itself is atomic
+/// either way).
 fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = path
         .parent()
@@ -80,81 +178,4 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("phpide-fsutil-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn private_write_is_owner_only_from_the_start() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("private");
-        let file = dir.join("secrets.json");
-        // A temporary left by a crash, readable by others: not reused.
-        fs::write(dir.join(".secrets.json.phpide-tmp"), b"old").unwrap();
-        fs::set_permissions(
-            dir.join(".secrets.json.phpide-tmp"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        write_atomic_private(&file, b"{\"token\":\"x\"}").unwrap();
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"token\":\"x\"}");
-        // Overwriting a 0644 file leaves it 0600 too (the rename replaces it).
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic_private(&file, b"{}").unwrap();
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!dir.join(".secrets.json.phpide-tmp").exists());
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn atomic_write_roundtrip() {
-        let dir = scratch("roundtrip");
-        let file = dir.join("a.php");
-        write_atomic(&file, b"<?php // v1").unwrap();
-        write_atomic(&file, b"<?php // v2").unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "<?php // v2");
-        assert!(!file.with_file_name(".a.php.phpide-tmp").exists());
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn failed_write_preserves_original_and_cleans_tmp() {
-        let dir = scratch("preserve");
-        let file = dir.join("b.php");
-        write_atomic(&file, b"original").unwrap();
-        // Destino vira um diretório: o rename (e a gravação do destino) falha.
-        fs::remove_file(&file).unwrap();
-        fs::create_dir(&file).unwrap();
-        let tmp = dir.join(".b.php.phpide-tmp");
-        fs::write(&tmp, b"conteudo parcial simulado").unwrap();
-        let result = write_atomic(&file, b"novo conteudo completo");
-        assert!(result.is_err(), "salvar sobre diretório deve falhar");
-        // Sem temporário órfão e o diretório destino intacto.
-        assert!(!tmp.exists(), "tmp órfão removido");
-        assert!(file.is_dir(), "destino original preservado");
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn missing_parent_fails_without_creating_anything() {
-        let dir = scratch("missing");
-        let file = dir.join("sem/pai/c.php");
-        assert!(write_atomic(&file, b"x").is_err());
-        assert!(!dir.join("sem").exists(), "nada criado em árvore ausente");
-        fs::remove_dir_all(&dir).ok();
-    }
-}
+mod tests;

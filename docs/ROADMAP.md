@@ -1043,6 +1043,17 @@ production code, no outside users yet.
       symlinks and hard links (P-19); killing the IDE while typing and
       saving leaves no truncated file and loses nothing older than 2 s;
       files that are not UTF-8 open and save in their own encoding (P-20).
+  - **Progress (2026-12-10, branch `fase-31`):** 31.3 done — `write_atomic`
+    keeps the file's mode and owner, follows symbolic links (the link stays,
+    its target gets the text; a dangling link creates its target), rewrites
+    a file with other hard links in place (a full copy first, which takes
+    the name if the write in place fails), and no longer follows a link
+    planted at the temporary's name (P-19); ten `fsutil` tests and
+    `gate_save.rs` through the editor (executable, link and hard link).
+    31.1 done — `tests/text_properties.rs` with `proptest`: change sets
+    against a `String` model and their inverse, mapped positions, and
+    edits, undos and redos against the history (checked with 2,000 cases
+    each). Left: 31.2, 31.4 and 31.5.
 - [ ] **Phase 32 — Robustness (L):** a CI ratchet on `unwrap`/`expect`
       outside tests, zero in `phpide-core`, `phpide-editor`, `phpide-lsp`
       and `phpide-dbgp`; background jobs catch their panics and report
