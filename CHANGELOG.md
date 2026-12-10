@@ -2,11 +2,15 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
-## [Unreleased] — stabilization begins (2026-12-09)
+## [0.30.0] — stabilization begins (2026-12-10)
 
 The feature freeze for 1.0 is in effect: until 1.0 is stable, only fixes,
 tests and refactoring that keeps behavior go in (see the Stabilization
-section of `docs/ROADMAP.md`).
+section of `docs/ROADMAP.md`). This release brings the first of them:
+files keep what they were when saved (mode, links, encoding), files that
+are not UTF-8 open, and the status bar behaves; plus a way to report a
+problem from the IDE. 1.0 follows once a release checklist on a real
+project passes.
 
 ### Added
 
