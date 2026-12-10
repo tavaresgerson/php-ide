@@ -63,6 +63,14 @@ for entry in "${PROJECTS[@]}"; do
       echo '```'
     } >>"$GITHUB_STEP_SUMMARY"
   fi
+  # The numbers as a notice too: the run's page shows them to anyone.
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    measures=$(grep -E '^MEASURE' "$log" | sed 's/%/%25/g' \
+      | awk '{ printf "%s%s", (NR > 1 ? "%0A" : ""), $0 }' || true)
+    if [ -n "$measures" ]; then
+      echo "::notice title=Corpus $name $tag::$measures"
+    fi
+  fi
   if [ "$status" != 0 ]; then
     failed+=("$name")
     echo "$name FAILED (log: $log)"
