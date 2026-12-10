@@ -512,7 +512,7 @@ pub fn save_state(root: &Path, state: &MoveState) -> std::io::Result<()> {
     save_handled(root, &state.handled)
 }
 
-/// Keeps the moves dealt with (written at once: small).
+/// Keeps the moves dealt with.
 pub fn save_handled(root: &Path, handled: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
     let first = handled.len().saturating_sub(MAX_HANDLED);
     let handled: Vec<Value> = handled[first..]
@@ -523,6 +523,64 @@ pub fn save_handled(root: &Path, handled: &[(PathBuf, PathBuf)]) -> std::io::Res
         &state_file(root, "handled"),
         &json!({ "version": 1, "handled": handled }),
     )
+}
+
+/// What [`HandledWriter`] writes: a project and its moves dealt with.
+type HandledList = (PathBuf, Vec<(PathBuf, PathBuf)>);
+
+/// Writes the moves dealt with off the UI thread, in the order asked. The
+/// file is small, but the write waits for the disk (`fsync`): on a disk
+/// busy with other writes, a rename in the Project tool window used to
+/// hold its frame for seconds.
+#[derive(Default)]
+pub struct HandledWriter {
+    worker: Option<(mpsc::Sender<HandledList>, std::thread::JoinHandle<()>)>,
+}
+
+impl HandledWriter {
+    /// Keeps `handled` for the project at `root`, in the background.
+    pub fn save(&mut self, root: &Path, handled: &[(PathBuf, PathBuf)]) {
+        let mut list = (root.to_path_buf(), handled.to_vec());
+        if let Some((tx, _)) = &self.worker {
+            match tx.send(list) {
+                Ok(()) => return,
+                Err(mpsc::SendError(back)) => list = back,
+            }
+        }
+        let (tx, rx) = mpsc::channel::<HandledList>();
+        let spawned = std::thread::Builder::new()
+            .name("phpide-moves-state".into())
+            .spawn(move || {
+                while let Ok((root, handled)) = rx.recv() {
+                    write_handled(&root, &handled);
+                }
+            });
+        match spawned {
+            Ok(thread) => {
+                let _ = tx.send(list);
+                self.worker = Some((tx, thread));
+            }
+            // No thread to spare: written here, as before.
+            Err(_) => write_handled(&list.0, &list.1),
+        }
+    }
+
+    /// Waits for the writes asked: the whole state saved next must not be
+    /// overwritten by an older list.
+    pub fn finish(&mut self) {
+        if let Some((tx, thread)) = self.worker.take() {
+            drop(tx);
+            let _ = thread.join();
+        }
+    }
+}
+
+fn write_handled(root: &Path, handled: &[(PathBuf, PathBuf)]) {
+    match phpide_core::diag::recover(|| save_handled(root, handled)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[moves] could not keep the moves dealt with: {e}"),
+        Err(e) => eprintln!("[moves] keeping the moves dealt with failed: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -917,5 +975,24 @@ mod tests {
         // A move dealt with whose destination is gone is forgotten.
         std::fs::remove_file(root.join("src/a.ts")).unwrap();
         assert!(load_state(root).unwrap().handled.is_empty());
+    }
+
+    #[test]
+    fn the_moves_dealt_with_are_written_in_the_background_in_order() {
+        let dir = tree(&["src/a.ts", "src/b.ts"]);
+        let root = dir.path();
+        save_state(root, &MoveState::default()).unwrap();
+        let first = vec![(root.join("src/x.ts"), root.join("src/a.ts"))];
+        let mut both = first.clone();
+        both.push((root.join("src/y.ts"), root.join("src/b.ts")));
+        let mut writer = HandledWriter::default();
+        writer.save(root, &first);
+        writer.save(root, &both);
+        writer.finish();
+        assert_eq!(load_state(root).unwrap().handled, both);
+        // After `finish`, a new write starts its own thread.
+        writer.save(root, &first);
+        writer.finish();
+        assert_eq!(load_state(root).unwrap().handled, first);
     }
 }

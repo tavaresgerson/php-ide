@@ -590,6 +590,8 @@ pub struct Moves {
     /// Moves dealt with (offered, applied, ignored), kept between sessions
     /// so none is offered twice.
     pub handled: Vec<(PathBuf, PathBuf)>,
+    /// Writes `handled` after each move, off the UI thread.
+    writer: crate::services::moves::HandledWriter,
     /// The last session's signatures were read (this session saves its own).
     pub state_loaded: bool,
     last_git_check: Option<Instant>,
@@ -659,10 +661,8 @@ impl crate::PhpIdeApp {
         }
         if attempt == 0 {
             self.moves.remember(&renames);
-            let root = self.ws.root.clone();
-            if let Err(e) = crate::services::moves::save_handled(&root, &self.moves.handled) {
-                eprintln!("[moves] could not keep the moves dealt with: {e}");
-            }
+            let moves = &mut self.moves;
+            moves.writer.save(&self.ws.root, &moves.handled);
         }
         let open = self
             .ws
@@ -917,7 +917,8 @@ impl crate::PhpIdeApp {
 
     /// Keeps what the next session needs to find moves made while the
     /// IDE is closed (when the project closes or the IDE exits).
-    pub(crate) fn save_move_state(&self) {
+    pub(crate) fn save_move_state(&mut self) {
+        self.moves.writer.finish();
         if !self.moves.state_loaded {
             return;
         }
