@@ -15,9 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ROUNDS: u64 = 6;
 /// What the child keeps typing at the end of each file.
 const TRAILER: &str = "// end\n";
-/// The autosave runs every 2 s; its write comes a moment later, and later
-/// still on a loaded machine.
-const AUTOSAVE: Duration = Duration::from_millis(2000 + 1000);
+/// The autosave runs every 2 s, on a frame; its write comes a moment
+/// later. On a loaded machine frames come further apart: the check allows
+/// for the slowest frames of the child's last seconds (see `cutoff`).
+const AUTOSAVE: Duration = Duration::from_millis(2000 + 500);
 
 fn now_ms() -> u128 {
     SystemTime::now()
@@ -72,6 +73,24 @@ fn counters(text: &str, name: &str, what: &str) -> Vec<u64> {
             n.parse().unwrap()
         })
         .collect()
+}
+
+/// Lines typed before this moment must have reached the disk: the autosave
+/// period plus twice the longest pause between the child's frames in its
+/// last seconds (the autosave only runs on a frame).
+fn cutoff(typed: &[(String, u64, u128)], killed_at: u128) -> u128 {
+    let recent: Vec<u128> = typed
+        .iter()
+        .map(|(_, _, ms)| *ms)
+        .filter(|ms| killed_at.saturating_sub(*ms) < 6000)
+        .collect();
+    let slowest = recent
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .max()
+        .unwrap_or(0)
+        .max(killed_at.saturating_sub(recent.last().copied().unwrap_or(killed_at)));
+    killed_at.saturating_sub(AUTOSAVE.as_millis() + 2 * slowest)
 }
 
 #[cfg(unix)]
@@ -142,13 +161,15 @@ fn gate_killing_the_ide_while_typing_and_saving_loses_nothing_older_than_the_aut
                     &format!("the recovered text ({what})"),
                 ));
             }
-            let cutoff = killed_at.saturating_sub(AUTOSAVE.as_millis());
+            let cutoff = cutoff(&progress.typed, killed_at);
             for (typed, n, ms) in &progress.typed {
                 if typed == name && *ms <= cutoff {
                     assert!(
                         known.contains(n),
-                        "{what}: \"// {name} {n}\", typed {} ms before the kill, is lost",
-                        killed_at - ms
+                        "{what}: \"// {name} {n}\", typed {} ms before the kill, is lost \
+                         (allowed: {} ms)",
+                        killed_at - ms,
+                        killed_at - cutoff
                     );
                 }
             }
