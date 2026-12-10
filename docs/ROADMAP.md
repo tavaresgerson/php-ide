@@ -1104,7 +1104,29 @@ production code, no outside users yet.
     that failed in any run; the `Flaky tests` workflow runs it every
     Sunday (three rounds). Its first round found one: a move gate with
     the real TypeScript server ran into the 15 s timeout under load.
-    Left: 32.3 to 32.5.
+    32.3 — `phpide_core::file_io`: the `FileSystem` port (the disk, and
+    `SlowFs` for the tests), a worker thread per workspace that reads and
+    writes in the order asked, and a UI that waits 4 ms at most; tabs open
+    when read ("Opening…"), saves end when written ("Saving…" on the tab,
+    typing goes on, what waits for the save waits for the write, closing
+    waits), reloads, the Composer discovery and the usages preview in the
+    background. Gate `gate_file_io` (a 5 s disk; no frame waits for it)
+    and, in release, every frame within 16.6 ms (3.8 ms opening, 2.5 ms
+    saving). 32.4 — `scripts/corpus.sh` and the nightly `Corpus` workflow:
+    Laravel, Symfony, WordPress and Magento at fixed tags, the IDE without
+    a screen (`corpus.rs`, frames timed without the accessibility tree the
+    test harness builds): ready, completion, definition, usages, rename
+    preview, the largest file paged through, within budgets of time,
+    memory and the 95th percentile frame; Laravel on every push too. It
+    found two slow paths, fixed: a file that is one huge array (50 ms a
+    page, now 6) and the Find tool window laying out every row of 5,075
+    usages. 32.5 — `session.rs` and the weekly `Long session` workflow:
+    two hours of cycles (open a project with PHPantom, edit, save,
+    complete, run a script, switch Git branches, a debug connection, a
+    terminal, a SQL console, close), sampling memory, open files, threads
+    and child processes. It found a zombie left by every terminal tab
+    closed, fixed. Left: the corpus green for 14 nights in a row and the
+    first weekly session within its limits.
 - [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
       (MVU with a small component end to end, the patterns, the limits,
       the comment rules, the folder layout); a script that measures file

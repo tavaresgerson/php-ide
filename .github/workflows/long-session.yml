@@ -1,0 +1,58 @@
+name: Long session
+
+# Every week, two hours of work in the IDE without a screen (step 32.5 of
+# the stabilization, crates/phpide-ui/src/session.rs): projects opened and
+# closed in turn with PHPantom, edits and saves, completion, a script run,
+# Git branches switched under the IDE, a debug connection, a terminal and a
+# SQL console. It fails when the memory grows more than 10% once warm, when
+# open files or threads keep growing, when a process the IDE started
+# outlives its project, or on an error in the IDE's log. The measures go to
+# the run's summary; the log is uploaded.
+on:
+  schedule:
+    - cron: "11 6 * * 6"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long the session lasts, in minutes
+        default: "120"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: PHP for the script runs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends php-cli git
+      - name: PHPantom (the release pinned in third_party/phpantom.lock)
+        run: bash scripts/fetch-phpantom.sh
+      - name: The session
+        shell: bash
+        env:
+          PHPIDE_SESSION_MINUTES: ${{ inputs.minutes || '120' }}
+        run: |
+          set -o pipefail
+          status=0
+          cargo test -p phpide-ui --release --locked -- --ignored --nocapture --exact session::long_session 2>&1 \
+            | tee session.log || status=$?
+          grep -E '^MEASURE' session.log >> "$GITHUB_STEP_SUMMARY" || true
+          if [ "$status" != 0 ]; then
+            bash scripts/ci-test-failures.sh session.log
+            exit 1
+          fi
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: long-session
+          path: session.log
+          if-no-files-found: ignore

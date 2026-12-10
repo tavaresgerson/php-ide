@@ -537,60 +537,6 @@ impl PhpIdeApp {
         );
     }
 
-    /// Salva um buffer específico: escrita atômica (NFR-007-01), erro com
-    /// componente/operação/ação (NFR-005), didSave no LSP.
-    pub(crate) fn save_buffer_at(&mut self, i: usize) -> bool {
-        let Some(buf) = self.ws.buffers.get_mut(i) else {
-            return false;
-        };
-        if buf.readonly {
-            self.ws.message = "the file is read-only (unlock it in the status bar)".to_string();
-            return false;
-        }
-        let path = buf.path.clone();
-        // The file keeps its own line separator (Buffer::save normalizes).
-        let corr = Correlation::session(self.session).with_document(
-            path.clone().unwrap_or_else(|| PathBuf::from("<untitled>")),
-            buf.document.revision(),
-        );
-        match buf.try_save() {
-            Ok(()) => {
-                self.ws.message = "Saved".to_string();
-                self.logger
-                    .info(Component::Core, &corr, "buffer_saved", &[]);
-            }
-            Err(e) => {
-                // Buffer permanece sujo e intacto; mensagem curta + ação.
-                self.ws.message = e.to_string();
-                self.logger.error(
-                    Component::Core,
-                    &corr,
-                    "buffer_save_failed",
-                    &[("error", &e.log_line())],
-                );
-                return false;
-            }
-        }
-        self.git_markers = None;
-        if let Some(path) = path {
-            let text = || {
-                self.ws
-                    .buffers
-                    .get(i)
-                    .map(|b| b.document.text())
-                    .unwrap_or_default()
-            };
-            match &self.lsp {
-                Some(lsp) if phpide_php::Php::is_php_file(&path) => lsp.did_save(&path, &text()),
-                _ => {}
-            }
-            for server in self.fe.iter().filter(|s| s.opened.contains_key(&path)) {
-                server.client.did_save(&path, &text());
-            }
-        }
-        true
-    }
-
     pub(crate) fn any_dirty(&self) -> bool {
         self.ws.buffers.iter().any(|b| b.dirty)
     }

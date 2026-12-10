@@ -262,19 +262,30 @@ impl PhpIdeApp {
         });
     }
 
-    /// Shows several locations in the Find tool window.
+    /// Shows several locations in the Find tool window. The lines of open
+    /// files come from their buffers; the others are read in a job (32.3)
+    /// and fill in when it ends — at once, with a disk that answers within
+    /// the frame's patience.
     pub(crate) fn show_location_list(&mut self, title: &str, locations: &[Location]) {
+        let mut missing = Vec::new();
         let hits: Vec<search::SearchHit> = locations
             .iter()
-            .map(|loc| search::SearchHit {
-                path: loc.path.clone(),
-                line: loc.line0 + 1,
-                preview: self
-                    .line_preview(&loc.path, loc.line0)
-                    .trim()
-                    .chars()
-                    .take(140)
-                    .collect(),
+            .enumerate()
+            .map(|(index, loc)| {
+                let open = self
+                    .ws
+                    .buffers
+                    .iter()
+                    .find(|b| b.path.as_deref() == Some(loc.path.as_path()))
+                    .map(|b| first_line(&b.document.line(loc.line0)));
+                if open.is_none() {
+                    missing.push((index, loc.path.clone(), loc.line0));
+                }
+                search::SearchHit {
+                    path: loc.path.clone(),
+                    line: loc.line0 + 1,
+                    preview: open.unwrap_or_default(),
+                }
             })
             .collect();
         let count = hits.len();
@@ -283,21 +294,78 @@ impl PhpIdeApp {
         self.search.query.clear();
         self.tw.set_visible(ToolWindow::Find, true);
         self.ws.message = format!("{title}: {count} found");
+        if !missing.is_empty() {
+            self.start_previews(missing);
+        }
     }
 
-    /// The text of a line: from the open buffer, else from disk.
-    pub(crate) fn line_preview(&self, path: &Path, line0: usize) -> String {
-        self.ws
-            .buffers
-            .iter()
-            .find(|b| b.path.as_deref() == Some(path))
-            .and_then(|b| b.document.line(line0).lines().next().map(str::to_string))
-            .or_else(|| {
-                std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|t| t.lines().nth(line0).map(str::to_string))
-            })
-            .unwrap_or_default()
+    /// Reads the lines of `missing` (index in the list, file, line) in a job.
+    fn start_previews(&mut self, missing: Vec<(usize, PathBuf, usize)>) {
+        let job = self.jobs.spawn(move |job| {
+            let mut read: Vec<(PathBuf, Option<String>)> = Vec::new();
+            let mut lines = Vec::new();
+            for (index, path, line0) in missing {
+                if job.is_cancelled() {
+                    break;
+                }
+                let text = match read.iter().find(|(p, _)| *p == path) {
+                    Some((_, text)) => text.clone(),
+                    None => {
+                        let text = std::fs::read(&path)
+                            .ok()
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                        read.push((path.clone(), text.clone()));
+                        text
+                    }
+                };
+                let line = text
+                    .as_deref()
+                    .and_then(|t| t.lines().nth(line0))
+                    .map(first_line)
+                    .unwrap_or_default();
+                lines.push((index, path, line0, line));
+            }
+            Ok(lines)
+        });
+        self.preview_job = Some(job);
+        let deadline = std::time::Instant::now()
+            + self
+                .file_patience
+                .unwrap_or(std::time::Duration::from_secs(60));
+        while self.preview_job.is_some() {
+            self.poll_previews();
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if self.preview_job.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Fills the lines read in the list, if it is still the one they were
+    /// read for (every frame).
+    pub(crate) fn poll_previews(&mut self) {
+        let Some(job) = &mut self.preview_job else {
+            return;
+        };
+        let Some(outcome) = job.poll() else {
+            if job.state().is_finished() {
+                self.preview_job = None;
+            }
+            return;
+        };
+        self.preview_job = None;
+        let phpide_core::jobs::JobOutcome::Ok(lines) = outcome else {
+            return;
+        };
+        for (index, path, line0, line) in lines {
+            if let Some(hit) = self.search.results.get_mut(index) {
+                if hit.path == path && hit.line == line0 + 1 {
+                    hit.preview = line;
+                }
+            }
+        }
     }
 
     // ---- Code lenses ----
@@ -673,6 +741,17 @@ impl PhpIdeApp {
             }
         }
     }
+}
+
+/// A line as the Find list shows it: trimmed, 140 characters at most.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(140)
+        .collect()
 }
 
 #[cfg(test)]

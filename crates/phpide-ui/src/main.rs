@@ -34,6 +34,7 @@ mod fe_install;
 mod fe_moves;
 mod fe_refs;
 mod fe_servers;
+mod file_io;
 mod file_templates;
 mod header;
 mod hierarchy;
@@ -120,6 +121,24 @@ type SemanticCache = (
     Vec<intelligence::SemanticToken>,
     Vec<(usize, usize, String)>,
 );
+
+/// What a Composer discovery finds: composer.json's time, and what it
+/// says (`None` when its time was the one known).
+type ComposerFound = Option<(
+    Option<std::time::SystemTime>,
+    Result<Option<phpide_php::composer::ComposerInfo>, phpide_php::composer::ComposerError>,
+)>;
+
+/// Lines of a list of usages read from disk: index in the list, file,
+/// line, text.
+type LinePreviews = Vec<(usize, PathBuf, usize, String)>;
+
+/// A Composer discovery running for the project in `root`.
+struct ComposerJob {
+    root: PathBuf,
+    from_watcher: bool,
+    job: phpide_core::jobs::JobHandle<ComposerFound>,
+}
 
 /// Fechamento pendente que exige confirmação de buffers sujos (NFR-007:
 /// "Dirty buffers precisam de confirmação ao fechar").
@@ -312,6 +331,10 @@ struct PhpIdeApp {
     // NFR-005 — log correlacionado por sessão/job/documento.
     logger: Logger,
     session: u64,
+    /// The disk the tabs are read from and saved to (a slow one in a gate).
+    file_system: std::sync::Arc<dyn phpide_core::file_io::FileSystem>,
+    /// How long a frame waits for a file operation (see `file_io::PATIENCE`).
+    file_patience: Option<Duration>,
     // NFR-007 — confirmação de buffers sujos ao fechar.
     pending_close: Option<PendingClose>,
     // Estágio 3 — LSP
@@ -386,6 +409,11 @@ struct PhpIdeApp {
     /// mtime do composer.json na última descoberta (detecção de mudança
     /// externa pelo watcher, T-PHP-030-03).
     composer_mtime: Option<std::time::SystemTime>,
+    /// The Composer discovery running in the background.
+    composer_job: Option<ComposerJob>,
+    /// The lines of a list of usages, read from disk (index, file, line,
+    /// text).
+    preview_job: Option<phpide_core::jobs::JobHandle<LinePreviews>>,
     /// Escopo do painel Problems (T-PHP-002-02): 0 = projeto, 1 = arquivo.
     problems_scope: u8,
     // Estágio 3.1 — completamento
@@ -486,6 +514,8 @@ impl eframe::App for PhpIdeApp {
     /// LSP (NFR-001: "O encerramento da IDE deve terminar processos-filhos
     /// gerenciados por ela").
     fn on_exit(&mut self) {
+        // The saves still being written reach the disk first.
+        self.finish_file_writes();
         // A clean exit: unsaved buffers were saved or discarded.
         self.recovery.clear();
         // What finds the moves made while the IDE is closed.
@@ -585,6 +615,9 @@ impl PhpIdeApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
+        self.poll_files(ctx);
+        self.poll_composer();
+        self.poll_previews();
         self.poll_watcher(ctx);
         // The focus back: Git may know of moves the watcher missed.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
@@ -854,6 +887,8 @@ impl PhpIdeApp {
 // Frontend language servers are frozen until v1.0 (see `scope`).
 
 #[cfg(test)]
+mod corpus;
+#[cfg(test)]
 mod gate_a11y;
 #[cfg(test)]
 mod gate_beta;
@@ -873,6 +908,8 @@ mod gate_db_table_editor;
 mod gate_db_transfer;
 #[cfg(test)]
 mod gate_fe_edit;
+#[cfg(test)]
+mod gate_file_io;
 #[cfg(test)]
 mod gate_git;
 #[cfg(test)]
@@ -913,6 +950,10 @@ mod gate_sql_console;
 mod gate_status_bar;
 #[cfg(test)]
 mod gate_ui_ed;
+#[cfg(test)]
+mod headless;
+#[cfg(test)]
+mod session;
 
 #[cfg(test)]
 mod gate_encoding;

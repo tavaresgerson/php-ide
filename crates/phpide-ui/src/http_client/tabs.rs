@@ -745,42 +745,22 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
     let cancel = CancelToken::new();
     let (tx, rx) = mpsc::channel();
     let job_cancel = cancel.clone();
+    let failed = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("http-request".into())
         .spawn(move || {
-            let open = |url: &str| crate::services::desktop::open_url(url);
-            let run = exec::Setup {
-                collection: &setup.collection,
-                environment: setup.environment.as_deref(),
-                flow: exec::script_flow(&setup.collection.root, setup.collection.format),
-                options: options(&setup.prefs, setup.verify_tls, setup.spill_after),
-                jar: &setup.cookies,
-                session: &setup.session,
-                cancel: &job_cancel,
-                open_url: &open,
-                runner: false,
-                iteration: None,
-            };
-            // A role with MFA asks for its code in the IDE's dialog.
-            let mfa = setup.mfa.prompt(job_cancel.clone());
-            let e = phpide_http::aws::with_mfa_prompt(mfa, || {
-                exec::execute(&request, &path, &ctx, &run)
+            // A failure in a script engine or the transport ends the send
+            // with its message (32.2), and leaves no crash report.
+            let sent = phpide_core::diag::recover(move || {
+                send_now(request, path, ctx, setup, job_cancel, tx)
             });
-            let outcome = match (e.response, e.sent) {
-                (Some(response), Some(sent)) => Ok(Box::new(Exchange::new(response, sent))),
-                _ if e.skipped => Err("Not sent: a script skipped the request".into()),
-                _ => Err(e.error.unwrap_or_else(|| "The request was not sent".into())),
-            };
-            let _ = tx.send(JobResult {
-                outcome,
-                results: Results {
-                    asserts: e.asserts,
-                    tests: e.tests,
-                    logs: e.logs,
-                    errors: e.script_errors,
-                },
-                warnings: e.warnings,
-            });
+            if let Err(message) = sent {
+                let _ = failed.send(JobResult {
+                    outcome: Err(format!("The request failed: {message}")),
+                    results: Results::default(),
+                    warnings: Vec::new(),
+                });
+            }
         });
     match spawned {
         Ok(_) => {
@@ -792,6 +772,49 @@ pub(crate) fn send(tab: &mut RequestTab, setup: SendSetup) {
         }
         Err(e) => tab.outcome = Some(Outcome::Failed(format!("Could not start the request: {e}"))),
     }
+}
+
+/// Sends a request on the current thread: scripts, auth, send,
+/// assertions and tests; the result goes to `tx`.
+fn send_now(
+    request: Request,
+    path: PathBuf,
+    ctx: Context,
+    setup: SendSetup,
+    job_cancel: CancelToken,
+    tx: mpsc::Sender<JobResult>,
+) {
+    let open = |url: &str| crate::services::desktop::open_url(url);
+    let run = exec::Setup {
+        collection: &setup.collection,
+        environment: setup.environment.as_deref(),
+        flow: exec::script_flow(&setup.collection.root, setup.collection.format),
+        options: options(&setup.prefs, setup.verify_tls, setup.spill_after),
+        jar: &setup.cookies,
+        session: &setup.session,
+        cancel: &job_cancel,
+        open_url: &open,
+        runner: false,
+        iteration: None,
+    };
+    // A role with MFA asks for its code in the IDE's dialog.
+    let mfa = setup.mfa.prompt(job_cancel.clone());
+    let e = phpide_http::aws::with_mfa_prompt(mfa, || exec::execute(&request, &path, &ctx, &run));
+    let outcome = match (e.response, e.sent) {
+        (Some(response), Some(sent)) => Ok(Box::new(Exchange::new(response, sent))),
+        _ if e.skipped => Err("Not sent: a script skipped the request".into()),
+        _ => Err(e.error.unwrap_or_else(|| "The request was not sent".into())),
+    };
+    let _ = tx.send(JobResult {
+        outcome,
+        results: Results {
+            asserts: e.asserts,
+            tests: e.tests,
+            logs: e.logs,
+            errors: e.script_errors,
+        },
+        warnings: e.warnings,
+    });
 }
 
 /// Reads the GraphQL schema of the tab's endpoint by introspection: the

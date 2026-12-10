@@ -213,7 +213,9 @@ fn tab(
         .path
         .as_deref()
         .and_then(|path| app.vcs_color(&palette, path));
-    let shown = Tab::new(label)
+    // A save on a slow disk: the tab says so until it is written.
+    let saving = buffer.is_saving().then(|| format!("{label} · Saving…"));
+    let shown = Tab::new(saving.as_deref().unwrap_or(label))
         .icon(icon, palette.file_color(kind))
         .label_color(vcs_color)
         .close_left(app.settings.tab_close_button == "Left")

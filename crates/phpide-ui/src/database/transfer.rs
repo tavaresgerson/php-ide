@@ -79,7 +79,20 @@ impl Job {
                     let _ = tx.send(event);
                     ctx.request_repaint();
                 };
-                work(&send, &flag);
+                // A job that panics (a driver, a file format) gives every
+                // answer a dialog may wait for as the failure, so none
+                // waits for ever (32.2); each dialog takes its own.
+                if let Err(message) = phpide_core::diag::recover(|| work(&send, &flag)) {
+                    let failure = format!("The task failed: {message}");
+                    send(JobEvent::Loaded(Err(failure.clone())));
+                    send(JobEvent::Detected {
+                        found: None,
+                        server: Err(failure.clone()),
+                    });
+                    send(JobEvent::Exported(Err(failure.clone())));
+                    send(JobEvent::Imported(Err(failure.clone())));
+                    send(JobEvent::Finished(Err(failure)));
+                }
             });
         Job { events, cancel }
     }

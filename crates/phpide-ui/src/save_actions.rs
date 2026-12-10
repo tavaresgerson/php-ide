@@ -77,13 +77,19 @@ pub struct SaveActions {
     current: Option<FileRun>,
     report: SaveReport,
     then: Vec<AfterSave>,
+    /// Buffers whose saves are being written (a slow disk): what comes
+    /// after waits for them too.
+    writing: Vec<u64>,
     done: usize,
     total: usize,
 }
 
 impl SaveActions {
     pub fn busy(&self) -> bool {
-        self.current.is_some() || !self.queue.is_empty() || !self.then.is_empty()
+        self.current.is_some()
+            || !self.queue.is_empty()
+            || !self.then.is_empty()
+            || !self.writing.is_empty()
     }
 
     /// "Reformat · cart.ts (1 of 2)", while actions run.
@@ -161,21 +167,23 @@ impl PhpIdeApp {
     pub(crate) fn save_files_then(&mut self, indices: Vec<usize>, then: Option<AfterSave>) {
         let mut report = SaveReport::default();
         let mut queued = Vec::new();
+        let mut writing = Vec::new();
         for index in indices {
             let Some(buffer) = self.ws.buffers.get(index) else {
                 continue;
             };
+            let id = buffer.id;
             let path = buffer.path.clone();
             match &path {
                 Some(path) if self.save_actions.holds(path) || queued.contains(path) => {}
                 Some(path) if !self.save_steps(path).is_empty() => queued.push(path.clone()),
-                _ => {
-                    let saved = self.save_buffer_at(index);
-                    report.outcomes.push(SaveOutcome { index, path, saved });
-                }
+                _ => match self.save_buffer_at(index) {
+                    Some(saved) => report.outcomes.push(SaveOutcome { index, path, saved }),
+                    None => writing.push(id),
+                },
             }
         }
-        if queued.is_empty() && !self.save_actions.busy() {
+        if queued.is_empty() && writing.is_empty() && !self.save_actions.busy() {
             if let Some(then) = then {
                 then(self, &report);
             }
@@ -185,6 +193,7 @@ impl PhpIdeApp {
             self.ws.message = "Running actions on save…".to_string();
         }
         let actions = &mut self.save_actions;
+        actions.writing.extend(writing);
         actions.report.outcomes.extend(report.outcomes);
         actions.total += queued.len();
         actions.queue.extend(queued);
@@ -240,13 +249,40 @@ impl PhpIdeApp {
     /// Writes the file now, and notes how it went.
     fn save_now(&mut self, path: &Path) {
         let index = self.buffer_index(path);
-        let saved = index.is_some_and(|index| self.save_buffer_at(index));
+        let id = index.map(|index| self.ws.buffers[index].id);
+        let saved = match index {
+            Some(index) => self.save_buffer_at(index),
+            None => Some(false),
+        };
+        match (saved, id) {
+            (None, Some(id)) => self.save_actions.writing.push(id),
+            (saved, _) => self.save_actions.report.outcomes.push(SaveOutcome {
+                index: index.unwrap_or(usize::MAX),
+                path: Some(path.to_path_buf()),
+                saved: saved.unwrap_or(false),
+            }),
+        }
+        self.save_actions.done += 1;
+    }
+
+    /// A save written in the background ended: what waits for it learns
+    /// how it went.
+    pub(crate) fn save_written(&mut self, buffer: u64, path: PathBuf, saved: bool) {
+        let Some(at) = self
+            .save_actions
+            .writing
+            .iter()
+            .position(|id| *id == buffer)
+        else {
+            return;
+        };
+        self.save_actions.writing.remove(at);
+        let index = self.buffer_index(&path).unwrap_or(usize::MAX);
         self.save_actions.report.outcomes.push(SaveOutcome {
-            index: index.unwrap_or(usize::MAX),
-            path: Some(path.to_path_buf()),
+            index,
+            path: Some(path),
             saved,
         });
-        self.save_actions.done += 1;
     }
 
     fn finish_save_actions(&mut self) {
@@ -266,6 +302,10 @@ impl PhpIdeApp {
         loop {
             if self.save_actions.current.is_none() {
                 let Some(path) = self.save_actions.queue.pop_front() else {
+                    // Saves still being written: what comes after waits.
+                    if !self.save_actions.writing.is_empty() {
+                        return;
+                    }
                     if self.save_actions.busy() || self.save_actions.total > 0 {
                         self.finish_save_actions();
                     }

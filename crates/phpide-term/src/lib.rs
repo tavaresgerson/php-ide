@@ -363,4 +363,33 @@ mod tests {
         assert!(text.contains("7 33"), "the program sees the size: {text:?}");
         assert_eq!(term.screen()[0].cells[3].style.fg, Color::Indexed(2));
     }
+
+    /// A tab closed while its shell runs: the shell ends and its exit is
+    /// collected — it used to stay a zombie for as long as the IDE ran.
+    #[test]
+    fn closing_a_session_leaves_no_zombie() {
+        let command = Command {
+            program: "/bin/sh".into(),
+            // Ignores the hangup, as some programs do: SIGKILL follows.
+            args: vec!["-c".into(), "trap '' HUP; sleep 30".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            host_spawn: None,
+        };
+        for _ in 0..2 {
+            let pty = Pty::spawn(&command, 80, 24).expect("pty");
+            let pid = pty.pid();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(pty);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the shell {pid} is still there: {}",
+                    std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
 }

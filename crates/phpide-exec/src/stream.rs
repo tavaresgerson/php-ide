@@ -108,7 +108,13 @@ pub fn spawn_task(
     let spawned = std::thread::Builder::new()
         .name("ide-task".into())
         .spawn(move || {
-            let code = task(&output);
+            // A task that panics ends like a process that failed, with its
+            // message as the last line: the run does not stay "running"
+            // (32.2).
+            let code = phpide_core::diag::recover(|| task(&output)).unwrap_or_else(|message| {
+                let _ = tx.send(StreamEvent::ErrLine(format!("The task failed: {message}")));
+                1
+            });
             done.done.store(true, Ordering::SeqCst);
             let code = (!done.cancelled.load(Ordering::SeqCst)).then_some(code);
             let _ = tx.send(StreamEvent::Exit(code));
@@ -327,6 +333,24 @@ mod tests {
         assert!(child.is_running());
         child.stop();
         assert_eq!(wait_exit(&child), (vec!["woken".to_string()], Some(None)));
+    }
+
+    #[test]
+    fn a_task_that_panics_ends_as_a_failure_with_its_message() {
+        let child = spawn_task("broken", |out| {
+            out.line("before");
+            panic!("broken task")
+        });
+        assert_eq!(
+            wait_exit(&child),
+            (
+                vec![
+                    "before".to_string(),
+                    "err:The task failed: broken task".to_string()
+                ],
+                Some(Some(1))
+            )
+        );
     }
 
     #[test]

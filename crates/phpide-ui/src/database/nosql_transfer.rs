@@ -54,7 +54,12 @@ impl Job {
                     let _ = tx.send(event);
                     ctx.request_repaint();
                 };
-                work(&send, &flag);
+                // A job that panics ends its dialog with the failure (32.2).
+                if let Err(message) = phpide_core::diag::recover(|| work(&send, &flag)) {
+                    let failure = format!("The task failed: {message}");
+                    send(Event::Exported(Err(failure.clone())));
+                    send(Event::Imported(Err(failure)));
+                }
             });
         Job { events, cancel }
     }

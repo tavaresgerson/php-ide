@@ -30,6 +30,7 @@ impl PhpIdeApp {
             "app_start",
             &[("root", &root.display().to_string())],
         );
+        let file_system = file_io::real_fs();
         let mut app = PhpIdeApp {
             watcher: if has_project {
                 start_watcher(&root)
@@ -40,7 +41,9 @@ impl PhpIdeApp {
             http,
             models: crate::modeler::model_editor::panel::ModelsState::new(&root),
             // The file index is built in the background by `files`.
-            ws: Workspace::unscanned(root.clone()),
+            ws: file_io::workspace(root.clone(), &file_system, file_io::PATIENCE),
+            file_system,
+            file_patience: file_io::PATIENCE,
             tree: Default::default(),
             project_open: !start_welcome,
             open_prompt: None,
@@ -100,6 +103,8 @@ impl PhpIdeApp {
             composer: None,
             composer_warned: false,
             composer_mtime: None,
+            composer_job: None,
+            preview_job: None,
             problems_scope: 0,
             completion: CompletionState::new(),
             snippet: None,
@@ -326,7 +331,7 @@ impl PhpIdeApp {
         self.save_http_requests();
         self.http = http_client::HttpState::new(&root, true);
         self.models = crate::modeler::model_editor::panel::ModelsState::new(&root);
-        self.ws = Workspace::unscanned(root.clone());
+        self.ws = self.new_workspace(root.clone());
         self.files = services::files::ProjectFiles::new(root.clone());
         self.reload_run_configs();
         // Shells of the previous project end with it.
@@ -463,7 +468,7 @@ impl PhpIdeApp {
         self.save_move_state();
         self.moves = Default::default();
         let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-        self.ws = Workspace::unscanned(home.clone());
+        self.ws = self.new_workspace(home.clone());
         self.files = services::files::ProjectFiles::new(home.clone());
         self.git = services::git::GitService::new(home.clone());
         self.save_http_requests();
@@ -532,15 +537,93 @@ impl PhpIdeApp {
     /// Re-executa a descoberta Composer (T-PHP-030-03): chamada na abertura,
     /// na troca de projeto e quando o watcher detecta mudança no
     /// composer.json. `from_watcher` evita mensagens no startup silencioso.
+    ///
+    /// composer.json is read in a job (32.3): a slow disk does not hold the
+    /// frame. The frame waits as long as a file operation may
+    /// (`file_io::PATIENCE`), so the usual composer.json is known at once.
     pub fn refresh_composer(&mut self, from_watcher: bool) {
+        self.start_composer(from_watcher, true);
+    }
+
+    /// The watcher saw changes: the discovery runs again when
+    /// composer.json's time is not the one known.
+    fn check_composer(&mut self) {
+        if self.composer_job.is_none() {
+            self.start_composer(true, false);
+        }
+    }
+
+    fn start_composer(&mut self, from_watcher: bool, force: bool) {
+        let root = self.ws.root.clone();
         // The watcher compares composer.json's time with this one. Without it
         // the first change to any file after opening the project announced
         // "composer.json updated" (or the missing vendor/) and replaced
         // whatever the status line said.
-        self.composer_mtime = std::fs::metadata(self.ws.root.join("composer.json"))
-            .and_then(|m| m.modified())
-            .ok();
-        match phpide_php::composer::discover(&self.ws.root) {
+        let known = self.composer_mtime;
+        let job_root = root.clone();
+        let job = self.jobs.spawn(move |_| {
+            let mtime = std::fs::metadata(job_root.join("composer.json"))
+                .and_then(|m| m.modified())
+                .ok();
+            if !force && (mtime.is_none() || mtime == known) {
+                return Ok(None);
+            }
+            Ok(Some((mtime, phpide_php::composer::discover(&job_root))))
+        });
+        self.composer_job = Some(ComposerJob {
+            root,
+            from_watcher,
+            job,
+        });
+        // Without patience (the tests), a minute at most.
+        let deadline =
+            std::time::Instant::now() + self.file_patience.unwrap_or(Duration::from_secs(60));
+        while self.composer_job.is_some() {
+            self.poll_composer();
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if self.composer_job.is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// The discovery that ended, applied (every frame).
+    pub(crate) fn poll_composer(&mut self) {
+        let Some(running) = &mut self.composer_job else {
+            return;
+        };
+        let Some(outcome) = running.job.poll() else {
+            // A job that ended without a result (it cannot, but a loop
+            // waiting for it must not spin).
+            if running.job.state().is_finished() {
+                self.composer_job = None;
+            }
+            return;
+        };
+        let Some(running) = self.composer_job.take() else {
+            return;
+        };
+        // Another project since: its own discovery runs.
+        if running.root != self.ws.root {
+            return;
+        }
+        if let phpide_core::jobs::JobOutcome::Ok(Some((mtime, result))) = outcome {
+            self.composer_mtime = mtime;
+            self.apply_composer(running.from_watcher, result);
+        }
+    }
+
+    fn apply_composer(
+        &mut self,
+        from_watcher: bool,
+        result: Result<
+            Option<phpide_php::composer::ComposerInfo>,
+            phpide_php::composer::ComposerError,
+        >,
+    ) {
+        match result {
             Ok(info) => {
                 let had_vendor = self.composer.as_ref().map(|c| c.vendor_present);
                 self.composer = info.clone();
@@ -706,14 +789,7 @@ impl PhpIdeApp {
                 }
                 // Mudança externa no composer.json → re-descoberta
                 // (T-PHP-030-03: alteração externa solicita reload).
-                let composer_file = self.ws.root.join("composer.json");
-                let mtime = std::fs::metadata(&composer_file)
-                    .and_then(|m| m.modified())
-                    .ok();
-                if mtime.is_some() && mtime != self.composer_mtime {
-                    self.composer_mtime = mtime;
-                    self.refresh_composer(true);
-                }
+                self.check_composer();
                 let changed: Vec<PathBuf> = self
                     .ws
                     .buffers

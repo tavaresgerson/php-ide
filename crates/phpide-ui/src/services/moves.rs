@@ -44,7 +44,9 @@ pub struct Paired {
 pub fn pair_in_background(input: PairingInput) -> mpsc::Receiver<Paired> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(pair(input));
+        // A failure is a disconnected channel, which the caller handles;
+        // `recover` keeps it out of the crash reports (32.2).
+        let _ = phpide_core::diag::recover(|| tx.send(pair(input)).is_ok());
     });
     rx
 }
@@ -264,7 +266,7 @@ pub fn read_moved(
 ) -> mpsc::Receiver<MovedFiles> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(moved_files(&root, renames, &open));
+        let _ = phpide_core::diag::recover(|| tx.send(moved_files(&root, renames, &open)).is_ok());
     });
     rx
 }
@@ -425,7 +427,10 @@ pub fn closed_moves_in_background(
 ) -> mpsc::Receiver<ClosedMoves> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(closed_moves(&root, previous.as_deref(), &current));
+        let _ = phpide_core::diag::recover(|| {
+            tx.send(closed_moves(&root, previous.as_deref(), &current))
+                .is_ok()
+        });
     });
     rx
 }

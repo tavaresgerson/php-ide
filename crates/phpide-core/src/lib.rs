@@ -18,6 +18,7 @@ use ropey::Rope;
 pub mod diag;
 pub mod encoding;
 pub mod error;
+pub mod file_io;
 pub mod fixtures;
 pub mod fsutil;
 pub mod history;
@@ -30,7 +31,10 @@ pub mod redact;
 pub mod revision;
 pub mod settings;
 pub mod sync;
+#[cfg(test)]
+mod test_dir;
 pub mod text;
+mod workspace_io;
 
 pub use error::{Component, ErrorKind, IdeError};
 // `AfterClose` and `LineEnding` are defined in this file.
@@ -40,6 +44,7 @@ pub use log::{Correlation, Level, Logger};
 pub use offsets::{negotiate_encoding, PositionEncoding};
 pub use revision::{PerFileRevision, Revision, Revisioned};
 pub use text::{Assoc, Change, ChangeSet};
+pub use workspace_io::{IoEvent, SaveStart};
 
 /// Um documento de texto editável. Equivalente ao `Document` da IntelliJ Platform.
 ///
@@ -300,6 +305,8 @@ pub struct Buffer {
     history: history::History,
     /// History state of the text on disk (see [`history::History::state_id`]).
     saved_state: u64,
+    /// Saves of this buffer being written (see [`Workspace::start_save`]).
+    saving: u32,
     /// Salto de cursor pendente (line0, col0), aplicado quando o editor desenhar.
     pending_cursor: Option<(usize, usize)>,
 }
@@ -319,6 +326,7 @@ impl Buffer {
             readonly: false,
             history: history::History::new(),
             saved_state: 0,
+            saving: 0,
             pending_cursor: None,
         }
     }
@@ -449,38 +457,72 @@ impl Buffer {
     /// parcialmente escrito; em falha, o buffer permanece intacto e sujo
     /// (nada de perda silenciosa de edição).
     pub fn save(&mut self) -> io::Result<()> {
-        let path = self
-            .path
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no path"))?;
-        // Lines typed in the editor end with `\n`: the file keeps its own
-        // separator throughout.
-        let text = self.document.text();
-        let normalized = self.line_ending.apply(&text);
-        // Encoded first: a character the encoding cannot store fails the
-        // save before anything changes, in the buffer or on disk.
-        let bytes = self.encoding.encode(&normalized)?;
-        if normalized != text {
-            self.replace_all(&normalized);
-        }
+        let (path, bytes, state) = self.prepare_save()?;
         fsutil::write_atomic(&path, &bytes)?;
-        self.dirty = false;
-        self.saved_state = self.history.state_id();
-        self.history.break_group();
+        self.mark_saved(state);
         Ok(())
     }
 
     /// Como `save`, mas com erro padronizado (componente/operação/ação, NFR-005).
     pub fn try_save(&mut self) -> Result<(), IdeError> {
         self.save().map_err(|e| {
-            let what = self
+            let path = self
                 .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "untitled".to_string());
-            IdeError::from_io(Component::Core, "save", &what, &e)
-                .with_detail("your edits are kept in memory and the file stays modified")
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("untitled"));
+            workspace_io::save_error(&path, &e)
         })
+    }
+
+    /// The bytes a save writes, where, and the history state they are:
+    /// lines typed in the editor end with `\n`, and the file keeps its own
+    /// separator throughout; the text is encoded first, so a character the
+    /// encoding cannot store fails the save before anything changes, in
+    /// the buffer or on disk. The next edit starts a new undo step.
+    fn prepare_save(&mut self) -> io::Result<(PathBuf, Vec<u8>, u64)> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no path"))?;
+        let text = self.document.text();
+        let normalized = self.line_ending.apply(&text);
+        let bytes = self.encoding.encode(&normalized)?;
+        if normalized != text {
+            self.replace_all(&normalized);
+        }
+        self.history.break_group();
+        Ok((path, bytes, self.history.state_id()))
+    }
+
+    /// The text of history state `state` is on disk: the buffer is clean
+    /// unless it was edited since.
+    fn mark_saved(&mut self, state: u64) {
+        self.saved_state = state;
+        self.dirty = self.history.state_id() != state;
+    }
+
+    /// A write of this buffer ended (`written`: it reached the disk).
+    fn finish_save(&mut self, state: u64, written: bool) {
+        self.saving = self.saving.saturating_sub(1);
+        if written {
+            self.mark_saved(state);
+        }
+    }
+
+    /// Whether a save of this buffer is being written: the tab says
+    /// "Saving…".
+    pub fn is_saving(&self) -> bool {
+        self.saving > 0
+    }
+
+    /// Takes the text read again from disk, when the buffer is clean and
+    /// not being saved. False when it kept its text.
+    fn apply_reload(&mut self, text: &str, encoding: encoding::Encoding) -> bool {
+        if self.dirty || self.is_saving() {
+            return false;
+        }
+        self.encoding = encoding;
+        self.load(text)
     }
 
     /// Converts the file to another separator (one undo step); it becomes
@@ -653,6 +695,10 @@ pub struct Workspace {
     /// Places the caret left (another file, or a jump of a few lines),
     /// most recent last (Recent Locations, RF-SEL-08).
     pub visited_locations: Vec<(PathBuf, usize, usize)>,
+    /// Reading and writing the files of the tabs (see [`file_io`]).
+    pub io: file_io::FileIo,
+    /// Tabs asked for whose files are still being read.
+    pending_opens: Vec<workspace_io::PendingOpen>,
 }
 
 /// Máximo de abas antes da Closing Policy fechar a mais antiga não fixada
@@ -691,6 +737,8 @@ impl Workspace {
             edited_files: Vec::new(),
             edit_locations: Vec::new(),
             visited_locations: Vec::new(),
+            io: file_io::FileIo::new(),
+            pending_opens: Vec::new(),
         }
     }
 
@@ -712,45 +760,40 @@ impl Workspace {
 
     /// [`open_file`] com controle de preview (aberturas internas de navegação,
     /// ex.: F2/F12, também viram preview; edições promovem a aba a permanente).
+    ///
+    /// The file is read by [`Workspace::io`]: on a slow disk the tab
+    /// appears in a later frame (see [`Workspace::poll_io`]).
     pub fn open_file_ex(&mut self, path: &Path, preview: bool) {
-        if let Some(pos) = self
-            .buffers
-            .iter()
-            .position(|b| b.path.as_deref() == Some(path))
-        {
-            self.active = pos;
-            self.touch_recent(path);
+        self.open_with(path, preview, None);
+    }
+
+    /// Puts a buffer just read in a tab, the active one.
+    fn insert_opened(&mut self, mut buf: Buffer, preview: bool) {
+        let Some(path) = buf.path.clone() else {
             return;
-        }
-        match Buffer::open(path) {
-            Ok(mut buf) => {
-                buf.preview = preview;
-                // Reutiliza a aba de preview limpa e não fixada.
-                if preview {
-                    if let Some(pos) = self
-                        .buffers
-                        .iter()
-                        .position(|b| b.preview && !b.pinned && !b.dirty && b.path.is_some())
-                    {
-                        self.buffers[pos] = buf;
-                        self.active = pos;
-                        self.touch_recent(path);
-                        return;
-                    }
-                }
-                let at = if self.open_tabs_at_end || self.buffers.is_empty() {
-                    self.buffers.len()
-                } else {
-                    (self.active + 1).min(self.buffers.len())
-                };
-                self.buffers.insert(at, buf);
-                self.active = at;
-                self.enforce_tab_limit();
-                self.touch_recent(path);
-                self.message.clear();
+        };
+        buf.preview = preview;
+        // Reutiliza a aba de preview limpa e não fixada.
+        if preview {
+            if let Some(pos) = self.buffers.iter().position(|b| {
+                b.preview && !b.pinned && !b.dirty && !b.is_saving() && b.path.is_some()
+            }) {
+                self.buffers[pos] = buf;
+                self.active = pos;
+                self.touch_recent(&path);
+                return;
             }
-            Err(e) => self.message = format!("could not open {}: {e}", path.display()),
         }
+        let at = if self.open_tabs_at_end || self.buffers.is_empty() {
+            self.buffers.len()
+        } else {
+            (self.active + 1).min(self.buffers.len())
+        };
+        self.buffers.insert(at, buf);
+        self.active = at;
+        self.enforce_tab_limit();
+        self.touch_recent(&path);
+        self.message.clear();
     }
 
     /// Closing Policy: excedido o limite configurável, fecha a aba mais
@@ -764,7 +807,9 @@ impl Workspace {
                 self.buffers
                     .iter()
                     .enumerate()
-                    .filter(|(i, b)| *i != active && !b.pinned && (dirty_ok || !b.dirty))
+                    .filter(|(i, b)| {
+                        *i != active && !b.pinned && !b.is_saving() && (dirty_ok || !b.dirty)
+                    })
                     .min_by_key(|(_, b)| b.id)
                     .map(|(i, _)| i)
             };
@@ -1606,10 +1651,7 @@ impl Workspace {
             }
             self.nav_forward.clear();
         }
-        self.open_file(path);
-        if let Some(buf) = self.active_buffer_mut() {
-            buf.request_cursor(line0, col0);
-        }
+        self.open_with(path, true, Some((line0, col0)));
     }
 
     /// Alt+←: volta para a posição anterior da pilha.
@@ -1622,10 +1664,7 @@ impl Workspace {
                 self.nav_forward.push((cur_path, 0, 0));
             }
         }
-        self.open_file(&path);
-        if let Some(buf) = self.active_buffer_mut() {
-            buf.request_cursor(line0, col0);
-        }
+        self.open_with(&path, true, Some((line0, col0)));
         true
     }
 
@@ -1639,10 +1678,7 @@ impl Workspace {
                 self.nav_back.push((cur_path, 0, 0));
             }
         }
-        self.open_file(&path);
-        if let Some(buf) = self.active_buffer_mut() {
-            buf.request_cursor(line0, col0);
-        }
+        self.open_with(&path, true, Some((line0, col0)));
         true
     }
 
@@ -1692,24 +1728,5 @@ impl Workspace {
         self.diagnostics
             .iter()
             .filter(|d| self.diagnostics_current(&d.path))
-    }
-
-    /// Recarrega buffers abertos afetados por mudança externa (git, build, ...).
-    /// Retorna os caminhos recarregados.
-    pub fn reload_clean_buffers(&mut self, changed: &[PathBuf]) -> Vec<PathBuf> {
-        let mut reloaded = Vec::new();
-        for buf in &mut self.buffers {
-            let Some(path) = buf.path.clone() else {
-                continue;
-            };
-            if changed.iter().any(|c| c == &path) {
-                match buf.reload_from_disk() {
-                    Ok(true) => reloaded.push(path),
-                    Ok(false) => {} // sujo: mantém edição local
-                    Err(e) => self.message = format!("could not reload {}: {e}", path.display()),
-                }
-            }
-        }
-        reloaded
     }
 }

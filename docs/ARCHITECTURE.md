@@ -51,8 +51,22 @@ an `EditorStyle` built from its theme and a `Decorations` value per frame.
   runs its work as jobs and exposes cached state; a test fails if render
   code calls Git or scans folders directly.
 
-Still synchronous on the UI thread: opening and saving a file, reading
-`composer.json` after it changes, the usages preview.
+- Opening, reloading and saving the files of the tabs
+  (`phpide-core::file_io`, step 32.3): a worker thread per workspace runs
+  the reads and writes in the order asked, through the `FileSystem` port
+  (the disk, or a slow one in a test). The UI thread waits a few
+  milliseconds at most (`file_io::PATIENCE`): a local disk answers in that
+  time and the tab opens in the same frame; a slower one leaves the work in
+  the background — the status line says "Opening…", the tab "Saving…" —
+  and `Workspace::poll_io` finishes it in a later frame. A buffer being
+  saved stays modified until the write ends; closing the IDE waits for the
+  writes. The Composer discovery and the lines of a usages list are read
+  in jobs the same way.
+- A panic in a thread of the IDE's own is caught (`phpide_core::diag::recover`)
+  and becomes an error where something waits for it: a failed job, a
+  console that says "Disconnected", a debug session that ends with the
+  reason, a task that ends with its message. No crash report is written for
+  it; the next Help › Report a Problem carries it.
 
 ## `phpide-ui` layout
 

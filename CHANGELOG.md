@@ -4,6 +4,20 @@ All notable changes to PHP IDE. Dates are UTC.
 
 ## [Unreleased]
 
+### Changed
+
+- Opening and saving files no longer hold the window on a slow disk (a
+  network mount, a drive waking up): the file is read and written in the
+  background. A tab opens when its file has been read, with "Opening…" in
+  the status line meanwhile; a tab being saved says "Saving…" and typing
+  goes on (what is typed meanwhile keeps the file modified); what waits for
+  a save — a run, a Git command, closing tabs — starts when the write has
+  ended, and closing the IDE waits for it. Files reloaded after a change on
+  disk, the Composer discovery and the lines of a usages list are read in
+  the background too. On a local disk nothing looks different: the IDE
+  waits a few milliseconds for the disk before leaving the work to the
+  background.
+
 ### Fixed
 
 - A garbled message header from a language server no longer closes the
@@ -36,6 +50,21 @@ All notable changes to PHP IDE. Dates are UTC.
 - A message from a language server that the IDE fails to handle is
   skipped, with a line in the server's log, instead of silencing
   everything the server says afterwards.
+- Paging through a PHP file that is one big array (Symfony's emoji
+  tables, Magento's lists) took 50 ms a page; it takes about 6 ms. Each
+  visible line asked the highlighter alone, which walked the whole array
+  every time.
+- The Find tool window lays out only the rows in view: thousands of
+  usages (5,075 of a Magento class) made every frame slow while it was
+  open.
+- A terminal tab closed while its shell ran left a defunct process for the
+  rest of the session; the shell's exit is collected now, and a program
+  that ignores the hangup is stopped after 2 s.
+- A failure in a highlighter or minimap thread, a task run by the IDE (a
+  collection run of the HTTP Client, say), an HTTP request, a data export
+  or import, or the file watcher ends that piece of work with its message,
+  instead of leaving something waiting for ever or a crash report saying
+  that the IDE closed.
 - Text that still showed in Portuguese is in English: the Find tool
   window's status, the Problems list marks (W for warnings, H for hints),
   the SQL console history, the data grid's NULL filter and a console

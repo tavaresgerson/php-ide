@@ -27,6 +27,8 @@ pub(crate) mod worker;
 mod writer;
 
 pub(crate) use console::GuardedClose;
+#[cfg(test)]
+pub(crate) use console::PendingRun;
 
 /// Whether `driver` is new and less tested, and so carries a Beta badge
 /// (decision D28 of the stabilization plan).

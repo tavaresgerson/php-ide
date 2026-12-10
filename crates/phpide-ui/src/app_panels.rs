@@ -220,28 +220,30 @@ impl PhpIdeApp {
                 self.start_search();
             }
             ui.separator();
+            // Only the rows in view are laid out: thousands of usages (5,075
+            // of a Magento class, found by the corpus, 32.4) made every
+            // frame lay out every row.
+            let row_height =
+                ui.text_style_height(&egui::TextStyle::Body) + 2.0 * ui.spacing().button_padding.y;
+            let count = self.search.results.len();
+            let mut open = None;
+            let root = &self.ws.root;
+            let results = &self.search.results;
             egui::ScrollArea::vertical()
                 .id_salt("find-in-files-results")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let hits: Vec<(PathBuf, usize, String)> = self
-                        .search
-                        .results
-                        .iter()
-                        .map(|h| (h.path.clone(), h.line, h.preview.clone()))
-                        .collect();
-                    for (path, line, preview) in hits {
-                        let rel = path
-                            .strip_prefix(&self.ws.root)
-                            .unwrap_or(&path)
-                            .display()
-                            .to_string();
-                        let label = format!("{rel}:{line}:  {preview}");
+                .show_rows(ui, row_height, count, |ui, rows| {
+                    for hit in &results[rows] {
+                        let rel = hit.path.strip_prefix(root).unwrap_or(&hit.path).display();
+                        let label = format!("{rel}:{}:  {}", hit.line, hit.preview);
                         if ui.selectable_label(false, label).clicked() {
-                            self.ws.open_file_at(&path, line.saturating_sub(1), 0);
+                            open = Some((hit.path.clone(), hit.line));
                         }
                     }
                 });
+            if let Some((path, line)) = open {
+                self.ws.open_file_at(&path, line.saturating_sub(1), 0);
+            }
         });
         self.replace_confirmation(ui.ctx());
     }

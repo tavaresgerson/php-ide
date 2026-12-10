@@ -853,6 +853,20 @@ impl<'a> Editor<'a> {
         let first_row = (self.view.scroll.y / g.row_height).floor() as usize;
         let last_row = (((self.view.scroll.y + g.text.height()) / g.row_height).ceil() as usize)
             .min(total_rows - 1);
+        // The visible lines highlighted in one query. Asked line by line, a
+        // file that is one huge node (a 4,000-entry array) walked the
+        // node's children once per line: 50 ms a page (found by the corpus
+        // of real projects, 32.4). A fold in view can hide many lines: then
+        // each line is asked alone, as before.
+        if first_row < total_rows {
+            let first_line = map.line_of_row(first_row);
+            let last_line = map.line_of_row(last_row.max(first_row).min(total_rows - 1));
+            if last_line >= first_line && last_line - first_line <= 4 * (last_row - first_row + 1) {
+                let _ = self
+                    .syntax
+                    .line_spans(&self.buffer.document, first_line, last_line);
+            }
+        }
         let mut visible: Vec<(usize, usize, LineLayout)> = Vec::new();
         for row in first_row..=last_row.max(first_row) {
             if row >= total_rows {

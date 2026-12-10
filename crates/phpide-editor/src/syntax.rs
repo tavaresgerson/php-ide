@@ -268,11 +268,16 @@ fn parse_in_background(
 ) -> Receiver<(Revision, Option<Tree>)> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut parser = Parser::new();
-        let tree = parser
-            .set_language(&language.language())
-            .ok()
-            .and_then(|_| parse(&mut parser, &rope, None));
+        // A parser that panics leaves the file without a tree (plain
+        // highlighting), not waiting for one (32.2).
+        let tree = phpide_core::diag::recover(|| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&language.language())
+                .ok()
+                .and_then(|_| parse(&mut parser, &rope, None))
+        })
+        .unwrap_or(None);
         let _ = sender.send((revision, tree));
     });
     receiver
@@ -587,19 +592,24 @@ impl Syntax {
                 let rope = doc.rope().clone();
                 let (sender, receiver) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let structure = if language == Some(TreeLanguage::Sql) {
-                        sql_structure(&rope, dialect)
-                    } else {
-                        Structure {
-                            folds: phpide_syntax::folding::folding_ranges_from_tree(
-                                &tree,
-                                rope.len_lines(),
-                            ),
-                            report: phpide_syntax::analyze_tree(&tree, &|node| {
-                                rope.byte_slice(node.byte_range()).to_string()
-                            }),
+                    // A failure leaves this revision without folds or
+                    // syntax errors, and the next edit tries again (32.2).
+                    let structure = phpide_core::diag::recover(|| {
+                        if language == Some(TreeLanguage::Sql) {
+                            sql_structure(&rope, dialect)
+                        } else {
+                            Structure {
+                                folds: phpide_syntax::folding::folding_ranges_from_tree(
+                                    &tree,
+                                    rope.len_lines(),
+                                ),
+                                report: phpide_syntax::analyze_tree(&tree, &|node| {
+                                    rope.byte_slice(node.byte_range()).to_string()
+                                }),
+                            }
                         }
-                    };
+                    })
+                    .unwrap_or_default();
                     let _ = sender.send((revision, structure));
                 });
                 self.structure_job = Some((Instant::now(), receiver));

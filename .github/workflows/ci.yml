@@ -92,11 +92,15 @@ jobs:
           PHPIDE_MEASURE_FILE=vendor/laravel/framework/src/Illuminate/Foundation/Application.php \
             cargo test -p phpide-lsp --release --locked --test measure_phpantom -- --ignored --nocapture 2>&1 \
             | grep -E '^(project|indexing|MEASURE)' | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Modeler with 500 tables (measured, Phase 38)
+      - name: Frame costs (measured) — the modeler with 500 tables, a slow disk, a huge array
         shell: bash
         run: |
-          cargo test -p phpide-ui --release --locked model_frame_cost -- --ignored --nocapture 2>&1 \
+          cargo test -p phpide-ui --release --locked -- --ignored --nocapture model_frame_cost file_io_frame_cost paging_cost 2>&1 \
             | grep -E '^MEASURE' | tee -a "$GITHUB_STEP_SUMMARY"
+      # The IDE on Laravel without a screen, within budgets (32.4); the
+      # other projects of the corpus run every night (corpus.yml).
+      - name: Corpus — Laravel
+        run: bash scripts/corpus.sh laravel
       - name: Screenshots for review (three themes)
         if: always()
         run: |

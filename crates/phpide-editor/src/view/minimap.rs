@@ -282,15 +282,21 @@ fn start_worker(done: mpsc::Sender<Done>) -> mpsc::Sender<Job> {
         .spawn(move || {
             lower_priority();
             while let Ok(job) = jobs.recv() {
-                let image = render_block(
-                    &job.rope,
-                    &job.source,
-                    job.block * BLOCK_LINES,
-                    job.cols,
-                    job.tab_size,
-                    &job.colors,
-                    job.render,
-                );
+                // A block that fails to draw stays blank; the worker goes
+                // on with the next (32.2).
+                let Ok(image) = phpide_core::diag::recover(|| {
+                    render_block(
+                        &job.rope,
+                        &job.source,
+                        job.block * BLOCK_LINES,
+                        job.cols,
+                        job.tab_size,
+                        &job.colors,
+                        job.render,
+                    )
+                }) else {
+                    continue;
+                };
                 let sent = done.send(Done {
                     block: job.block,
                     key: job.key,

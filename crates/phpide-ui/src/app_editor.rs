@@ -850,8 +850,14 @@ impl PhpIdeApp {
     pub(crate) fn open_file_tab(&mut self, path: &std::path::Path, preview: bool) {
         self.ws.open_tabs_at_end = self.settings.tabs_open_at_end;
         self.ws.open_file_ex(path, preview);
+        // A file still being read opens as asked; one open already becomes
+        // a permanent tab.
         if !preview {
-            if let Some(buffer) = self.ws.active_buffer_mut() {
+            if let Some(buffer) = self
+                .ws
+                .active_buffer_mut()
+                .filter(|b| b.path.as_deref() == Some(path))
+            {
                 buffer.preview = false;
             }
         }

@@ -1,0 +1,46 @@
+name: Corpus
+
+# Every night, the IDE on real projects (step 32.4 of the stabilization):
+# scripts/corpus.sh clones Laravel, Symfony, WordPress and Magento at fixed
+# tags and runs the IDE on each without a screen, in release — open with
+# PHPantom, complete, go to a definition, find usages, preview a rename,
+# page through the largest file — within budgets of time, memory and frame
+# time. The measures go to the run's summary; a failure is an annotation,
+# and its log is uploaded. Laravel also runs on every push (ci.yml).
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [laravel, symfony, wordpress, magento]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: PHPantom (the release pinned in third_party/phpantom.lock)
+        run: bash scripts/fetch-phpantom.sh
+      # The clones, kept between nights (the tags are fixed in the script).
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/phpide-corpus
+          key: corpus-${{ matrix.project }}-${{ hashFiles('scripts/corpus.sh') }}
+      - name: The IDE on ${{ matrix.project }}
+        run: bash scripts/corpus.sh ${{ matrix.project }}
+      - name: Upload the log
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: corpus-${{ matrix.project }}
+          path: target/corpus/
+          if-no-files-found: ignore

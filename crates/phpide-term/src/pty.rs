@@ -174,6 +174,9 @@ pub struct Pty {
     pid: i32,
     events: mpsc::Receiver<PtyEvent>,
     exited: bool,
+    /// The program's exit status was collected (`waitpid`): its pid may
+    /// belong to another process now.
+    reaped: bool,
 }
 
 impl Pty {
@@ -330,6 +333,7 @@ impl Pty {
             pid,
             events,
             exited: false,
+            reaped: false,
         })
     }
 
@@ -419,14 +423,53 @@ impl Pty {
             }
         }
         self.reap();
+        if !self.reaped {
+            // The shell needs a moment to end: a thread waits for it, so it
+            // does not stay a zombie for as long as the IDE runs (one per
+            // tab closed; found by the long session, 32.5).
+            let pid = self.pid;
+            self.reaped = true;
+            let spawned = std::thread::Builder::new()
+                .name("pty-reaper".into())
+                .spawn(move || reap_soon(pid));
+            if spawned.is_err() {
+                reap_soon(pid);
+            }
+        }
     }
 
     fn reap(&mut self) {
+        if self.reaped {
+            return;
+        }
         let mut status = 0;
         // SAFETY: non-blocking wait on our own child.
-        unsafe {
-            libc::waitpid(self.pid, &mut status, libc::WNOHANG);
+        let done = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+        if done == self.pid {
+            self.reaped = true;
         }
+    }
+}
+
+/// Collects the exit status of `pid`, which was sent `SIGHUP`: it gets
+/// 2 s to end, then `SIGKILL` (a program that ignores the hangup).
+fn reap_soon(pid: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut status = 0;
+    while std::time::Instant::now() < deadline {
+        // SAFETY: non-blocking wait on our own child.
+        let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if done != 0 {
+            // Collected, or not ours any more (-1).
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // SAFETY: signals and a blocking wait on our own child.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, &mut status, 0);
     }
 }
 
