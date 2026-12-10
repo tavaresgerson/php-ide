@@ -338,8 +338,13 @@ mod tests {
         }
         let marker = std::env::temp_dir().join(format!("phpide-killtree-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let script = format!("(sleep 30) & echo $! > {}; wait", marker.display());
-        let out = run(sh(&["-c", &script]).timeout(Duration::from_millis(200))).unwrap();
+        // The marker appears whole or not at all: on a loaded machine the
+        // timeout can come between creating it and writing the pid.
+        let script = format!(
+            "(sleep 30) & echo $! > {0}.tmp && mv {0}.tmp {0}; wait",
+            marker.display()
+        );
+        let out = run(sh(&["-c", &script]).timeout(Duration::from_millis(1000))).unwrap();
         assert!(out.timed_out);
         // O filho direto (sh) morreu; o neto (sleep) estava no mesmo grupo.
         std::thread::sleep(Duration::from_millis(100));
@@ -364,5 +369,6 @@ mod tests {
             assert!(!alive, "processo-filho (neto) também encerrado");
             let _ = std::fs::remove_file(&marker);
         }
+        let _ = std::fs::remove_file(format!("{}.tmp", marker.display()));
     }
 }

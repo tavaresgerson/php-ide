@@ -141,6 +141,12 @@ fn the_waker_is_called_for_each_result() {
         io.submit(Op::Open { path: file.clone() });
     }
     assert_eq!(io.wait_idle(Duration::from_secs(10)).len(), 3);
+    // The worker wakes the UI once the result is handed over, so the last
+    // call may come just after the last result (it did on the CI).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 

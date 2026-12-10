@@ -316,8 +316,23 @@ mod tests {
         };
         let spawner = std::path::Path::new("/app/bin/host-spawn");
         let fake_shell = dir.join("fake-shell");
-        std::fs::write(&fake_shell, "#!/bin/sh\npwd\n").unwrap();
-        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by another process: a pty another test forks meanwhile
+        // would inherit our handle open for writing, and running the
+        // script would fail with "Text file busy".
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\npwd\\n' > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&fake_shell)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        assert_eq!(
+            std::fs::metadata(&fake_shell).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         let env = [
             ("SHELL", fake_shell.to_str().unwrap()),
             ("HOME", dir.to_str().unwrap()),

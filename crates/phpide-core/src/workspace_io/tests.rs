@@ -5,7 +5,9 @@ use super::*;
 use crate::file_io::SlowFs;
 use crate::test_dir::TestDir;
 
-/// A workspace on a disk `delay` late that waits 5 ms at most.
+/// A workspace on a disk `delay` late that waits 5 ms at most. The delays
+/// stay far above that: a loaded machine can stall a test between asking
+/// and waiting, and the answer would then come within the patience.
 fn slow(dir: &TestDir, delay: u64) -> Workspace {
     let mut ws = Workspace::unscanned(dir.path().to_path_buf());
     ws.io.set_file_system(Arc::new(SlowFs {
@@ -54,7 +56,7 @@ fn a_tab_opens_when_its_file_has_been_read_with_the_caret_asked() {
 #[test]
 fn a_file_that_cannot_be_read_says_so_and_opens_nothing() {
     let dir = TestDir::new("ws-io-missing");
-    let mut ws = slow(&dir, 50);
+    let mut ws = slow(&dir, 300);
     let missing = dir.path().join("missing.php");
     ws.open_file(&missing);
     let events = settle(&mut ws, |ws| !ws.is_opening(&missing));
@@ -102,7 +104,7 @@ fn a_save_on_a_slow_disk_ends_later_and_keeps_what_was_typed_meanwhile() {
 fn a_failed_save_leaves_the_buffer_modified() {
     let dir = TestDir::new("ws-io-fail");
     let file = dir.file("a.php", "<?php\n");
-    let mut ws = slow(&dir, 50);
+    let mut ws = slow(&dir, 300);
     ws.io.set_patience(None);
     ws.open_file_ex(&file, false);
     ws.io.set_patience(Some(Duration::from_millis(5)));
@@ -126,7 +128,7 @@ fn a_reload_reaches_clean_buffers_only_and_not_one_edited_meanwhile() {
     let dir = TestDir::new("ws-io-reload");
     let clean = dir.file("clean.php", "<?php\n");
     let edited = dir.file("edited.php", "<?php\n");
-    let mut ws = slow(&dir, 100);
+    let mut ws = slow(&dir, 400);
     ws.io.set_patience(None);
     ws.open_file_ex(&clean, false);
     ws.open_file_ex(&edited, false);
@@ -168,7 +170,7 @@ fn a_reload_reaches_clean_buffers_only_and_not_one_edited_meanwhile() {
 fn closing_waits_for_the_saves_asked() {
     let dir = TestDir::new("ws-io-close");
     let file = dir.file("a.php", "<?php\n");
-    let mut ws = slow(&dir, 150);
+    let mut ws = slow(&dir, 400);
     ws.io.set_patience(None);
     ws.open_file_ex(&file, false);
     ws.io.set_patience(Some(Duration::ZERO));
