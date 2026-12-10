@@ -1099,7 +1099,12 @@ production code, no outside users yet.
     with `EngineEvent::Failed` and the UI says why; a connection that is
     not Xdebug no longer ends the listener), the database connections
     (the console's run ends with "Disconnected") and the file watcher.
-    Left: 32.3 to 32.6.
+    32.6 — `scripts/flaky-round.sh` runs the interface test binaries
+    (plain and experimental) four copies at a time and lists the tests
+    that failed in any run; the `Flaky tests` workflow runs it every
+    Sunday (three rounds). Its first round found one: a move gate with
+    the real TypeScript server ran into the 15 s timeout under load.
+    Left: 32.3 to 32.5.
 - [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
       (MVU with a small component end to end, the patterns, the limits,
       the comment rules, the folder layout); a script that measures file

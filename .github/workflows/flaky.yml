@@ -1,0 +1,52 @@
+name: Flaky tests
+
+# Every week, the interface tests under load (step 32.6 of the
+# stabilization): scripts/flaky-round.sh runs the phpide-ui test binaries,
+# plain and experimental, four copies at a time, three rounds. A test that
+# fails here passed in its push's own run: it leans on timing, and it is
+# fixed with the priority of a crash. Each failure becomes an annotation;
+# the logs are uploaded.
+on:
+  schedule:
+    - cron: "41 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      copies:
+        description: Copies of each test binary at a time
+        default: "4"
+      rounds:
+        description: Rounds
+        default: "3"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  flaky:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: PHP, Xdebug and Composer for the real-tool tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends php-cli php-xdebug php-xml php-mbstring composer git
+      - run: npm ci --prefix third_party
+      - name: PHPantom (the release pinned in third_party/phpantom.lock)
+        run: bash scripts/fetch-phpantom.sh
+      - name: Interface tests, copies side by side
+        shell: bash
+        run: bash scripts/flaky-round.sh "${{ inputs.copies || '4' }}" "${{ inputs.rounds || '3' }}"
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: flaky-logs
+          path: target/flaky/
+          if-no-files-found: ignore

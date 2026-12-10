@@ -1007,6 +1007,12 @@ fn real_moves(label: &str, root: &Path, mut app: crate::PhpIdeApp) {
     let main = root.join("src/main.ts");
     let timeout = Duration::from_secs(60);
     app.settings.js_imports_on_outside_move = "ask".to_string();
+    // The server's first answer, with the project still loading, took over
+    // the 15 s default on a loaded machine (scripts/flaky-round.sh): the
+    // timeout has its own gate
+    // (`gate_import_updates_cancel_time_out_and_follow_typing`), this one
+    // follows the moves.
+    app.settings.js_imports_timeout_secs = 60;
     app.ws.open_file(&main);
 
     // In the IDE.
