@@ -1003,7 +1003,7 @@ production code, no outside users yet.
 - [ ] **Phase 29 — Freeze and `v1.0.0` (S):** merge the work in progress
       into `master`; this file and the README with the freeze and a Status
       section (stable and Beta); the open items of Phases 0 and 9 closed;
-      Beta badges; issue templates, labels and `SECURITY.md`; `v1.0.0`
+      Beta badges; issue templates and labels; `v1.0.0`
       tagged after the release checklist (30.2).
   - **Done when:** the `v1.0.0` release is published by the CI with the
     `.deb`, the AppImage, the Flatpak and `SHA256SUMS`.
@@ -1017,8 +1017,10 @@ production code, no outside users yet.
     screenshots in the three themes (`beta_screenshots`). 29.4 — issue
     forms (bug, crash or frozen window, feature request with
     `after-stabilization`), `.github/labels.json` with the `Labels`
-    workflow that creates the labels on `master`, `SECURITY.md` (private
-    vulnerability reports). Left: 29.5, the tag, after the checklist.
+    workflow that creates the labels on `master`. No private security
+    channel (2026-12-10): every problem, security ones included, goes to a
+    GitHub issue; the modeler carries no Beta badge. Left: 29.5, the tag,
+    after the checklist.
 - [ ] **Phase 30 — Feedback and daily use (S, then ongoing):**
       Help › Report a Problem… (version, distribution, install type, PHP
       language server, last crash report and log lines, shown and editable,

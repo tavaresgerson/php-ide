@@ -55,7 +55,7 @@ with no proprietary components.
 | Editor, PHP intelligence (PHPantom), run, debug and test, Git | Stable |
 | Databases: PostgreSQL, MySQL, MariaDB, SQLite, Redis, MongoDB | Stable |
 | Databases: SQL Server, Oracle, ClickHouse | **Beta** |
-| Database modeler (DBML models, diagrams, compare and sync) | New in 0.27–0.29 |
+| Database modeler (DBML models, diagrams, compare and sync) | Stable |
 | HTTP Client (Bruno collections) | Stable |
 | JavaScript, TypeScript, HTML and CSS language servers | **Beta** |
 
@@ -63,7 +63,7 @@ Beta areas are marked in the IDE. They are new and less tested: please
 report what goes wrong with **Help › Report a Problem…**, which fills in a
 GitHub issue with the version, the system and the last log lines — you see
 and edit everything, and nothing is sent until you submit it on GitHub.
-Security problems go privately, as [SECURITY.md](SECURITY.md) explains.
+Every problem, security ones included, goes to a GitHub issue.
 
 ## Features
 

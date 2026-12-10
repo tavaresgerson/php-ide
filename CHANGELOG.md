@@ -25,8 +25,7 @@ section of `docs/ROADMAP.md`).
   Database tool window), Settings › JavaScript and TypeScript and the
   frontend servers' menu in the status bar.
 - GitHub issue forms (bug report, crash or frozen window, feature
-  request), the repository's labels kept in `.github/labels.json`, and
-  `SECURITY.md` for private vulnerability reports.
+  request) and the repository's labels kept in `.github/labels.json`.
 
 ## [0.29.0] — the Modeler meets the database (2026-12-09)
 
