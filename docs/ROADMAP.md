@@ -1064,7 +1064,19 @@ production code, no outside users yet.
     file in another one or converts it (15 encodings). Find and Replace in
     Files and workspace edits read and write other encodings too (P-20);
     tests in `encoding/tests.rs`, `tests/encodings.rs` and
-    `gate_encoding.rs`. Left: 31.2 and 31.4.
+    `gate_encoding.rs`. 31.4 done — `gate_kill.rs` runs the test binary
+    as a child that types into two files and saves one or the other, kills
+    it with SIGKILL after 2 to 7 s (six rounds) and checks that every file
+    is whole, that recovery pairs each file with its own text and holds
+    everything typed until the autosave before the kill; on the way, the
+    recovery folder could pair a file with another file's text when killed
+    between its writes (fixed: new names per save, the index last). 31.2
+    done — `crates/phpide-fuzz` (file reading and encodings, change sets,
+    language server frames and results, Xdebug packets, SQL splitting)
+    under libFuzzer in `fuzz/` every night (the `Fuzz` workflow) and on
+    3,000 inputs per push; it found that a huge `Content-Length` from a
+    language server aborted the IDE. Left: a week of nightly fuzzing with
+    nothing open; multiple carets in the property tests.
 - [ ] **Phase 32 — Robustness (L):** a CI ratchet on `unwrap`/`expect`
       outside tests, zero in `phpide-core`, `phpide-editor`, `phpide-lsp`
       and `phpide-dbgp`; background jobs catch their panics and report
@@ -1073,6 +1085,17 @@ production code, no outside users yet.
       WordPress, Magento) with time, memory and frame budgets; a weekly
       two-hour session (memory, file descriptors, orphan processes); a
       weekly flaky-test run.
+  - **Progress (2026-12-10):** 32.1 — `scripts/unwrap-ratchet.py` in the
+    `lint` job (322 at first, 261 now; the baseline only goes down);
+    `phpide-core`, `phpide-editor`, `phpide-lsp` and `phpide-dbgp` with no
+    `.unwrap()` outside tests (`deny(clippy::unwrap_used)`), mostly through
+    `phpide_core::sync::Locked`, which opens a lock poisoned by a panic
+    elsewhere instead of panicking too. 32.2 — the `JobSystem` catches a
+    job's panic and fails the job with its message (before, the result
+    never came: the recovery autosave stopped, Find in Files searched for
+    ever); the crash hook leaves no crash report for it. Left: the threads
+    outside the `JobSystem` (language server reader, Xdebug engine, file
+    watcher), 32.3 to 32.6.
 - [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
       (MVU with a small component end to end, the patterns, the limits,
       the comment rules, the folder layout); a script that measures file

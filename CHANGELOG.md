@@ -2,6 +2,30 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased]
+
+### Fixed
+
+- A garbled message header from a language server no longer closes the
+  IDE: it asked for any length, and the IDE tried to set that much memory
+  aside at once. Found by the new fuzz tests, which feed files, language
+  server and Xdebug messages and SQL scripts with generated input every
+  night.
+- A connection to the Xdebug listener that never ends its message no
+  longer grows the IDE's memory without end.
+- A background task that fails unexpectedly says so, instead of leaving
+  whoever waits for it waiting: Find in Files no longer searches for ever,
+  and the recovery autosave no longer stops for the rest of the session.
+  Such a failure no longer leaves a crash report saying, at the next
+  start, that the IDE closed.
+- A failure in one part of the IDE no longer takes down every other part
+  that shares data with it (the log, the jobs, the language server's
+  state, the debug session).
+- Text that still showed in Portuguese is in English: the Find tool
+  window's status, the Problems list marks (W for warnings, H for hints),
+  the SQL console history, the data grid's NULL filter and a console
+  timeout.
+
 ## [0.30.0] — stabilization begins (2026-12-10)
 
 The feature freeze for 1.0 is in effect: until 1.0 is stable, only fixes,
