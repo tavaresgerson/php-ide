@@ -40,14 +40,23 @@ impl RecoveryStore {
     }
 
     /// Replaces what is stored with `entries` (empty clears it).
+    ///
+    /// The texts go to files of new names, and only then the index that
+    /// names them: a process killed at any point leaves the previous index
+    /// with its own files, or the new index with its files. (With fixed
+    /// names, a kill between the texts and the index paired a file's path
+    /// with another buffer's text; step 31.4.)
     pub fn save(&self, entries: &[RecoveryEntry]) -> std::io::Result<()> {
         if entries.is_empty() {
             return self.clear();
         }
         fs::create_dir_all(&self.dir)?;
+        let save = save_name();
         let mut index = Vec::new();
+        let mut kept = std::collections::HashSet::new();
         for (i, entry) in entries.iter().enumerate() {
-            let file = format!("buffer-{i}.txt");
+            let file = format!("buffer-{save}-{i}.txt");
+            kept.insert(file.clone());
             write_atomic(&self.dir.join(&file), entry.text.as_bytes())?;
             index.push(json!({
                 "path": entry.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -62,18 +71,12 @@ impl RecoveryStore {
                 .unwrap_or_default()
                 .as_bytes(),
         )?;
-        // Files of buffers that are gone.
+        // The texts of earlier saves, which no index names any more.
         if let Ok(list) = fs::read_dir(&self.dir) {
             for item in list.flatten() {
                 let name = item.file_name().to_string_lossy().into_owned();
-                if let Some(n) = name
-                    .strip_prefix("buffer-")
-                    .and_then(|r| r.strip_suffix(".txt"))
-                    .and_then(|n| n.parse::<usize>().ok())
-                {
-                    if n >= entries.len() {
-                        let _ = fs::remove_file(item.path());
-                    }
+                if name.starts_with("buffer-") && name.ends_with(".txt") && !kept.contains(&name) {
+                    let _ = fs::remove_file(item.path());
                 }
             }
         }
@@ -112,6 +115,19 @@ impl RecoveryStore {
             _ => Ok(()),
         }
     }
+}
+
+/// A name no earlier save of this process or another one used: the time,
+/// the process and a counter.
+fn save_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}-{:x}-{count:x}", std::process::id())
 }
 
 /// Folder name for a project: readable prefix plus a hash of the path.
@@ -170,13 +186,65 @@ mod tests {
         assert_eq!(store.load(), [a.clone(), b]);
         store.save(std::slice::from_ref(&a)).unwrap();
         assert_eq!(store.load(), [a]);
-        assert!(!store.dir().join("buffer-1.txt").exists());
+        let texts = |store: &RecoveryStore| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(store.dir())
+                .unwrap()
+                .flatten()
+                .map(|f| f.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("buffer-"))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(texts(&store).len(), 1, "the other text is gone");
         // Another project has its own folder.
         assert!(RecoveryStore::new(&state, Path::new("/home/ana/blog"))
             .load()
             .is_empty());
         store.save(&[]).unwrap();
         assert!(!store.dir().exists());
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    /// A save never writes over a file the stored index names: killed
+    /// between the texts and the index, the old index still pairs each
+    /// path with its own text.
+    #[test]
+    fn a_save_leaves_the_files_of_the_stored_index_alone_until_it_replaces_it() {
+        let state =
+            std::env::temp_dir().join(format!("phpide-recovery-kill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        let store = RecoveryStore::new(&state, Path::new("/home/ana/shop"));
+        let entry = |name: &str, text: &str| RecoveryEntry {
+            path: Some(format!("/home/ana/shop/{name}").into()),
+            name: name.into(),
+            text: text.into(),
+            disk_hash: None,
+        };
+        store
+            .save(&[entry("a.php", "A1"), entry("b.php", "B1")])
+            .unwrap();
+        let named = |store: &RecoveryStore| -> Vec<String> {
+            let index: Value =
+                serde_json::from_str(&fs::read_to_string(store.dir().join("index.json")).unwrap())
+                    .unwrap();
+            index["buffers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["file"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let before = named(&store);
+        // a.php saved, only b.php left: before, its text went to the file
+        // the old index named for a.php.
+        store.save(&[entry("b.php", "B2")]).unwrap();
+        let after = named(&store);
+        assert!(
+            before.iter().all(|file| !after.contains(file)),
+            "{before:?} {after:?}"
+        );
+        assert_eq!(store.load(), [entry("b.php", "B2")]);
         let _ = fs::remove_dir_all(&state);
     }
 }

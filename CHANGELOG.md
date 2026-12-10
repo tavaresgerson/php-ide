@@ -48,6 +48,12 @@ project passes.
 - Saving keeps what the file was: an executable such as `artisan` stays
   executable, its owner stays, a symbolic link stays a link (its target
   gets the text), and a file with hard links keeps them.
+- Unsaved work kept for recovery can no longer come back in the wrong
+  file. Killed while it wrote that folder, the IDE could pair one file
+  with another file's text, and recovering would have put it there. A
+  test now kills the IDE at random moments while it types and saves:
+  every file on disk stays whole, and recovery brings back what was typed
+  until the last autosave (every 2 s).
 - The debug item of the status bar listens for Xdebug without a debug run,
   as its tooltip said (a click changed nothing): a page opened with the
   Xdebug browser extension, or a `php` started in a terminal, connects and

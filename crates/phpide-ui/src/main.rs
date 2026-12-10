@@ -875,6 +875,8 @@ mod gate_git;
 #[cfg(test)]
 mod gate_hardening;
 #[cfg(test)]
+mod gate_kill;
+#[cfg(test)]
 mod gate_lsp;
 #[cfg(test)]
 mod gate_markdown;
