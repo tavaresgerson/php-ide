@@ -1,0 +1,55 @@
+name: Crash or frozen window
+description: PHP IDE closed with a crash report, or the window stopped responding.
+labels: ["bug", "crash"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        After a crash, the next start shows the report once, with a **Report a Problem…**
+        button that fills in this form. Crash reports stay on your machine, in
+        `~/.local/state/phpide/crashes/`; nothing is sent unless you send it here.
+        Unsaved changes are kept and offered back when the project opens again.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What happened
+      options:
+        - The IDE closed (crash)
+        - The window stopped responding (freeze)
+    validations:
+      required: true
+  - type: textarea
+    id: doing
+    attributes:
+      label: What you were doing
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Crash report
+      description: The report file, or the panic message and the backtrace.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: PHP IDE version
+      description: From Help › About PHP IDE, or `phpide --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it was installed
+      options:
+        - .deb
+        - AppImage
+        - Flatpak
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and desktop
+      placeholder: Ubuntu 26.04, GNOME on Wayland

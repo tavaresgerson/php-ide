@@ -897,7 +897,9 @@ fn toolbar(db: &DatabaseState, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 DriverKind::Redis,
                 DriverKind::MongoDb,
             ] {
-                if menu_item(ui, Some(IconId::Database), driver.label(), "", true).clicked() {
+                // The Beta mark sits where a shortcut would: the menu has none.
+                let mark = if super::is_beta(driver) { "Beta" } else { "" };
+                if menu_item(ui, Some(IconId::Database), driver.label(), mark, true).clicked() {
                     actions.push(Action::New(driver));
                     ui.close();
                 }

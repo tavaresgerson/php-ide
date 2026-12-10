@@ -362,6 +362,7 @@ impl PhpIdeApp {
                 self.tw.set_visible(ToolWindow::Commit, true);
             }
             Command::GitPush => self.git_push(),
+            Command::ReportProblem => self.open_report(crate::report::Kind::Bug, None),
             Command::ShowLog => self.show_log(),
             Command::ShowLogFolder => self.show_log_folder(),
             Command::About => self.recovery.about_open = true,

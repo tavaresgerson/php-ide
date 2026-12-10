@@ -1,0 +1,22 @@
+name: Feature request
+description: Something PHP IDE does not do yet.
+labels: ["enhancement", "after-stabilization"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        PHP IDE is in a **feature freeze** until 1.0 is stable: only bug fixes go in for now
+        (see the Stabilization section of `docs/ROADMAP.md`). Requests are welcome and kept
+        with the `after-stabilization` label, to be ordered when the freeze ends.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The task or the workflow, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: What PhpStorm or another tool does, if it helps.

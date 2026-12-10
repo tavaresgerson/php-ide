@@ -229,8 +229,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `PRETTY_NAME` from `/etc/os-release`.
-fn os_release() -> Option<String> {
+/// `PRETTY_NAME` from `/etc/os-release`, such as "Ubuntu 26.04 LTS".
+pub fn os_release() -> Option<String> {
     let text = fs::read_to_string("/etc/os-release").ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("PRETTY_NAME="))

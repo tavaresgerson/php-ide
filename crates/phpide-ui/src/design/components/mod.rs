@@ -3,6 +3,7 @@
 //! literal. Builders accept `force(State)` so the gallery can show every
 //! interaction state side by side.
 
+mod badge;
 mod buttons;
 mod data_grid;
 mod inputs;
@@ -10,6 +11,7 @@ mod navigation;
 mod surfaces;
 mod toast;
 
+pub use badge::{Badge, BETA_TOOLTIP};
 pub use buttons::{Button, ButtonKind, IconButton, ToolbarWidget};
 pub use data_grid::{
     CellKind, CellState, DataGrid, DataGridResponse, DataGridState, GridCell, GridGeometry,

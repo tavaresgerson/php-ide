@@ -2,7 +2,31 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
-## [Unreleased]
+## [Unreleased] — stabilization begins (2026-12-09)
+
+The feature freeze for 1.0 is in effect: until 1.0 is stable, only fixes,
+tests and refactoring that keeps behavior go in (see the Stabilization
+section of `docs/ROADMAP.md`).
+
+### Added
+
+- **Help › Report a Problem…** opens a dialog with the text of a GitHub
+  issue: a title, what happened, and the details that go with it — the
+  version, how PHP IDE was installed, the distribution and desktop, the PHP
+  language server and the last log lines (or the crash report). Everything
+  is editable. **Open Issue on GitHub** opens the repository's issue form
+  in the browser, filled in; when the text is too long for a link, the
+  details go to the clipboard and the form says to paste them. **Copy
+  Text** copies it all. Nothing is sent from the IDE.
+- The crash notice shown after a crash has a **Report a Problem…** button
+  that starts the same dialog with the crash report.
+- **Beta** badges on what is new and less tested: the SQL Server, Oracle
+  and ClickHouse data sources (data source dialog and the New menu of the
+  Database tool window), Settings › JavaScript and TypeScript and the
+  frontend servers' menu in the status bar.
+- GitHub issue forms (bug report, crash or frozen window, feature
+  request), the repository's labels kept in `.github/labels.json`, and
+  `SECURITY.md` for private vulnerability reports.
 
 ## [0.29.0] — the Modeler meets the database (2026-12-09)
 

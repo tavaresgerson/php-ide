@@ -1,0 +1,46 @@
+name: Labels
+
+# Keeps the repository's issue labels in step with .github/labels.json:
+# creates the missing ones and updates color and description. Labels that
+# are not in the file are left alone.
+on:
+  push:
+    branches: [master]
+    paths: [".github/labels.json", ".github/workflows/labels.yml"]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs');
+            const wanted = JSON.parse(fs.readFileSync('.github/labels.json', 'utf8'));
+            const { owner, repo } = context.repo;
+            const existing = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              owner, repo, per_page: 100,
+            });
+            const byName = new Map(existing.map((label) => [label.name.toLowerCase(), label]));
+            for (const label of wanted) {
+              const current = byName.get(label.name.toLowerCase());
+              if (!current) {
+                await github.rest.issues.createLabel({ owner, repo, ...label });
+                core.info(`created ${label.name}`);
+              } else if (
+                current.name !== label.name ||
+                current.color.toLowerCase() !== label.color ||
+                (current.description || '') !== label.description
+              ) {
+                await github.rest.issues.updateLabel({
+                  owner, repo, name: current.name, new_name: label.name,
+                  color: label.color, description: label.description,
+                });
+                core.info(`updated ${label.name}`);
+              }
+            }

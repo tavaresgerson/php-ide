@@ -516,10 +516,14 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
     let response = StatusItem::new(text)
         .icon(icon)
         .tone(tone)
-        .tooltip(format!("Language servers — {}", lines.join("; ")))
+        .tooltip(format!("Language servers (Beta) — {}", lines.join("; ")))
         .show(ui);
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(260.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Frontend language servers").strong());
+            crate::design::components::Badge::beta().show(ui);
+        });
         for line in &lines {
             ui.label(egui::RichText::new(line).weak().small());
         }

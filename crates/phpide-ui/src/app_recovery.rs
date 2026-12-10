@@ -89,6 +89,8 @@ pub(crate) struct RecoveryState {
     pub crash_report: Option<PathBuf>,
     /// The About dialog.
     pub about_open: bool,
+    /// Help › Report a Problem…, when open.
+    pub report: Option<crate::report::ReportDialog>,
 }
 
 impl RecoveryState {
@@ -279,6 +281,7 @@ impl PhpIdeApp {
         if let Some(report) = self.recovery.crash_report.clone() {
             let mut close = false;
             let mut open = false;
+            let mut send = false;
             let shown = Dialog::new("crash-notice", "PHP IDE Closed Unexpectedly")
                 .width(480.0)
                 .show(
@@ -309,14 +312,24 @@ impl PhpIdeApp {
                         if Button::new("OK").show(ui).clicked() {
                             close = true;
                         }
+                        if Button::new("Report a Problem…")
+                            .kind(ButtonKind::Secondary)
+                            .show(ui)
+                            .clicked()
+                        {
+                            send = true;
+                        }
                     },
                 );
             close |= shown.dismissed;
-            if open || close {
+            if open || close || send {
                 let seen = diag::mark_seen(&report);
                 self.recovery.crash_report = None;
                 if open && self.project_open {
                     self.open_file_tab(&seen, false);
+                }
+                if send {
+                    self.open_report(crate::report::Kind::Crash, Some(&seen));
                 }
             }
             return;

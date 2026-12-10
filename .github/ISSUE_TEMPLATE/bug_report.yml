@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in PHP IDE does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. **Help › Report a Problem…** in the IDE fills in the
+        version, the system and the last log lines for you; you can edit everything before it
+        is sent, and nothing leaves your machine until you submit this form.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps, with a sample file or project if you can share one.
+      placeholder: |
+        1. Open a Laravel project
+        2. …
+    validations:
+      required: false
+  - type: checkboxes
+    id: data
+    attributes:
+      label: Lost work
+      options:
+        - label: Text, a file or settings were lost or damaged.
+  - type: input
+    id: version
+    attributes:
+      label: PHP IDE version
+      description: From Help › About PHP IDE, or `phpide --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it was installed
+      options:
+        - .deb
+        - AppImage
+        - Flatpak
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and desktop
+      placeholder: Ubuntu 26.04, GNOME on Wayland
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: From Help › Show Log (`~/.local/state/phpide/logs/phpide.log`).
+      render: text

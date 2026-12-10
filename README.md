@@ -42,10 +42,28 @@ with no proprietary components.
   the Tab order, and there are dark, light and high-contrast themes.
 
 > [!NOTE]
-> **Status: pre-1.0 releases.** The 1.0 scope (editor, PHP intelligence,
-> run/debug/test and Git) is done, and the 2.x database tools and HTTP
-> Client are in. See [docs/ROADMAP.md](docs/ROADMAP.md) and
-> [CHANGELOG.md](CHANGELOG.md).
+> **Status: stabilizing for 1.0.** Since 2026-12-09 the project is in a
+> feature freeze: only fixes, tests and refactoring that keeps behavior go
+> in until 1.0 is stable. Feature requests are welcome and wait with the
+> `after-stabilization` label. See [Status](#status),
+> [docs/ROADMAP.md](docs/ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
+
+## Status
+
+| Area | Status |
+|---|---|
+| Editor, PHP intelligence (PHPantom), run, debug and test, Git | Stable |
+| Databases: PostgreSQL, MySQL, MariaDB, SQLite, Redis, MongoDB | Stable |
+| Databases: SQL Server, Oracle, ClickHouse | **Beta** |
+| Database modeler (DBML models, diagrams, compare and sync) | New in 0.27–0.29 |
+| HTTP Client (Bruno collections) | Stable |
+| JavaScript, TypeScript, HTML and CSS language servers | **Beta** |
+
+Beta areas are marked in the IDE. They are new and less tested: please
+report what goes wrong with **Help › Report a Problem…**, which fills in a
+GitHub issue with the version, the system and the last log lines — you see
+and edit everything, and nothing is sent until you submit it on GitHub.
+Security problems go privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## Features
 

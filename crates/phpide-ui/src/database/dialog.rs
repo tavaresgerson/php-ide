@@ -9,7 +9,9 @@ use phpide_db::env_detect::Detected;
 use phpide_db::DriverKind;
 
 use super::PasswordChange;
-use crate::design::components::{Button, ButtonKind, Checkbox, Dialog, Select, Spinner, TextInput};
+use crate::design::components::{
+    Badge, Button, ButtonKind, Checkbox, Dialog, Select, Spinner, TextInput,
+};
 use crate::design::tokens::{space, typography};
 use crate::PhpIdeApp;
 
@@ -469,6 +471,9 @@ fn body(
             dialog.source.driver = driver;
             dialog.port.clear();
             changed = true;
+        }
+        if super::is_beta(dialog.source.driver) {
+            Badge::beta().show(ui);
         }
     });
     if dialog.source.driver.is_network() {

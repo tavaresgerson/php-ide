@@ -20,9 +20,12 @@ not count.
    UI module of its own (`phpide-schema`, `phpide-ui/src/modeler/`),
    written from the start with the stabilization's code rules (D33–D35).
    See [3.x](#3x).
-2. **Stabilization — Phases 29–36, next:** feature freeze and `v1.0.0`, a
-   feedback channel, data integrity, robustness, code rules, the refactor
-   to Model–View–Update, lean files and English documentation. See
+2. **Stabilization — Phases 29–36, started on 2026-12-09; the feature
+   freeze (D26) is in effect:** `v1.0.0`, a feedback channel, data
+   integrity, robustness, code rules, the refactor to Model–View–Update,
+   lean files and English documentation. Until the exit criteria hold,
+   only fixes, security, packaging, tests and refactoring that keeps
+   behavior are merged. See
    [Stabilization](#stabilization--phases-29-to-36-after-the-modeler).
 3. **Everything else — after the freeze ends:** Phase 23 (WebSocket and
    gRPC), the open limitations and the items under "Not scheduled yet", in
@@ -73,7 +76,7 @@ open defects in `PROBLEMAS.md`, limitations in `LIMITACOES.md`.
 
 Size: S (days) · M (1–2 weeks) · L (3+ weeks).
 
-### Phase 0 — Honest baseline and cleanup (S) — in progress
+### Phase 0 — Honest baseline and cleanup (S) — done
 
 - [x] `experimental` feature hides frozen tool windows, status bar items and
       Welcome pages (since 2026-12-01 only the Plugins and Learn tabs).
@@ -88,10 +91,14 @@ Size: S (days) · M (1–2 weeks) · L (3+ weeks).
 - [x] `editor_pipeline` benchmark measures the real per-frame editor cost.
 - [x] New documentation set (this file, ARCHITECTURE, CONTRIBUTING, README).
 - [x] Run `scripts/baseline.sh` and record the results below.
-- [ ] Screenshots of every screen at 1280×800 and 1920×1080 ("before").
-- [ ] Remove the old documents (`REQUISITOS.md`, `docs/TAREFAS.md`, …).
+- [x] ~~Screenshots of every screen at 1280×800 and 1920×1080 ("before").~~
+      Dropped on 2026-12-09 (step 29.2): every phase since has its own
+      review screenshots in the three themes, and the old screens are gone.
+- [x] Remove the old documents (`REQUISITOS.md`, `docs/TAREFAS.md`, …):
+      gone; `docs/IMPLEMENTATION_PLAN.md` is the plan that replaced them.
 
 **Done when:** baseline recorded, old docs removed, frozen surfaces invisible.
+✔ Closed on 2026-12-09.
 
 ### Phase 1 — Application foundation (M) — done
 
@@ -1000,12 +1007,33 @@ production code, no outside users yet.
       tagged after the release checklist (30.2).
   - **Done when:** the `v1.0.0` release is published by the CI with the
     `.deb`, the AppImage, the Flatpak and `SHA256SUMS`.
+  - **Progress (2026-12-09, branch `fase-29`):** 29.1 — nothing was left
+    outside `master` (`685d78e`, `v0.29.0`, CI green). 29.2 — Phase 0
+    closed, the freeze in this file, a Status section in the README.
+    29.3 — a `Badge` component in the design system (in the gallery) and
+    "Beta" on SQL Server, Oracle and ClickHouse (data source dialog and
+    the explorer's New menu), on Settings › JavaScript and TypeScript and
+    on the frontend servers' status bar menu; `gate_beta.rs` and review
+    screenshots in the three themes (`beta_screenshots`). 29.4 — issue
+    forms (bug, crash or frozen window, feature request with
+    `after-stabilization`), `.github/labels.json` with the `Labels`
+    workflow that creates the labels on `master`, `SECURITY.md` (private
+    vulnerability reports). Left: 29.5, the tag, after the checklist.
 - [ ] **Phase 30 — Feedback and daily use (S, then ongoing):**
       Help › Report a Problem… (version, distribution, install type, PHP
       language server, last crash report and log lines, shown and editable,
       then opened as a GitHub issue); `docs/RELEASE-CHECKLIST.md` run on
       the nightly before every tag; the maintainer uses only PHP IDE for
       PHP work; issues triaged weekly; an announcement after `v1.0.0`.
+  - **Progress (2026-12-09):** 30.1 done — `src/report/` in
+    Model–View–Update form (`state`, `view`, `update`, `service`,
+    `tests`): Help › Report a Problem… and a button on the crash notice
+    open the dialog; Open Issue on GitHub fills the repository's issue
+    form by its field ids, and above 7,000 characters the long texts go to
+    the clipboard with a note to paste them; Copy Text; nothing leaves the
+    IDE. Eight `update` tests without egui, `gate_report.rs` (the browser
+    is recorded, not opened) and `report_screenshots`. 30.2 written:
+    `docs/RELEASE-CHECKLIST.md`.
 - [ ] **Phase 31 — File and editor integrity (M):** property tests of the
       text model and the editor (edits, multiple carets, Unicode, CRLF,
       undo/redo); nightly fuzzing of file reading, change sets, LSP and

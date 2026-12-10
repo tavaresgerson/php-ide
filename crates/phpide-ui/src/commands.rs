@@ -122,6 +122,7 @@ pub enum Command {
     GitShowHistory,
     GitRollback,
     // Help
+    ReportProblem,
     ShowLog,
     ShowLogFolder,
     About,
@@ -272,6 +273,7 @@ pub fn icon(id: Command) -> Option<IconId> {
         K::SplitDown => I::SplitDown,
         K::ShowLog | K::LanguageServerLog => I::FileText,
         K::ShowLogFolder => I::FolderOpen,
+        K::ReportProblem => I::ExternalLink,
         K::About => I::Info,
         K::RestartLsp => I::Refresh,
         K::OpenWelcome => I::Home,
@@ -1066,6 +1068,7 @@ pub const REGISTRY: &[CommandSpec] = &[
         true,
     ),
     // Help
+    spec(K::ReportProblem, C::Help, "Report a Problem…", &[], true),
     spec(K::ShowLog, C::Help, "Show Log", &[], true),
     spec(K::ShowLogFolder, C::Help, "Show Log in Files", &[], true),
     spec(K::About, C::Help, "About PHP IDE", &[], true),

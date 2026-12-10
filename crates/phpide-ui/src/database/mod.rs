@@ -28,6 +28,16 @@ mod writer;
 
 pub(crate) use console::GuardedClose;
 
+/// Whether `driver` is new and less tested, and so carries a Beta badge
+/// (decision D28 of the stabilization plan).
+pub(crate) fn is_beta(driver: phpide_db::DriverKind) -> bool {
+    use phpide_db::DriverKind;
+    matches!(
+        driver,
+        DriverKind::SqlServer | DriverKind::Oracle | DriverKind::ClickHouse
+    )
+}
+
 /// The New Data Source dialog for `driver` (tests).
 #[cfg(test)]
 pub(crate) fn dialog_new_for_tests(driver: phpide_db::DriverKind) -> dialog::SourceDialog {

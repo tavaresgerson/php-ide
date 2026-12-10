@@ -1,0 +1,15 @@
+[
+  { "name": "bug", "color": "d73a4a", "description": "Something does not work as it should" },
+  { "name": "data-loss", "color": "b60205", "description": "Text, a file or settings were lost or damaged (fixed first)" },
+  { "name": "crash", "color": "d93f0b", "description": "The IDE closed with a crash report" },
+  { "name": "freeze", "color": "e99695", "description": "The window stopped responding" },
+  { "name": "core", "color": "0e8a16", "description": "Editor, PHP intelligence, run/debug/test or Git" },
+  { "name": "database", "color": "1d76db", "description": "Database tool window, consoles and data editor" },
+  { "name": "modeler", "color": "5319e7", "description": "Database modeler (DBML models, diagrams, sync)" },
+  { "name": "http-client", "color": "0052cc", "description": "HTTP Client (Bruno collections)" },
+  { "name": "frontend", "color": "bfd4f2", "description": "JavaScript, TypeScript, HTML and CSS servers" },
+  { "name": "beta", "color": "c5def5", "description": "A feature marked Beta in the IDE" },
+  { "name": "enhancement", "color": "a2eeef", "description": "A new feature or a change in behavior" },
+  { "name": "after-stabilization", "color": "fbca04", "description": "Waits for the end of the feature freeze" },
+  { "name": "good first issue", "color": "7057ff", "description": "A well-described task for a first contribution" }
+]

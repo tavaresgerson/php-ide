@@ -15,7 +15,10 @@ pub fn page(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let mut changed = false;
     let mut install = None;
 
-    ui.label(egui::RichText::new("Language servers").strong());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Language servers").strong());
+        crate::design::components::Badge::beta().show(ui);
+    });
     if ui
         .checkbox(
             &mut app.settings.frontend_servers,

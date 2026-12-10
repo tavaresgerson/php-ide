@@ -9,8 +9,8 @@ use phpide_icons::{file_icon, IconId};
 
 use super::components::{
     menu_frame, menu_item, menu_separator, panel_frame, splitter, toast_card, tooltip_contents,
-    Button, ButtonKind, CellState, Checkbox, DataGrid, DataGridState, Dialog, EmptyState, GridCell,
-    GridPos, GridSource, IconButton, ListRow, PanelHeader, ProgressBar, RowState, Select,
+    Badge, Button, ButtonKind, CellState, Checkbox, DataGrid, DataGridState, Dialog, EmptyState,
+    GridCell, GridPos, GridSource, IconButton, ListRow, PanelHeader, ProgressBar, RowState, Select,
     Selection, SelectionKind, Spinner, SplitAxis, State, StatusItem, Tab, TextInput, Toast, Tone,
     ToolbarWidget, TreeRow,
 };
@@ -555,6 +555,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut GalleryState) -> f32 {
                         StatusItem::new("PHP 8.3").force(State::Hovered).show(ui);
                         StatusItem::new("UTF-8").show(ui);
                     });
+                });
+                ui.add_space(space::S5);
+                caption(ui, "Badges");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S2;
+                    ui.label("SQL Server");
+                    Badge::beta().show(ui);
                 });
                 ui.add_space(space::S5);
                 caption(ui, "Header widgets");

@@ -56,6 +56,7 @@ mod project_marks;
 mod project_tree;
 mod quick_preview;
 mod recent_locations;
+mod report;
 mod routing;
 mod run_configs;
 mod run_debug;
@@ -729,6 +730,7 @@ impl PhpIdeApp {
         self.edit_configurations_dialog(ctx);
         self.git_dialog_ui(ctx);
         self.recovery_dialogs(ctx);
+        report::service::show(self, ctx);
         quick_preview::show(self, ctx);
         self.track_location();
         recent_locations::show(self, ctx);
@@ -852,6 +854,8 @@ impl PhpIdeApp {
 #[cfg(test)]
 mod gate_a11y;
 #[cfg(test)]
+mod gate_beta;
+#[cfg(test)]
 mod gate_data_editor;
 #[cfg(test)]
 mod gate_db_diagram;
@@ -893,6 +897,8 @@ mod gate_parity;
 mod gate_phpantom;
 #[cfg(test)]
 mod gate_project_view;
+#[cfg(test)]
+mod gate_report;
 #[cfg(test)]
 mod gate_run;
 #[cfg(test)]
