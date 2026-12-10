@@ -21,21 +21,22 @@ not count.
    written from the start with the stabilization's code rules (D33–D35).
    See [3.x](#3x).
 2. **Stabilization — Phases 29–36, started on 2026-12-09; the feature
-   freeze (D26) is in effect:** `v1.0.0`, a feedback channel, data
-   integrity, robustness, code rules, the refactor to Model–View–Update,
-   lean files and English documentation. Until the exit criteria hold,
-   only fixes, security, packaging, tests and refactoring that keeps
-   behavior are merged. See
+   freeze (D26) is in effect:** a feedback channel, data integrity,
+   robustness, code rules, the refactor to Model–View–Update, lean files
+   and English documentation. Until the exit criteria hold, only fixes,
+   security, packaging, tests and refactoring that keeps behavior are
+   merged; `v1.0.0` is tagged when they hold. See
    [Stabilization](#stabilization--phases-29-to-36-after-the-modeler).
 3. **Everything else — after the freeze ends:** Phase 23 (WebSocket and
    gRPC), the open limitations and the items under "Not scheduled yet", in
    an order chosen then.
 
-Releases stay `0.x` until `v1.0.0` is tagged at the start of the freeze
-(step 29.5); the 3.0 to 3.3 cuts of the modeler plan are milestones,
-not tags. The detailed plans are in the claude.ai project, in Portuguese:
-`PLANO-3X.md` (modeler) and `PLANO-ESTABILIZACAO.md` (stabilization);
-open defects in `PROBLEMAS.md`, limitations in `LIMITACOES.md`.
+Releases stay `0.x` until the stabilization ends: `v1.0.0` is its last
+step (D27, decided on 2026-12-10); the 3.0 to 3.3 cuts of the modeler
+plan are milestones, not tags. The detailed plans are in the claude.ai
+project, in Portuguese: `PLANO-3X.md` (modeler) and
+`PLANO-ESTABILIZACAO.md` (stabilization); open defects in `PROBLEMAS.md`,
+limitations in `LIMITACOES.md`.
 
 ## Decisions
 
@@ -514,7 +515,8 @@ CI run.
     artifacts and the `v1.0.0` release is published.
   - **Status (2026-12-08):** the workflow has run green on `master` since
     2026-11-29 and publishes 0.x releases and the nightly; tagging
-    `v1.0.0` moved to step 29.5 of the stabilization, after the modeler.
+    `v1.0.0` moved to step 29.5 of the stabilization, after the modeler,
+    and on 2026-12-10 to the end of the stabilization (D27).
 - [x] **Phase 10 — Icons and menus (M) — done (2026-11-25).**
   - `CommandSpec` gains `icon`, shared by the main menu, Find Action,
     Search Everywhere and buttons; a test requires an icon on every menu
@@ -963,8 +965,11 @@ production code, no outside users yet.
   Feature requests become issues labelled `after-stabilization`; a
   limitation only if it loses data or crashes. The one exception is files
   that are not UTF-8 (31.5), which keep real projects from opening.
-- **D27 — `v1.0.0` at the start of the freeze** (step 29.5), with the
-  modeler in it; fixes then ship as 1.0.x.
+- **D27 — `v1.0.0` when the stabilization ends** (decided on
+  2026-12-10; it was planned for the start of the freeze, step 29.5):
+  releases stay `0.x` until the exit criteria hold, then `v1.0.0` is
+  tagged after the release checklist (30.2); fixes after it ship as
+  1.0.x.
 - **D28 — Beta badge** on SQL Server, Oracle, ClickHouse and the frontend
   language servers, and a Status section in the README.
 - **D29 — Fix order:** data loss; crashes and frozen windows; the PHP core
@@ -1000,13 +1005,14 @@ production code, no outside users yet.
 
 **Phases**
 
-- [ ] **Phase 29 — Freeze and `v1.0.0` (S):** merge the work in progress
-      into `master`; this file and the README with the freeze and a Status
-      section (stable and Beta); the open items of Phases 0 and 9 closed;
-      Beta badges; issue templates and labels; `v1.0.0`
-      tagged after the release checklist (30.2).
-  - **Done when:** the `v1.0.0` release is published by the CI with the
-    `.deb`, the AppImage, the Flatpak and `SHA256SUMS`.
+- [x] **Phase 29 — Freeze (S) — done (2026-12-10):** merge the work in
+      progress into `master`; this file and the README with the freeze and
+      a Status section (stable and Beta); the open items of Phases 0 and 9
+      closed; Beta badges; issue templates and labels. (Tagging `v1.0.0`,
+      step 29.5, left this phase on 2026-12-10: it is the last step of the
+      stabilization, D27.)
+  - **Done when:** the freeze is in effect in this file and the README,
+    with the badges, the issue forms and the labels on `master`.
   - **Progress (2026-12-09, branch `fase-29`):** 29.1 — nothing was left
     outside `master` (`685d78e`, `v0.29.0`, CI green). 29.2 — Phase 0
     closed, the freeze in this file, a Status section in the README.
@@ -1022,7 +1028,7 @@ production code, no outside users yet.
     GitHub issue; the modeler carries no Beta badge. `v0.30.0`
     (2026-12-10) ships the first fixes of the stabilization (Phase 31 and
     the status bar), `v0.31.0` (2026-12-10) the robustness work of Phase
-    32; left: 29.5, the `v1.0.0` tag, after the checklist.
+    32. `v1.0.0` waits for the end of the stabilization.
 - [ ] **Phase 30 — Feedback and daily use (S, then ongoing):**
       Help › Report a Problem… (version, distribution, install type, PHP
       language server, last crash report and log lines, shown and editable,
@@ -1168,9 +1174,10 @@ Phases 29 and 30 start together; 31, 32 and 33 can run in parallel; 34,
 an open data-loss or reproducible crash issue, counted after the last
 refactor reaches `master`; the real-project corpus green for 14 nights in
 a row; no flaky test in the weekly run; every outside issue triaged within
-7 days; at least 20 people besides the maintainer using the IDE (distinct
-people in issues and discussions). After that, the ratchets, the
-architecture guard and the corpus stay on for every new phase.
+7 days. (A count of outside users left the criteria on 2026-12-10: the
+announcement waits for `v1.0.0`.) Then `v1.0.0` is tagged, after the
+release checklist, and the ratchets, the architecture guard and the
+corpus stay on for every new phase.
 
 ## Deferred work
 
