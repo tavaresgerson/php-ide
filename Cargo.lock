@@ -4773,6 +4773,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "phpide-fuzz"
+version = "0.1.0"
+dependencies = [
+ "phpide-core",
+ "phpide-dbgp",
+ "phpide-lsp",
+ "phpide-sql",
+ "serde_json",
+]
+
+[[package]]
 name = "phpide-http"
 version = "0.1.0"
 dependencies = [

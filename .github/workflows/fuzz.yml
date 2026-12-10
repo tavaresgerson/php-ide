@@ -1,0 +1,50 @@
+name: Fuzz
+
+# Every night, each fuzz target of crates/phpide-fuzz under libFuzzer for a
+# few minutes (step 31.2 of the stabilization): file reading, text edits,
+# language server and Xdebug messages, SQL scripts. A crash fails the run
+# and uploads the input that caused it; the corpus is kept from night to
+# night. The same targets run briefly in every push's tests
+# (crates/phpide-fuzz/tests/smoke.rs).
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [file_bytes, change_sets, lsp_stream, dbgp_stream, sql_script]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz ${{ matrix.target }} for 10 minutes
+        working-directory: fuzz
+        run: >
+          cargo fuzz run ${{ matrix.target }} --
+          -max_total_time=600 -max_len=65536 -rss_limit_mb=4096 -timeout=10
+      - name: The input that failed
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

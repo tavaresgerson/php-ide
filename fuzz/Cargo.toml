@@ -1,0 +1,60 @@
+# Fuzzing with cargo-fuzz (libFuzzer), outside the workspace: it needs the
+# nightly toolchain. The targets themselves live in crates/phpide-fuzz.
+#
+#   cargo +nightly fuzz run file_bytes -- -max_total_time=60
+#
+# The "Fuzz" workflow runs every target for a few minutes each night.
+[package]
+name = "phpide-fuzz-targets"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+phpide-fuzz = { path = "../crates/phpide-fuzz" }
+
+# Not part of the project's workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "file_bytes"
+path = "fuzz_targets/file_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "change_sets"
+path = "fuzz_targets/change_sets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsp_stream"
+path = "fuzz_targets/lsp_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dbgp_stream"
+path = "fuzz_targets/dbgp_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_script"
+path = "fuzz_targets/sql_script.rs"
+test = false
+doc = false
+bench = false

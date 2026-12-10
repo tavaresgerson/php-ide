@@ -24,6 +24,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+/// The largest message read from a language server (the largest real
+/// ones, workspace symbols of big projects, are a few megabytes).
+const MAX_FRAME: usize = 256 * 1024 * 1024;
+
 /// Framing LSP: cabeçalhos + corpo JSON. Devolve None em EOF limpo.
 pub fn encode_frame(body: &str) -> Vec<u8> {
     format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
@@ -49,8 +53,20 @@ pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
         }
     }
     let len = content_length.unwrap_or(0);
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
+    // A garbled header asks for any length: allocating it up front aborted
+    // the whole IDE (found by the fuzzer, 31.2). The body grows as it
+    // arrives, up to a limit no real message reaches.
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a message of {len} bytes from the language server"),
+        ));
+    }
+    let mut body = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(reader, len as u64), &mut body)?;
+    if body.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     String::from_utf8(body)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

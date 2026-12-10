@@ -21,15 +21,40 @@ pub fn encode_command(cmd: &str, args: &[(&str, &str)], transaction: i64) -> Vec
     s.into_bytes()
 }
 
+/// The largest packet read from Xdebug: the listener takes connections
+/// from any local process, and one that never sends the `\0` must not grow
+/// the IDE's memory without end (31.2).
+const MAX_PACKET: usize = 256 * 1024 * 1024;
+
 /// Lê um pacote terminado em \0. `None` em EOF.
 pub fn read_packet(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
-    let n = reader.read_until(0, &mut buf)?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        if let Some(end) = available.iter().position(|b| *b == 0) {
+            buf.extend_from_slice(&available[..end]);
+            reader.consume(end + 1);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let read = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(read);
+        if buf.len() > MAX_PACKET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a DBGp packet without end",
+            ));
+        }
     }
-    if buf.last() == Some(&0) {
-        buf.pop();
+    if buf.is_empty() {
+        return Ok(None);
     }
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
