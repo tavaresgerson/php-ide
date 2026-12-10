@@ -193,7 +193,7 @@ impl SearchState {
         // Nova busca torna obsoleta a anterior: cancela e limpa.
         self.cancel();
         self.results.clear();
-        self.status = "buscando...".to_string();
+        self.status = "Searching…".to_string();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let needle = self.query.clone();
@@ -259,7 +259,15 @@ impl SearchState {
             }
         }
         if let Some(job) = &mut self.job {
-            job.poll();
+            // A search that failed (a panic in it, 32.2) says so instead of
+            // searching for ever.
+            if let Some(phpide_core::JobOutcome::Err(error)) = job.poll() {
+                self.rx = None;
+                self.job = None;
+                self.current = None;
+                self.status = error.message;
+                return;
+            }
         }
         if let Some((searched, truncated)) = done {
             self.rx = None;

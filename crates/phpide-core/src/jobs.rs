@@ -10,7 +10,7 @@
 //! - [`JobSystem::shutdown`] cancela e encerra workers ao trocar de projeto
 //!   ou fechar a IDE (NFR-001).
 
-use crate::error::IdeError;
+use crate::error::{Component, ErrorKind, IdeError};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -19,6 +19,29 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Names of the job threads (`phpide-job-7`): the crash hook tells by it a
+/// panic the job system catches from one that ends the IDE.
+pub const JOB_THREAD_PREFIX: &str = "phpide-job-";
+
+/// A job that panicked fails like one that returned an error: the IDE goes
+/// on, and whoever waits for the job gets an answer (step 32.2). Before,
+/// the result never came, and some waited for ever (the recovery autosave
+/// stopped for the rest of the session).
+fn panicked(payload: Box<dyn std::any::Any + Send>) -> IdeError {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string());
+    IdeError::new(
+        Component::Core,
+        "job",
+        ErrorKind::Other,
+        format!("a background task failed: {message}"),
+        "the IDE goes on; Help › Report a Problem… sends the details",
+    )
+}
 
 /// Identificador estável de um job (correlação de logs, NFR-005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -217,7 +240,7 @@ impl JobSystem {
         let ctx_cancel = cancel.clone();
         let (tx, rx) = channel();
         let handle = thread::Builder::new()
-            .name(format!("phpide-job-{}", id.0))
+            .name(format!("{JOB_THREAD_PREFIX}{}", id.0))
             .spawn(move || {
                 let ctx = JobContext {
                     id,
@@ -231,9 +254,11 @@ impl JobSystem {
                 let outcome = if ctx.is_cancelled() {
                     JobOutcome::Cancelled
                 } else {
-                    match work(&ctx) {
-                        Ok(value) => JobOutcome::Ok(value),
-                        Err(e) => JobOutcome::Err(e),
+                    let run = std::panic::AssertUnwindSafe(|| work(&ctx));
+                    match std::panic::catch_unwind(run) {
+                        Ok(Ok(value)) => JobOutcome::Ok(value),
+                        Ok(Err(e)) => JobOutcome::Err(e),
+                        Err(payload) => JobOutcome::Err(panicked(payload)),
                     }
                 };
                 let _ = tx.send(outcome);
@@ -508,5 +533,27 @@ mod tests {
             flag.load(AOrd::SeqCst) <= before + 2,
             "worker órfão deve parar após drop do handle"
         );
+    }
+
+    /// A job that panics fails with the panic's message, and its handle
+    /// answers like any failed job (32.2).
+    #[test]
+    fn a_panicking_job_fails_instead_of_never_answering() {
+        let sys = JobSystem::new();
+        let mut h = sys.spawn(|_| -> Result<u32, IdeError> { panic!("index out of reach") });
+        match h.wait(Duration::from_secs(5)) {
+            Some(JobOutcome::Err(e)) => {
+                assert!(e.message.contains("index out of reach"), "{e:?}");
+                assert_eq!(e.kind, ErrorKind::Other);
+            }
+            other => panic!("expected the failure, got {other:?}"),
+        }
+        assert_eq!(h.state(), JobState::Failed);
+        // The system goes on.
+        let mut next = sys.spawn(|_| Ok(7));
+        assert!(matches!(
+            next.wait(Duration::from_secs(5)),
+            Some(JobOutcome::Ok(7))
+        ));
     }
 }

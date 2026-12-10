@@ -1513,20 +1513,21 @@ pub enum Severity {
 impl Severity {
     pub fn label(self) -> &'static str {
         match self {
-            Severity::Error => "erro",
-            Severity::Warning => "aviso",
+            Severity::Error => "error",
+            Severity::Warning => "warning",
             Severity::Information => "info",
-            Severity::Hint => "dica",
+            Severity::Hint => "hint",
         }
     }
 
-    /// Marca curta para o painel (sem depender de ícones).
+    /// Short mark for the Problems list (no icon needed): E, W, I, H. The
+    /// interface is in English; these were Portuguese initials (A, D).
     pub fn marker(self) -> &'static str {
         match self {
             Severity::Error => "E",
-            Severity::Warning => "A",
+            Severity::Warning => "W",
             Severity::Information => "I",
-            Severity::Hint => "D",
+            Severity::Hint => "H",
         }
     }
 }
@@ -1548,7 +1549,7 @@ pub struct Diagnostic {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutlineEntry {
     pub name: String,
-    /// Rótulo do tipo: "classe", "função", ...
+    /// Kind label: "class", "function", ...
     pub kind: String,
     /// Linha 0-based para salto.
     pub line0: usize,

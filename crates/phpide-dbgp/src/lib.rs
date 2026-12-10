@@ -72,14 +72,14 @@ pub fn run_with_breakpoints(
         let _ = tx.send(DebugMsg::Done);
         return Ok(());
     };
-    say(&tx, "[debug] xdebug conectado".to_string());
+    say(&tx, "[debug] Xdebug connected".to_string());
 
     for (path, line) in breakpoints {
         let uri = fileuri(path);
         let ln = line.to_string();
         match session.send("breakpoint_set", &[("t", "line"), ("f", &uri), ("n", &ln)]) {
             Ok(r) if r.success => say(&tx, format!("[debug] breakpoint {uri}:{ln} ok")),
-            Ok(_) => say(&tx, format!("[debug] breakpoint {uri}:{ln} recusado")),
+            Ok(_) => say(&tx, format!("[debug] breakpoint {uri}:{ln} refused")),
             Err(e) => say(&tx, format!("[debug] breakpoint error: {e}")),
         }
     }

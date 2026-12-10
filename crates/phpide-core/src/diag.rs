@@ -158,8 +158,11 @@ pub struct BuildInfo {
 
 static CRASH_HOOK: OnceLock<()> = OnceLock::new();
 
-/// Writes a crash report into `dir` when any thread panics, then lets the
-/// previous hook run. Installed once per process.
+/// Writes a crash report into `dir` when a thread panics, then lets the
+/// previous hook run. Installed once per process. A job thread's panic is
+/// caught by the job system and the IDE goes on: it goes to the recent
+/// lines (and so into the next report) instead of a crash report, which
+/// would say at the next start that the IDE closed.
 pub fn install_crash_hook(dir: PathBuf, build: BuildInfo, recent: RecentLines) {
     if CRASH_HOOK.set(()).is_err() {
         return;
@@ -176,6 +179,16 @@ pub fn install_crash_hook(dir: PathBuf, build: BuildInfo, recent: RecentLines) {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
+        let job = std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with(crate::jobs::JOB_THREAD_PREFIX));
+        if job {
+            recent.push(&format!(
+                "[error] a background task panicked at {location}: {message}"
+            ));
+            previous(info);
+            return;
+        }
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         let report = crash_report(&build, &message, &location, &backtrace, &recent.lines());
         let _ = write_crash_report(&dir, &report);

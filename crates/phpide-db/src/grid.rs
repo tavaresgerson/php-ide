@@ -338,8 +338,8 @@ fn filter_sql(
             Component::Db,
             "grid.filter",
             ErrorKind::InvalidInput,
-            "NULL exige operador IS NULL ou IS NOT NULL",
-            "escolha um operador de nulo ou informe um valor",
+            "NULL needs the IS NULL or IS NOT NULL operator",
+            "choose a null operator or type a value",
         ));
     }
     let value = match &filter.value {

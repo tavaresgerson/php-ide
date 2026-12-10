@@ -464,14 +464,14 @@ pub enum SymbolKind {
 impl SymbolKind {
     pub fn label(self) -> &'static str {
         match self {
-            SymbolKind::Class => "classe",
+            SymbolKind::Class => "class",
             SymbolKind::Interface => "interface",
             SymbolKind::Trait => "trait",
             SymbolKind::Enum => "enum",
-            SymbolKind::Function => "função",
-            SymbolKind::Method => "método",
-            SymbolKind::Property => "propriedade",
-            SymbolKind::Constant => "constante",
+            SymbolKind::Function => "function",
+            SymbolKind::Method => "method",
+            SymbolKind::Property => "property",
+            SymbolKind::Constant => "constant",
         }
     }
 }
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn symbol_kind_labels() {
-        assert_eq!(SymbolKind::Class.label(), "classe");
-        assert_eq!(SymbolKind::Function.label(), "função");
+        assert_eq!(SymbolKind::Class.label(), "class");
+        assert_eq!(SymbolKind::Function.label(), "function");
     }
 }

@@ -188,11 +188,11 @@ impl ConsoleSession {
         let started = Instant::now();
         let result = self.session.execute(sql, &QueryOptions::default());
         let summary = match &result {
-            Ok(ExecResult::Rows { rows, .. }) => format!("{} linha(s)", rows.len()),
+            Ok(ExecResult::Rows { rows, .. }) => format!("{} row(s)", rows.len()),
             Ok(ExecResult::Affected { count, message }) => {
                 format!("{count} affected — {message}")
             }
-            Err(error) => format!("erro: {error}"),
+            Err(error) => format!("error: {error}"),
         };
         self.history
             .push(HistoryEntry::now(sql, started.elapsed(), summary));
@@ -353,15 +353,15 @@ impl CancelHandle {
                     "console.wait",
                     ErrorKind::Timeout,
                     "timed out waiting for the query; it was cancelled",
-                    "ajuste a consulta ou aumente o prazo",
+                    "narrow the query or raise the timeout",
                 )
-                .with_detail(format!("worker finalizado: {outcome:?}")))
+                .with_detail(format!("worker ended: {outcome:?}")))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(IdeError::new(
                 Component::Db,
                 "console.wait",
                 ErrorKind::Other,
-                "worker terminou sem resultado",
+                "the query worker ended without a result",
                 "check the driver log",
             )),
         }

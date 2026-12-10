@@ -324,7 +324,7 @@ pub fn parse_url(url: &str) -> Result<(DriverKind, BTreeMap<String, String>), Id
             "db.parse_url",
             phpide_core::ErrorKind::InvalidInput,
             format!("unknown driver: {scheme}"),
-            "use sqlite, fake, postgresql ou mysql",
+            "use sqlite, fake, postgresql or mysql",
         )
     })?;
     let mut params = BTreeMap::new();
