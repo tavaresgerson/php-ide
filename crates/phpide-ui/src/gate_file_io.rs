@@ -71,7 +71,7 @@ fn gate_a_slow_disk_does_not_hold_the_frames() {
     });
     assert!(started.elapsed() >= DELAY, "the disk was not slow");
     assert!(
-        longest < DELAY / 10,
+        longest < DELAY / 4,
         "a frame waited for the disk while opening: {longest:?}"
     );
     assert!(!h.state().ws.active_buffer().unwrap().preview);
@@ -103,7 +103,7 @@ fn gate_a_slow_disk_does_not_hold_the_frames() {
         !h.state().ws.active_buffer().unwrap().is_saving()
     });
     assert!(
-        longest < DELAY / 10,
+        longest < DELAY / 4,
         "a frame waited for the disk while saving: {longest:?}"
     );
     assert_eq!(

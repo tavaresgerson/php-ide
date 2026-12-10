@@ -1124,9 +1124,13 @@ production code, no outside users yet.
     two hours of cycles (open a project with PHPantom, edit, save,
     complete, run a script, switch Git branches, a debug connection, a
     terminal, a SQL console, close), sampling memory, open files, threads
-    and child processes. It found a zombie left by every terminal tab
-    closed, fixed. Left: the corpus green for 14 nights in a row and the
-    first weekly session within its limits.
+    and child processes (the heap exactly, through a counting allocator
+    in the test binary). It found, fixed: a zombie left by every terminal
+    tab closed; finished runs and the run log kept for the whole session;
+    and a change seen just before closing a project handled afterwards,
+    on the Home screen — which indexed the whole home folder. Left: the
+    corpus green for 14 nights in a row and the first weekly session
+    within its limits.
 - [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
       (MVU with a small component end to end, the patterns, the limits,
       the comment rules, the folder layout); a script that measures file

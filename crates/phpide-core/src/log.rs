@@ -125,10 +125,13 @@ impl LogSink for StderrSink {
     }
 }
 
-/// Sink em memória para testes.
+/// Sink em memória para testes; com um teto ([`MemorySink::bounded`]),
+/// as últimas linhas de um log que a IDE guarda sem ler sempre.
 #[derive(Default)]
 pub struct MemorySink {
-    lines: Mutex<Vec<String>>,
+    lines: Mutex<std::collections::VecDeque<String>>,
+    /// The most lines kept (`None`: all of them).
+    cap: Option<usize>,
 }
 
 impl MemorySink {
@@ -136,18 +139,33 @@ impl MemorySink {
         Self::default()
     }
 
+    /// Keeps the last `cap` lines only: a log written for the whole
+    /// session no longer grows with it (found by the long session, 32.5).
+    pub fn bounded(cap: usize) -> Self {
+        MemorySink {
+            lines: Mutex::default(),
+            cap: Some(cap),
+        }
+    }
+
     pub fn lines(&self) -> Vec<String> {
-        self.lines.locked().clone()
+        self.lines.locked().iter().cloned().collect()
     }
 
     pub fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lines.locked())
+        std::mem::take(&mut *self.lines.locked()).into()
     }
 }
 
 impl LogSink for MemorySink {
     fn write_line(&self, line: &str) {
-        self.lines.locked().push(line.to_string());
+        let mut lines = self.lines.locked();
+        lines.push_back(line.to_string());
+        if let Some(cap) = self.cap {
+            while lines.len() > cap {
+                lines.pop_front();
+            }
+        }
     }
 }
 
@@ -262,6 +280,15 @@ impl Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bounded_sink_keeps_the_last_lines() {
+        let sink = MemorySink::bounded(2);
+        for n in 0..5 {
+            sink.write_line(&n.to_string());
+        }
+        assert_eq!(sink.lines(), ["3", "4"]);
+    }
 
     #[test]
     fn correlation_renders_all_ids() {

@@ -315,6 +315,7 @@ impl PhpIdeApp {
         };
         self.save_move_state();
         self.watcher = start_watcher(&root);
+        self.forget_pending_changes();
         self.moves = Default::default();
         self.lsp_init = None;
         self.lsp_opened.clear();
@@ -465,6 +466,7 @@ impl PhpIdeApp {
         self.lsp_mirrors.clear();
         self.lsp_raw_diagnostics.clear();
         self.watcher = None;
+        self.forget_pending_changes();
         self.save_move_state();
         self.moves = Default::default();
         let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
@@ -711,6 +713,15 @@ impl PhpIdeApp {
         self.diffs = Default::default();
         self.vcs_log = Default::default();
         self.git_dialog = None;
+    }
+
+    /// A change the watcher saw in the project being closed is that
+    /// project's: handled after it closes, it would refresh the next one —
+    /// or, on the Home screen, index the whole home folder and search it
+    /// for HTTP collections.
+    fn forget_pending_changes(&mut self) {
+        self.change_pending_since = None;
+        self.fe_plan_dirty = false;
     }
 
     pub(crate) fn poll_watcher(&mut self, ctx: &egui::Context) {

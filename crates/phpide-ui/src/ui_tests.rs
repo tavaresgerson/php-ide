@@ -156,6 +156,34 @@ fn composer_json_is_announced_only_when_it_changes() {
 }
 
 #[test]
+fn closing_right_after_a_change_leaves_the_home_folder_alone() {
+    let (_dir, root) = project();
+    let mut harness = harness(&root, vec![]);
+    harness.run_steps(2);
+    std::fs::write(root.join("src/Other.php"), "<?php\n").unwrap();
+    step_until(&mut harness, "the change", |h| {
+        h.state().change_pending_since.is_some()
+    });
+    // Closed before the change is handled: the change was the project's,
+    // and handling it on the Home screen read the whole home folder (the
+    // file index and the HTTP collections; found by the long session).
+    let ctx = harness.ctx.clone();
+    harness.state_mut().close_project(&ctx);
+    let until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < until {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let app = harness.state();
+    assert!(app.change_pending_since.is_none());
+    assert!(!app.files.indexing(), "the home folder is being indexed");
+    assert!(
+        !app.http.scanning() && !app.http.scanned,
+        "the home folder is being searched for HTTP collections"
+    );
+}
+
+#[test]
 fn project_tree_expands_folders_and_opens_files_on_click() {
     let (_dir, root) = project();
     let mut harness = harness(&root, Vec::new());

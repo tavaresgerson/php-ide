@@ -65,6 +65,15 @@ All notable changes to PHP IDE. Dates are UTC.
   or import, or the file watcher ends that piece of work with its message,
   instead of leaving something waiting for ever or a crash report saying
   that the IDE closed.
+- Closing a project right after a file changed in it (saving and closing,
+  a Git checkout and closing) no longer reads the whole home folder in the
+  background on the Home screen — indexing it and searching it for HTTP
+  collections, which held tens of megabytes until the next project.
+- Runs that ended no longer stay in memory after their project closes,
+  and the run log keeps its last 1,000 lines: both grew with every run
+  for the rest of the session. This, the home folder and the terminal's
+  defunct process were found by a new long session that works in the IDE
+  for two hours every week.
 - Text that still showed in Portuguese is in English: the Find tool
   window's status, the Problems list marks (W for warnings, H for hints),
   the SQL console history, the data grid's NULL filter and a console

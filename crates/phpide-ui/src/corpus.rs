@@ -220,6 +220,7 @@ fn corpus_project() {
 
     // Completion after the last `$this->` of the probe file.
     ide.app.open_file_tab(&probe, false);
+    ide.mark("completion");
     ide.until("the probe file", Duration::from_secs(30), |app| {
         app.ws.active_buffer().and_then(|b| b.path.as_deref()) == Some(probe.as_path())
     });
@@ -239,6 +240,7 @@ fn corpus_project() {
     ide.step();
 
     // Go to the definition of the first method called on `$this`.
+    ide.mark("definition");
     let call = regex::Regex::new(r"\$this->([A-Za-z_][A-Za-z0-9_]*)\(").unwrap();
     let method = call.captures(&text).expect("a method called on $this");
     let name_at = method.get(1).unwrap().start();
@@ -257,6 +259,7 @@ fn corpus_project() {
     );
 
     // Usages of the probe's class (or of the method, in a file without one).
+    ide.mark("usages");
     ide.app.open_file_tab(&probe, false);
     ide.step();
     let class =
@@ -287,6 +290,7 @@ fn corpus_project() {
     );
 
     // The rename the server would make (not applied).
+    ide.mark("rename");
     let (line, col) = line_col(&text, symbol_at);
     let rename = ide
         .app
@@ -329,6 +333,7 @@ fn corpus_project() {
     assert!(edits > 0, "the rename changes nothing: {edit}");
 
     // The largest PHP file, paged through.
+    ide.mark("largest file");
     let (largest, size) = files
         .iter()
         .max_by_key(|(_, size)| *size)
@@ -357,6 +362,10 @@ fn corpus_project() {
     let ide_mb = rss_mb("self");
     let server = server_mb();
     let p95 = ide.percentile(0.95);
+    eprintln!(
+        "MEASURE corpus {name}: slowest frame of each step: {}",
+        ide.parts()
+    );
     eprintln!(
         "MEASURE corpus {name}: frames p50 {} p95 {} max {} ({} frames); memory IDE {ide_mb:.0} MB, server {server:.0} MB",
         ms(ide.percentile(0.5)),

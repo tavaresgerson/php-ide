@@ -33,12 +33,15 @@ use phpide_db::DriverKind;
 use crate::commands::Command;
 use crate::corpus::{open_with_phpantom, Kept};
 use crate::database::{PasswordChange, PendingRun};
-use crate::headless::{descendants, ms, rss_mb, status_field, Headless};
+use crate::headless::{descendants, heap_mb, ms, rss_mb, status_field, Headless};
 use crate::run_debug::DebugStatus;
 
 /// What is sampled after each cycle.
 #[derive(Debug, Clone, Copy)]
 struct Sample {
+    /// Megabytes allocated and not freed (exact).
+    heap: f64,
+    /// Resident megabytes (with what the allocator keeps for later).
     memory: f64,
     files: usize,
     threads: f64,
@@ -55,6 +58,7 @@ fn sample() -> Sample {
         libc::malloc_trim(0);
     }
     Sample {
+        heap: heap_mb(),
         memory: rss_mb("self"),
         files: std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count()),
         threads: status_field("self", "Threads:"),
@@ -147,6 +151,15 @@ fn active_is(ide: &Headless, path: &Path) -> bool {
     ide.app.ws.active_buffer().and_then(|b| b.path.as_deref()) == Some(path)
 }
 
+/// Whether step `name` runs (`PHPIDE_SESSION_SKIP` lists those that do not,
+/// to find which one a growth comes from).
+fn runs(name: &str) -> bool {
+    !std::env::var("PHPIDE_SESSION_SKIP")
+        .unwrap_or_default()
+        .split(',')
+        .any(|skip| skip.trim() == name)
+}
+
 /// One cycle of work in the project at `root`.
 fn cycle(ide: &mut Headless, root: &Path, n: usize) {
     let wait = Duration::from_secs(60);
@@ -168,111 +181,126 @@ fn cycle(ide: &mut Headless, root: &Path, n: usize) {
     ide.until("the save", wait, |app| {
         app.ws.active_buffer().is_some_and(|b| !b.dirty)
     });
-    let text = ide.app.ws.active_buffer().unwrap().document.text();
-    let at = text.rfind("$this->").unwrap() + "$this->".len();
-    ide.caret(text[..at].chars().count());
-    ide.command(Command::Complete);
-    ide.until("completion", wait, |app| {
-        app.completion.open && !app.completion.visible().is_empty()
-    });
-    ide.key(eframe::egui::Key::Escape);
-    ide.step();
-
-    // Run a script.
-    let script = root.join("run.php");
-    ide.app.open_file_tab(&script, false);
-    ide.until("the script", wait, |app| {
-        app.ws.active_buffer().and_then(|b| b.path.as_deref()) == Some(script.as_path())
-    });
-    let runs = ide.app.rd.manager.sessions().len();
-    ide.app.run_current_php();
-    ide.until("the run", wait, |app| {
-        app.rd.manager.sessions().len() > runs
-            && app
-                .rd
-                .manager
-                .sessions()
-                .last()
-                .is_some_and(|s| !s.state.is_live())
-    });
-
-    // Branches switched under the IDE.
-    let branch = format!("cycle-{n}");
-    git(root, &["checkout", "-q", "-b", &branch]);
-    std::fs::write(root.join("src/Other.php"), "<?php\n// other\n").unwrap();
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-q", "-m", "other"]);
-    git(root, &["checkout", "-q", "main"]);
-    git(root, &["branch", "-q", "-D", &branch]);
-    let settle = Instant::now();
-    while settle.elapsed() < Duration::from_secs(2) {
+    if runs("complete") {
+        let text = ide.app.ws.active_buffer().unwrap().document.text();
+        let at = text.rfind("$this->").unwrap() + "$this->".len();
+        ide.caret(text[..at].chars().count());
+        ide.command(Command::Complete);
+        ide.until("completion", wait, |app| {
+            app.completion.open && !app.completion.visible().is_empty()
+        });
+        ide.key(eframe::egui::Key::Escape);
         ide.step();
-        std::thread::sleep(Duration::from_millis(10));
     }
 
-    // A debug connection, from a browser's Xdebug.
-    ide.app.rd.port = free_port();
-    ide.app
-        .rd
-        .start_listening(root)
-        .expect("listening for Xdebug");
-    let port = ide.app.rd.port;
-    let peer = std::thread::spawn(move || xdebug_request(port));
-    while !peer.is_finished() {
+    if runs("run") {
+        // Run a script.
+        let script = root.join("run.php");
+        ide.app.open_file_tab(&script, false);
+        ide.until("the script", wait, |app| {
+            app.ws.active_buffer().and_then(|b| b.path.as_deref()) == Some(script.as_path())
+        });
+        let runs = ide.app.rd.manager.sessions().len();
+        ide.app.run_current_php();
+        ide.until("the run", wait, |app| {
+            app.rd.manager.sessions().len() > runs
+                && app
+                    .rd
+                    .manager
+                    .sessions()
+                    .last()
+                    .is_some_and(|s| !s.state.is_live())
+        });
+    }
+
+    if runs("git") {
+        // Branches switched under the IDE.
+        let branch = format!("cycle-{n}");
+        git(root, &["checkout", "-q", "-b", &branch]);
+        std::fs::write(root.join("src/Other.php"), "<?php\n// other\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "other"]);
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["branch", "-q", "-D", &branch]);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_secs(2) {
+            ide.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    if runs("debug") {
+        // A debug connection, from a browser's Xdebug.
+        ide.app.rd.port = free_port();
+        ide.app
+            .rd
+            .start_listening(root)
+            .expect("listening for Xdebug");
+        let port = ide.app.rd.port;
+        let peer = std::thread::spawn(move || xdebug_request(port));
+        while !peer.is_finished() {
+            ide.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peer.join().expect("the Xdebug request");
+        ide.until("the debug session to end", wait, |app| {
+            app.rd.status == DebugStatus::Listening
+        });
+        ide.app.rd.stop_listening();
+    }
+
+    if runs("terminal") {
+        // A terminal.
+        let ctx = ide.ctx.clone();
+        ide.app.terminal.open(&ctx, root);
+        ide.until("the shell", wait, |app| {
+            app.terminal
+                .sessions
+                .first()
+                .is_some_and(|s| !s.screen_text().trim().is_empty())
+        });
+        while !ide.app.terminal.sessions.is_empty() {
+            ide.app.terminal.close(0);
+        }
         ide.step();
-        std::thread::sleep(Duration::from_millis(5));
     }
-    peer.join().expect("the Xdebug request");
-    ide.until("the debug session to end", wait, |app| {
-        app.rd.status == DebugStatus::Listening
-    });
-    ide.app.rd.stop_listening();
 
-    // A terminal.
-    let ctx = ide.ctx.clone();
-    ide.app.terminal.open(&ctx, root);
-    ide.until("the shell", wait, |app| {
-        app.terminal
-            .sessions
-            .first()
-            .is_some_and(|s| !s.screen_text().trim().is_empty())
-    });
-    while !ide.app.terminal.sessions.is_empty() {
-        ide.app.terminal.close(0);
+    if runs("sql") {
+        // A SQL console on a SQLite file.
+        // The same data source every cycle (saved again, not added).
+        let mut source = DataSource::new("session", DriverKind::Sqlite);
+        source.id = "session".into();
+        source.database = "session.db".into();
+        let id = source.id.clone();
+        ide.app
+            .db
+            .save_source(source, PasswordChange::Keep)
+            .expect("the data source");
+        ide.app.db.open_console(&id, None);
+        ide.step();
+        let console = ide
+            .app
+            .ws
+            .active_buffer()
+            .and_then(|b| b.path.clone())
+            .expect("the console");
+        ide.app.db.run_sql(
+            &console,
+            PendingRun::new(vec!["SELECT 1 AS one".to_string()]),
+        );
+        ide.until("the query", wait, |app| {
+            app.db
+                .sql
+                .files
+                .get(&console)
+                .is_some_and(|f| !f.is_running() && !f.log.is_empty())
+        });
+        assert!(active_is(ide, &console) || ide.app.ws.buffers.len() > 1);
     }
-    ide.step();
-
-    // A SQL console on a SQLite file.
-    let mut source = DataSource::new("session", DriverKind::Sqlite);
-    source.database = "session.db".into();
-    let id = source.id.clone();
-    ide.app
-        .db
-        .save_source(source, PasswordChange::Keep)
-        .expect("the data source");
-    ide.app.db.open_console(&id, None);
-    ide.step();
-    let console = ide
-        .app
-        .ws
-        .active_buffer()
-        .and_then(|b| b.path.clone())
-        .expect("the console");
-    ide.app.db.run_sql(
-        &console,
-        PendingRun::new(vec!["SELECT 1 AS one".to_string()]),
-    );
-    ide.until("the query", wait, |app| {
-        app.db
-            .sql
-            .files
-            .get(&console)
-            .is_some_and(|f| !f.is_running() && !f.log.is_empty())
-    });
-    assert!(active_is(ide, &console) || ide.app.ws.buffers.len() > 1);
 
     // Back to the Home screen.
     ide.app.ws.buffers.iter_mut().for_each(|b| b.dirty = false);
+    let ctx = ide.ctx.clone();
     ide.app.close_project(&ctx);
     ide.step();
 }
@@ -337,10 +365,20 @@ fn long_session() {
             left.is_empty(),
             "cycle {n}: processes left after closing the project: {left:?}"
         );
+        // A second on the Home screen first: what it starts in the
+        // background is in the sample every time, not by chance.
+        let home = Instant::now();
+        while home.elapsed() < Duration::from_secs(1) {
+            ide.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let now = sample();
+        let widgets = ide.ctx.memory(|m| m.data.len());
         eprintln!(
-            "MEASURE session cycle {n} at {:.1} min: memory {:.0} MB, {} open files, {} threads, frames p95 {}",
+            "MEASURE session cycle {n} at {:.1} min: heap {:.2} MB ({widgets} widget states, {} runs), resident {:.0} MB, {} open files, {} threads, frames p95 {}",
             started.elapsed().as_secs_f64() / 60.0,
+            now.heap,
+            ide.app.rd.manager.sessions().len(),
             now.memory,
             now.files,
             now.threads,
@@ -371,14 +409,17 @@ fn long_session() {
     let warm: Vec<Sample> = samples[warm_from..warm_from + window].to_vec();
     let last: Vec<Sample> = samples[samples.len() - window..].to_vec();
     let of = |set: &[Sample], f: fn(&Sample) -> f64| floor(&mut set.iter().map(f).collect());
-    let memory = (of(&warm, |s| s.memory), of(&last, |s| s.memory));
+    let memory = (of(&warm, |s| s.heap), of(&last, |s| s.heap));
+    let resident = (of(&warm, |s| s.memory), of(&last, |s| s.memory));
     let files = (of(&warm, |s| s.files as f64), of(&last, |s| s.files as f64));
     let threads = (of(&warm, |s| s.threads), of(&last, |s| s.threads));
     eprintln!(
-        "MEASURE session: {n} cycles in {:.1} min; memory {:.0} → {:.0} MB, open files {} → {}, threads {} → {}, {} processes started and ended",
+        "MEASURE session: {n} cycles in {:.1} min; heap {:.1} → {:.1} MB, resident {:.0} → {:.0} MB, open files {} → {}, threads {} → {}, {} processes started and ended",
         started.elapsed().as_secs_f64() / 60.0,
         memory.0,
         memory.1,
+        resident.0,
+        resident.1,
         files.0,
         files.1,
         threads.0,
@@ -389,7 +430,7 @@ fn long_session() {
     assert!(errors.is_empty(), "errors in the IDE's log: {errors:#?}");
     assert!(
         memory.1 <= memory.0 * 1.10,
-        "memory grew from {:.0} to {:.0} MB",
+        "the heap grew from {:.1} to {:.1} MB",
         memory.0,
         memory.1
     );

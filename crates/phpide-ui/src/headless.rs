@@ -6,7 +6,9 @@
 //! is the layout and the tessellation the user waits for, as `eframe` runs
 //! it before handing the triangles to the GPU.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -21,6 +23,8 @@ pub(crate) struct Headless {
     events: Vec<egui::Event>,
     /// How long each frame took, since the last [`Headless::clear`].
     pub frames: Vec<Duration>,
+    /// Where each part of a run begins in `frames`: (name, index).
+    marks: Vec<(String, usize)>,
 }
 
 impl Headless {
@@ -43,6 +47,7 @@ impl Headless {
             time: 0.0,
             events: Vec::new(),
             frames: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -124,6 +129,25 @@ impl Headless {
 
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
+        self.marks.clear();
+    }
+
+    /// The frames from here on belong to the part `name` (see
+    /// [`Headless::parts`]).
+    pub(crate) fn mark(&mut self, name: &str) {
+        self.marks.push((name.to_string(), self.frames.len()));
+    }
+
+    /// Each part's frames: its name, count and slowest frame.
+    pub(crate) fn parts(&self) -> String {
+        let mut parts = Vec::new();
+        for (i, (name, start)) in self.marks.iter().enumerate() {
+            let end = self.marks.get(i + 1).map_or(self.frames.len(), |m| m.1);
+            let slice = &self.frames[*start..end.max(*start)];
+            let worst = slice.iter().max().copied().unwrap_or_default();
+            parts.push(format!("{name} {} ({} frames)", ms(worst), slice.len()));
+        }
+        parts.join(", ")
     }
 }
 
@@ -220,4 +244,52 @@ fn paging_cost_of_a_huge_array() {
         ms(p95)
     );
     assert!(p95 < Duration::from_micros(16_600), "p95 {}", ms(p95));
+}
+
+/// The test binary's allocator: the system's, counting the bytes in use,
+/// so the long session (32.5) sees exactly what the IDE holds — the
+/// resident memory also counts what the allocator keeps for later.
+pub(crate) struct Counting;
+
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+// SAFETY: every call goes to the system allocator with the same layout;
+// the counter is only a number.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new.is_null() {
+            LIVE.fetch_add(
+                new_size as isize - layout.size() as isize,
+                Ordering::Relaxed,
+            );
+        }
+        new
+    }
+}
+
+/// Megabytes allocated by Rust code and not freed yet.
+pub(crate) fn heap_mb() -> f64 {
+    LIVE.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)
 }

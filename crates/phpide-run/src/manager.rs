@@ -34,8 +34,10 @@ impl Default for RunManager {
 }
 
 impl RunManager {
+    /// A manager whose log keeps its last thousand lines (nothing reads
+    /// them in the IDE: it once kept every line of the session).
     pub fn new() -> Self {
-        RunManager::with_sink(Box::new(phpide_core::log::MemorySink::new()))
+        RunManager::with_sink(Box::new(phpide_core::log::MemorySink::bounded(1000)))
     }
 
     /// Manager com sink de log dedicado (a UI conecta o Logger da sessão).

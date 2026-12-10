@@ -538,9 +538,25 @@ impl RunDebugState {
         }
     }
 
-    /// Troca de projeto / fechamento da IDE: encerra tudo (NFR-001-04).
+    /// The project closes, or the IDE (NFR-001-04): its runs stop, and
+    /// the ones that ended leave the Run tool window — otherwise they stay
+    /// for the rest of the session, one more per run.
     pub fn shutdown(&mut self) {
         self.manager.stop_all();
+        self.manager.reclaim_finished(0);
+        let manager = &self.manager;
+        self.test_trees
+            .retain(|id, _| manager.session(*id).is_some());
+        self.test_parsers
+            .retain(|id, _| manager.session(*id).is_some());
+        self.test_seen
+            .retain(|id, _| manager.session(*id).is_some());
+        if self
+            .selected
+            .is_some_and(|id| self.manager.session(id).is_none())
+        {
+            self.selected = None;
+        }
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
         }

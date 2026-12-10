@@ -933,6 +933,8 @@ mod gate_modeler_io;
 #[cfg(test)]
 mod gate_modeler_sync;
 #[cfg(test)]
+mod gate_panics;
+#[cfg(test)]
 mod gate_parity;
 #[cfg(test)]
 mod gate_phpantom;
@@ -952,6 +954,10 @@ mod gate_status_bar;
 mod gate_ui_ed;
 #[cfg(test)]
 mod headless;
+/// The tests count the bytes in use (see `headless::Counting`).
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: headless::Counting = headless::Counting;
 #[cfg(test)]
 mod session;
 

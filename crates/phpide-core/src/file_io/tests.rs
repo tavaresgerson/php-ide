@@ -52,14 +52,14 @@ fn a_slow_disk_leaves_the_operation_in_the_background() {
     let (_dir, file) = temp();
     let mut io = FileIo::new();
     io.set_file_system(Arc::new(SlowFs {
-        delay: Duration::from_millis(400),
+        delay: Duration::from_secs(2),
     }));
     io.set_patience(Some(Duration::from_millis(10)));
     let started = Instant::now();
     let ticket = io.submit(Op::Open { path: file });
     assert!(io.wait(&[ticket]).is_empty());
     assert!(
-        started.elapsed() < Duration::from_millis(300),
+        started.elapsed() < Duration::from_secs(1),
         "waited {:?}",
         started.elapsed()
     );

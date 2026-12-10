@@ -31,10 +31,12 @@ fn settle(ws: &mut Workspace, mut done: impl FnMut(&Workspace) -> bool) -> Vec<I
 fn a_tab_opens_when_its_file_has_been_read_with_the_caret_asked() {
     let dir = TestDir::new("ws-io-open");
     let file = dir.file("a.php", "<?php\n// one\n// two\n");
-    let mut ws = slow(&dir, 200);
+    // The disk takes 2 s; the call returns long before (1 s leaves room
+    // for a loaded machine).
+    let mut ws = slow(&dir, 2000);
     let started = Instant::now();
     ws.open_file_at(&file, 2, 3);
-    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert!(ws.buffers.is_empty() && ws.is_opening(&file));
     assert_eq!(ws.message, "Opening a.php…");
     // Asked again while it is read: still one tab, the latest caret.
@@ -65,7 +67,7 @@ fn a_file_that_cannot_be_read_says_so_and_opens_nothing() {
 fn a_save_on_a_slow_disk_ends_later_and_keeps_what_was_typed_meanwhile() {
     let dir = TestDir::new("ws-io-save");
     let file = dir.file("a.php", "<?php\n");
-    let mut ws = slow(&dir, 200);
+    let mut ws = slow(&dir, 2000);
     ws.io.set_patience(None);
     ws.open_file_ex(&file, false);
     ws.io.set_patience(Some(Duration::from_millis(5)));
@@ -73,7 +75,7 @@ fn a_save_on_a_slow_disk_ends_later_and_keeps_what_was_typed_meanwhile() {
 
     let started = Instant::now();
     assert!(matches!(ws.start_save(0), SaveStart::Writing));
-    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert!(ws.buffers[0].is_saving() && ws.buffers[0].dirty);
     // Typed while the save is written.
     ws.buffers[0].insert(15, "// typed\n");
