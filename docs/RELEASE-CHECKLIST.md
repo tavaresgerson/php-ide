@@ -13,8 +13,9 @@ not a fixture. Write down anything odd as an issue, even if it is small.
 
 - [ ] The CI of the commit is green on `master` (lint, test, database,
       package, flatpak).
-- [ ] `phpide --version` prints the version you are about to tag plus the
-      commit (`1.2.3+gitN.gabcdef`).
+- [ ] `phpide --version` prints the last tag plus the commits since it and
+      the commit you are about to tag (`1.2.3+gitN.gabcdef`: `gabcdef` is
+      that commit). The tag itself sets the release's version.
 - [ ] No open issue labelled `data-loss` or `crash` that this release
       should fix.
 
