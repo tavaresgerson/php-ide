@@ -17,6 +17,10 @@
 //! - [`engine`]: máquina de estados da sessão com cleanup confiável de
 //!   sockets e processos (T-RUN-DBG-001-03/04).
 
+// No `.unwrap()` outside the tests (step 32.1): a failure is handled, or
+// an invariant says why it holds with `.expect("…")`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod breakpoint;
 pub mod engine;
 pub mod listener;

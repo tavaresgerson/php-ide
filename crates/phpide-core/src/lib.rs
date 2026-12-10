@@ -5,6 +5,10 @@
 //! - [`Buffer`]: um arquivo aberto = Document + caminho + dirty + pilhas undo/redo.
 //! - [`Workspace`]: raiz do projeto, conjunto de buffers abertos (abas) e índice da árvore.
 
+// No `.unwrap()` outside the tests (step 32.1): a failure is handled, or
+// an invariant says why it holds with `.expect("…")`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,7 @@ pub mod recovery;
 pub mod redact;
 pub mod revision;
 pub mod settings;
+pub mod sync;
 pub mod text;
 
 pub use error::{Component, ErrorKind, IdeError};

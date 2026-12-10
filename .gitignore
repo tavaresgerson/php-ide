@@ -6,3 +6,4 @@ third_party/node_modules/
 Claude outputs/
 third_party/phpantom/
 .flatpak-builder/
+__pycache__/

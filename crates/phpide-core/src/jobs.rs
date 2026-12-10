@@ -11,6 +11,7 @@
 //!   ou fechar a IDE (NFR-001).
 
 use crate::error::{Component, ErrorKind, IdeError};
+use crate::sync::Locked;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -151,7 +152,7 @@ impl<T> JobHandle<T> {
                     JobOutcome::Err(_) => JobState::Failed,
                     JobOutcome::Cancelled => JobState::Cancelled,
                 };
-                if let Some(h) = self.join.lock().unwrap().take() {
+                if let Some(h) = self.join.locked().take() {
                     let _ = h.join();
                 }
                 Some(outcome)
@@ -225,21 +226,20 @@ impl JobSystem {
     {
         let id = JobId(self.next.fetch_add(1, Ordering::SeqCst) + 1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let join_slot: JoinSlot = Arc::new(Mutex::new(None));
         {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.locked();
             entries.retain(|e| e.cancel.upgrade().is_some());
             entries.push(Entry {
                 cancel: Arc::downgrade(&cancel),
-                join: Arc::new(Mutex::new(None)),
+                join: join_slot.clone(),
             });
         }
-        let join_slot = {
-            let entries = self.entries.lock().unwrap();
-            entries.last().unwrap().join.clone()
-        };
         let ctx_cancel = cancel.clone();
         let (tx, rx) = channel();
-        let handle = thread::Builder::new()
+        // The system out of threads: the job fails instead of the IDE.
+        let refused = tx.clone();
+        let spawned = thread::Builder::new()
             .name(format!("{JOB_THREAD_PREFIX}{}", id.0))
             .spawn(move || {
                 let ctx = JobContext {
@@ -262,9 +262,19 @@ impl JobSystem {
                     }
                 };
                 let _ = tx.send(outcome);
-            })
-            .expect("job thread");
-        *join_slot.lock().unwrap() = Some(handle);
+            });
+        match spawned {
+            Ok(handle) => *join_slot.locked() = Some(handle),
+            Err(error) => {
+                let _ = refused.send(JobOutcome::Err(IdeError::new(
+                    Component::Core,
+                    "job",
+                    ErrorKind::SpawnFailed,
+                    format!("could not start a background task: {error}"),
+                    "close something that runs in the background and try again",
+                )));
+            }
+        }
         JobHandle {
             id,
             state: JobState::Running,
@@ -278,7 +288,7 @@ impl JobSystem {
     /// Chamado ao trocar de projeto (isolar trabalho do contexto anterior)
     /// e ao fechar a IDE.
     pub fn shutdown(&self, join_timeout: Duration) -> ShutdownReport {
-        let entries: Vec<Entry> = self.entries.lock().unwrap().drain(..).collect();
+        let entries: Vec<Entry> = self.entries.locked().drain(..).collect();
         let mut report = ShutdownReport {
             cancelled: entries.len(),
             ..Default::default()
@@ -290,7 +300,7 @@ impl JobSystem {
         }
         let deadline = Instant::now() + join_timeout;
         for e in entries {
-            let Some(join) = e.join.lock().unwrap().take() else {
+            let Some(join) = e.join.locked().take() else {
                 continue;
             };
             while !join.is_finished() {
@@ -314,7 +324,7 @@ impl JobSystem {
 impl Drop for JobSystem {
     /// Fechamento da IDE: cancela o que estiver vivo sem bloquear o drop.
     fn drop(&mut self) {
-        let entries: Vec<Entry> = self.entries.lock().unwrap().drain(..).collect();
+        let entries: Vec<Entry> = self.entries.locked().drain(..).collect();
         for e in entries {
             if let Some(cancel) = e.cancel.upgrade() {
                 cancel.store(true, Ordering::SeqCst);

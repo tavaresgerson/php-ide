@@ -1,0 +1,18 @@
+# .unwrap() and .expect( outside the tests, per crate (scripts/unwrap-ratchet.py).
+phpide-core 6
+phpide-db 24
+phpide-dbgp 0
+phpide-editor 4
+phpide-exec 0
+phpide-fuzz 2
+phpide-http 60
+phpide-icons 0
+phpide-lsp 0
+phpide-php 2
+phpide-run 1
+phpide-schema 79
+phpide-sql 2
+phpide-syntax 0
+phpide-term 2
+phpide-ui 75
+phpide-vcs 4

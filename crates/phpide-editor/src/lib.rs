@@ -6,6 +6,10 @@
 //! - the text itself, its change log and grouped undo live in
 //!   `phpide_core` (`Document`, `Buffer::edit`, `History`).
 
+// No `.unwrap()` outside the tests (step 32.1): a failure is handled, or
+// an invariant says why it holds with `.expect("…")`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod decorations;
 pub mod edit;
 pub mod linked;

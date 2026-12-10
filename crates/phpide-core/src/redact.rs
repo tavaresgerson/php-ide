@@ -73,7 +73,7 @@ pub fn redact_text(input: &str) -> String {
                 || value.eq_ignore_ascii_case("basic")
                 || value.eq_ignore_ascii_case("digest");
             if already || is_scheme {
-                c.get(0).unwrap().as_str().to_string()
+                c.get(0).map_or(String::new(), |m| m.as_str().to_string())
             } else {
                 // Preserva aspas de valores citados: 'x' → '***'.
                 let redacted = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"')
@@ -94,7 +94,7 @@ pub fn redact_text(input: &str) -> String {
             if c.get(3).is_some() {
                 format!("{}***", &c[3])
             } else {
-                format!("{}***", c.get(1).unwrap().as_str())
+                format!("{}***", c.get(1).map_or("", |m| m.as_str()))
             }
         })
         .into_owned();

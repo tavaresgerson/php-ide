@@ -24,6 +24,7 @@
 //! (`--filesystem=home`); the sandbox's `/tmp` is its own. Programs of the
 //! IDE itself (under `/app`) keep running in the sandbox.
 
+use crate::sync::Locked;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ pub fn on_host(cmd: Command) -> Command {
 fn host_has(program: &OsStr) -> bool {
     static FOUND: OnceLock<Mutex<HashSet<OsString>>> = OnceLock::new();
     let found = FOUND.get_or_init(|| Mutex::new(HashSet::new()));
-    if found.lock().unwrap().contains(program) {
+    if found.locked().contains(program) {
         return true;
     }
     let path = Path::new(program);
@@ -77,7 +78,7 @@ fn host_has(program: &OsStr) -> bool {
         which(&program.to_string_lossy()).is_some()
     };
     if has {
-        found.lock().unwrap().insert(program.to_os_string());
+        found.locked().insert(program.to_os_string());
     }
     has
 }

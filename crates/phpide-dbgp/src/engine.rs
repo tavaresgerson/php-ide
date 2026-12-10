@@ -192,7 +192,7 @@ impl DebugEngine {
         );
         let _ = self.commands.send(cmd);
         if interrupts {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = lock(&self.state);
             guard.interrupt = true;
             if let (Phase::Continuing, Some(stream)) = (guard.phase, guard.stream.as_ref()) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -277,7 +277,7 @@ fn engine_loop(
                     &state,
                 );
                 // Sessão encerrada: volta a aceitar com o socket liberado.
-                *state.lock().unwrap() = SessionState::default();
+                *lock(&state) = SessionState::default();
                 if matches!(exit, SessionExit::Shutdown) {
                     break 'accept;
                 }
@@ -309,7 +309,7 @@ fn run_session(
     // Socket registrado para interrupção de Detach/Stop — o shutdown externo
     // só é aplicado na fase Continuing (send()).
     if let Ok(raw) = session.raw_stream().try_clone() {
-        let mut guard = state.lock().unwrap();
+        let mut guard = lock(state);
         guard.stream = Some(raw);
         guard.phase = Phase::Stopped;
     }
@@ -320,7 +320,7 @@ fn run_session(
     // Sincroniza breakpoints antes do primeiro run (store compartilhado).
     let synced = {
         let mut target = Some(&mut *session);
-        store.lock().unwrap().sync(&mut target, mappings)
+        lock(store).sync(&mut target, mappings)
     };
     let _ = events.send(EngineEvent::Connected {
         init: init.clone(),
@@ -394,7 +394,7 @@ fn run_session(
             EngineCommand::UpdateBreakpoints => {
                 let synced = {
                     let mut target = Some(&mut *session);
-                    store.lock().unwrap().sync(&mut target, mappings)
+                    lock(store).sync(&mut target, mappings)
                 };
                 let _ = events.send(EngineEvent::BreakpointsSynced(synced));
             }
@@ -438,7 +438,7 @@ fn run_session(
                 match outcome {
                     Ok(crate::session::StepOutcome::Stopped(reason)) => {
                         if let StopReason::Location { file, line } = &reason {
-                            store.lock().unwrap().hit_at(file, *line);
+                            lock(store).hit_at(file, *line);
                         }
                         let frames = session.stack(&to_local).unwrap_or_default();
                         let variables = session.variables(0).unwrap_or_default();
@@ -505,7 +505,7 @@ fn drain_command(commands: &Receiver<EngineCommand>) -> Option<EngineCommand> {
 /// Marks the session as running; `true` when an interrupt is already
 /// waiting (the run must not start).
 fn begin_run(state: &Arc<Mutex<SessionState>>) -> bool {
-    let mut guard = state.lock().unwrap();
+    let mut guard = lock(state);
     guard.phase = Phase::Continuing;
     guard.interrupt
 }
@@ -517,7 +517,7 @@ fn end_run(
     state: &Arc<Mutex<SessionState>>,
     outcome: std::io::Result<crate::session::StepOutcome>,
 ) -> std::io::Result<crate::session::StepOutcome> {
-    let mut guard = state.lock().unwrap();
+    let mut guard = lock(state);
     guard.phase = Phase::Stopped;
     if guard.interrupt && !matches!(outcome, Ok(crate::session::StepOutcome::Ended)) {
         Ok(crate::session::StepOutcome::Disconnected)
@@ -550,4 +550,13 @@ fn take_interrupt(
     found
         .or(first_other)
         .ok_or(std::sync::mpsc::TryRecvError::Empty)
+}
+
+/// The guard, even when another thread panicked while holding the lock: a
+/// failed session must not take the debugger, or the IDE, down with it
+/// (step 32.1).
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -10,6 +10,7 @@ use crate::error::Component;
 use crate::jobs::JobId;
 use crate::redact::redact_text;
 use crate::revision::Revision;
+use crate::sync::Locked;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -136,17 +137,17 @@ impl MemorySink {
     }
 
     pub fn lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().clone()
+        self.lines.locked().clone()
     }
 
     pub fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lines.lock().unwrap())
+        std::mem::take(&mut *self.lines.locked())
     }
 }
 
 impl LogSink for MemorySink {
     fn write_line(&self, line: &str) {
-        self.lines.lock().unwrap().push(line.to_string());
+        self.lines.locked().push(line.to_string());
     }
 }
 

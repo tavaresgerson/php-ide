@@ -5,6 +5,10 @@
 //! `request()` devolve um `Receiver` que a UI consulta sem bloquear, mesmo
 //! padrão do Estágio 2 (busca, watcher).
 
+// No `.unwrap()` outside the tests (step 32.1): a failure is handled, or
+// an invariant says why it holds with `.expect("…")`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod edits;
 pub mod engine;
 pub mod fixture;
@@ -12,6 +16,7 @@ pub mod glob;
 pub mod snippet;
 pub mod sync;
 
+use phpide_core::sync::Locked;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -448,7 +453,7 @@ pub struct InitOptions {
 
 impl Shared {
     fn push_log(&self, line: String) {
-        let mut log = self.log.lock().unwrap();
+        let mut log = self.log.locked();
         if log.len() >= 200 {
             log.remove(0);
         }
@@ -580,7 +585,7 @@ impl LspClient {
                     }
                 }
                 // Unblock every request still waiting.
-                pending.lock().unwrap().clear();
+                pending.locked().clear();
             });
         }
 
@@ -612,7 +617,7 @@ impl LspClient {
     pub fn request(&self, method: &str, params: Value) -> mpsc::Receiver<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.locked().insert(id, tx);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let _ = self.writer_tx.send(msg.to_string());
         rx
@@ -748,7 +753,7 @@ impl LspClient {
     pub fn request_with_id(&self, method: &str, params: Value) -> (i64, mpsc::Receiver<Value>) {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.locked().insert(id, tx);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let _ = self.writer_tx.send(msg.to_string());
         (id, rx)
@@ -756,12 +761,11 @@ impl LspClient {
 
     /// Registra as capabilities do resultado do `initialize` (T-PHP-001-01).
     pub fn register_capabilities(&self, init_result: &Value) {
-        *self.shared.capabilities.lock().unwrap() =
-            ServerCapabilities::from_initialize(init_result);
+        *self.shared.capabilities.locked() = ServerCapabilities::from_initialize(init_result);
     }
 
     pub fn capabilities(&self) -> ServerCapabilities {
-        self.shared.capabilities.lock().unwrap().clone()
+        self.shared.capabilities.locked().clone()
     }
 
     pub fn document_symbol(&self, path: &Path) -> mpsc::Receiver<Value> {
@@ -772,7 +776,7 @@ impl LspClient {
     }
 
     pub fn status(&self) -> LspStatus {
-        self.shared.status.lock().unwrap().clone()
+        self.shared.status.locked().clone()
     }
 
     /// `initialized`, after the capabilities are registered. Its params are
@@ -1043,7 +1047,7 @@ fn register_capabilities(shared: &Shared, params: &Value) {
         let options = &registration["registerOptions"];
         match registration["method"].as_str().unwrap_or_default() {
             "workspace/didChangeWatchedFiles" => {
-                let mut watchers = shared.watchers.lock().unwrap();
+                let mut watchers = shared.watchers.locked();
                 for watcher in options["watchers"].as_array().into_iter().flatten() {
                     let glob = match &watcher["globPattern"] {
                         Value::String(glob) => glob.clone(),
@@ -1066,14 +1070,10 @@ fn register_capabilities(shared: &Shared, params: &Value) {
                 }
             }
             "textDocument/formatting" => {
-                shared.capabilities.lock().unwrap().formatting_provider = true;
+                shared.capabilities.locked().formatting_provider = true;
             }
             "textDocument/rangeFormatting" => {
-                shared
-                    .capabilities
-                    .lock()
-                    .unwrap()
-                    .range_formatting_provider = true;
+                shared.capabilities.locked().range_formatting_provider = true;
             }
             "textDocument/onTypeFormatting" => {
                 let triggers: Vec<String> = options["firstTriggerCharacter"]
@@ -1082,14 +1082,10 @@ fn register_capabilities(shared: &Shared, params: &Value) {
                     .into_iter()
                     .chain(strings(&options["moreTriggerCharacter"]))
                     .collect();
-                shared
-                    .capabilities
-                    .lock()
-                    .unwrap()
-                    .on_type_formatting_triggers = triggers;
+                shared.capabilities.locked().on_type_formatting_triggers = triggers;
             }
             "textDocument/diagnostic" => {
-                shared.capabilities.lock().unwrap().diagnostic_provider = true;
+                shared.capabilities.locked().diagnostic_provider = true;
             }
             _ => {}
         }
@@ -1108,8 +1104,7 @@ fn unregister_capabilities(shared: &Shared, params: &Value) {
         .collect();
     shared
         .watchers
-        .lock()
-        .unwrap()
+        .locked()
         .retain(|w| !ids.contains(&w.registration.as_str()));
 }
 
@@ -1236,37 +1231,37 @@ impl LspClient {
 
     /// The server log (stderr and `window/logMessage`), oldest first.
     pub fn log(&self) -> Vec<String> {
-        self.shared.log.lock().unwrap().clone()
+        self.shared.log.locked().clone()
     }
 
     /// Takes the edits the server asked to apply (`workspace/applyEdit`).
     pub fn take_apply_edits(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.shared.apply_edits.lock().unwrap())
+        std::mem::take(&mut *self.shared.apply_edits.locked())
     }
 
     /// Takes the `window/showMessage` notifications.
     pub fn take_messages(&self) -> Vec<(u8, String)> {
-        std::mem::take(&mut *self.shared.messages.lock().unwrap())
+        std::mem::take(&mut *self.shared.messages.locked())
     }
 
     /// Work the server is doing now (`$/progress`), oldest first.
     pub fn progress(&self) -> Vec<Progress> {
-        self.shared.progress.lock().unwrap().clone()
+        self.shared.progress.locked().clone()
     }
 
     /// Takes the titles of work that began since the last call.
     pub fn take_started(&self) -> Vec<String> {
-        std::mem::take(&mut *self.shared.started.lock().unwrap())
+        std::mem::take(&mut *self.shared.started.locked())
     }
 
     /// Takes the work that ended since the last call, `(title, message)`.
     pub fn take_finished(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut *self.shared.finished.lock().unwrap())
+        std::mem::take(&mut *self.shared.finished.locked())
     }
 
     /// Takes the `workspace/*/refresh` requests (method names).
     pub fn take_refreshes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.shared.refreshes.lock().unwrap())
+        std::mem::take(&mut *self.shared.refreshes.locked())
     }
 
     /// `workspace/didChangeConfiguration`.
@@ -1373,7 +1368,7 @@ impl LspClient {
     /// The settings `workspace/configuration` answers with, sent at once
     /// with `workspace/didChangeConfiguration`.
     pub fn set_settings(&self, settings: Value) {
-        *self.shared.settings.lock().unwrap() = settings.clone();
+        *self.shared.settings.locked() = settings.clone();
         self.did_change_configuration(settings);
     }
 
@@ -1386,7 +1381,7 @@ impl LspClient {
             json!({ "textDocument": { "uri": path_to_uri(path) } }),
         );
         let generation = {
-            let mut pulls = self.shared.pulls.lock().unwrap();
+            let mut pulls = self.shared.pulls.locked();
             let generation = pulls.entry(path.to_path_buf()).or_insert(0);
             *generation += 1;
             *generation
@@ -1401,11 +1396,11 @@ impl LspClient {
             if result["kind"].as_str() != Some("full") {
                 return;
             }
-            if shared.pulls.lock().unwrap().get(&path) != Some(&generation) {
+            if shared.pulls.locked().get(&path) != Some(&generation) {
                 return;
             }
             let items = parse_diagnostics(&result["items"]);
-            shared.diagnostics.lock().unwrap().insert(path, items);
+            shared.diagnostics.locked().insert(path, items);
         });
     }
 
@@ -1527,7 +1522,7 @@ impl LspClient {
     /// Reports the changes that match a watcher the server registered.
     /// Returns how many were sent.
     pub fn did_change_watched_files(&self, changes: &[(PathBuf, FileChange)]) -> usize {
-        let watchers = self.shared.watchers.lock().unwrap().clone();
+        let watchers = self.shared.watchers.locked().clone();
         if watchers.is_empty() {
             return 0;
         }
@@ -1557,7 +1552,7 @@ impl LspClient {
 
     /// Takes the web pages the server asked to open.
     pub fn take_open_urls(&self) -> Vec<String> {
-        std::mem::take(&mut *self.shared.open_urls.lock().unwrap())
+        std::mem::take(&mut *self.shared.open_urls.locked())
     }
 }
 
@@ -1582,7 +1577,7 @@ fn route_message(
     if let (Some(id), Some(method)) = (msg.get("id"), msg.get("method")) {
         let result = match method.as_str().unwrap_or("") {
             "workspace/configuration" => {
-                let settings = shared.settings.lock().unwrap();
+                let settings = shared.settings.locked();
                 let items: Vec<Value> = msg["params"]["items"]
                     .as_array()
                     .into_iter()
@@ -1604,7 +1599,7 @@ fn route_message(
             "eslint/confirmESLintExecution" => json!(4),
             "eslint/openDoc" => {
                 if let Some(url) = msg["params"]["url"].as_str() {
-                    shared.open_urls.lock().unwrap().push(url.to_string());
+                    shared.open_urls.locked().push(url.to_string());
                 }
                 json!({})
             }
@@ -1615,15 +1610,14 @@ fn route_message(
                     _ => "ESLint could not lint this file",
                 };
                 shared.push_log(format!("[message] {text}"));
-                shared.messages.lock().unwrap().push((2, text.to_string()));
+                shared.messages.locked().push((2, text.to_string()));
                 json!({})
             }
             "workspace/applyEdit" => {
                 // Applied by the UI on its next frame.
                 shared
                     .apply_edits
-                    .lock()
-                    .unwrap()
+                    .locked()
                     .push(msg["params"]["edit"].clone());
                 json!({ "applied": true })
             }
@@ -1631,7 +1625,7 @@ fn route_message(
             // A token for `$/progress`: nothing to set up.
             "window/workDoneProgress/create" => Value::Null,
             refresh if refresh.starts_with("workspace/") && refresh.ends_with("/refresh") => {
-                let mut list = shared.refreshes.lock().unwrap();
+                let mut list = shared.refreshes.locked();
                 if !list.iter().any(|m| m == refresh) {
                     list.push(refresh.to_string());
                 }
@@ -1646,7 +1640,7 @@ fn route_message(
 
     // Resposta a um request nosso.
     if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
-        let tx = pending.lock().unwrap().remove(&id);
+        let tx = pending.locked().remove(&id);
         if let Some(tx) = tx {
             let result = msg
                 .get("result")
@@ -1667,13 +1661,13 @@ fn route_message(
                 return;
             };
             let items = parse_diagnostics(&params["diagnostics"]);
-            shared.diagnostics.lock().unwrap().insert(path, items);
+            shared.diagnostics.locked().insert(path, items);
         }
         Some("window/showMessage") => {
             let kind = msg["params"]["type"].as_u64().unwrap_or(3) as u8;
             let text = msg["params"]["message"].as_str().unwrap_or("").to_string();
             shared.push_log(format!("[message] {text}"));
-            shared.messages.lock().unwrap().push((kind, text));
+            shared.messages.locked().push((kind, text));
         }
         Some("window/logMessage") => {
             let line = format!("[log] {}", msg["params"]["message"].as_str().unwrap_or(""));
@@ -1693,13 +1687,13 @@ fn progress_notification(shared: &Shared, params: &Value) {
     let value = &params["value"];
     let text = |key: &str| value[key].as_str().map(String::from);
     let percentage = value["percentage"].as_u64().map(|p| p.min(100) as u32);
-    let mut list = shared.progress.lock().unwrap();
+    let mut list = shared.progress.locked();
     match value["kind"].as_str() {
         Some("begin") => {
             list.retain(|p| p.token != token);
             let title = text("title").unwrap_or_default();
             shared.push_log(format!("[progress] {title}"));
-            shared.started.lock().unwrap().push(title.clone());
+            shared.started.locked().push(title.clone());
             list.push(Progress {
                 token,
                 title,
@@ -1722,7 +1716,7 @@ fn progress_notification(shared: &Shared, params: &Value) {
                 let done = list.remove(at);
                 let message = text("message").unwrap_or_default();
                 shared.push_log(format!("[progress] {} done {message}", done.title));
-                shared.finished.lock().unwrap().push((done.title, message));
+                shared.finished.locked().push((done.title, message));
             }
         }
         _ => {}

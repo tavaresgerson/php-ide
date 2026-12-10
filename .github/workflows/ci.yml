@@ -28,6 +28,10 @@ jobs:
       # manifest's version: no hand-edited or mixed-version file.
       - name: Icons match the Tabler version in the manifest
         run: bash scripts/update-icons.sh --check
+      # No new .unwrap()/.expect( outside the tests, crate by crate; the
+      # baseline only goes down (step 32.1).
+      - name: Unwrap ratchet
+        run: python3 scripts/unwrap-ratchet.py --check
 
   test:
     runs-on: ubuntu-24.04
