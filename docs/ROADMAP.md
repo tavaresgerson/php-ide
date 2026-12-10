@@ -1021,7 +1021,8 @@ production code, no outside users yet.
     channel (2026-12-10): every problem, security ones included, goes to a
     GitHub issue; the modeler carries no Beta badge. `v0.30.0`
     (2026-12-10) ships the first fixes of the stabilization (Phase 31 and
-    the status bar); left: 29.5, the `v1.0.0` tag, after the checklist.
+    the status bar), `v0.31.0` (2026-12-10) the robustness work of Phase
+    32; left: 29.5, the `v1.0.0` tag, after the checklist.
 - [ ] **Phase 30 — Feedback and daily use (S, then ongoing):**
       Help › Report a Problem… (version, distribution, install type, PHP
       language server, last crash report and log lines, shown and editable,

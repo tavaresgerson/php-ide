@@ -2,7 +2,15 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
-## [Unreleased]
+## [0.31.0] — sturdier under load (2026-12-10)
+
+The second release of the stabilization. Files are opened and saved off
+the window's thread, so a slow disk no longer holds it; work that fails in
+the background says so instead of leaving something waiting for ever; and
+the CI now runs the IDE on real projects (Laravel, Symfony, WordPress and
+Magento every night), works in it for two hours every week and feeds it
+generated input every night — which found most of the fixes below. 1.0
+still follows once the release checklist on a real project passes.
 
 ### Changed
 
