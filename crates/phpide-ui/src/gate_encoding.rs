@@ -80,13 +80,9 @@ fn gate_a_latin1_file_opens_saves_and_converts_from_the_status_bar() {
         b"<?php\necho 'Ol\xe1';\necho 'a\xe7\xe3o';\n"
     );
 
-    // Converted to UTF-8 from the status bar (once the error toast, which
-    // covers it, is dismissed), the next save writes it.
+    // Converted to UTF-8 from the status bar, with the error toast still
+    // open above it (P-23), the next save writes it.
     settle(&mut h, "Dismiss");
-    h.get_by_label("Dismiss").click();
-    step_until(&mut h, "the toast to go", |h| {
-        h.query_by_label("Dismiss").is_none()
-    });
     pick(&mut h, "windows-1252", "Convert to Encoding", "UTF-8");
     let message = h.state().ws.message.clone();
     let encoding = h.state().ws.active_buffer().unwrap().encoding;

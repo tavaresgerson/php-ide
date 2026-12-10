@@ -44,6 +44,21 @@ section of `docs/ROADMAP.md`).
 - Saving keeps what the file was: an executable such as `artisan` stays
   executable, its owner stays, a symbolic link stays a link (its target
   gets the text), and a file with hard links keeps them.
+- The debug item of the status bar listens for Xdebug without a debug run,
+  as its tooltip said (a click changed nothing): a page opened with the
+  Xdebug browser extension, or a `php` started in a terminal, connects and
+  stops at the breakpoints, one request after another, until it is
+  stopped. Any IDE key is accepted; a taken port is said plainly. The
+  Services tool window starts and stops the listener too, and a debug run
+  started meanwhile uses it.
+- A status bar menu no longer closes by itself, and a click on an item is
+  no longer lost, when another item appears or goes before it
+  ("Indexing…", progress of save actions, the Git branch).
+- Notifications appear in the editor's bottom-right corner: they no longer
+  cover the status bar, the tool window bar or an open tool window (an
+  error stayed over the very item its message asked to use).
+- The Inspections item of the status bar shows the active file's errors
+  and warnings again (it never appeared), and opens Problems on the file.
 
 ## [0.29.0] — the Modeler meets the database (2026-12-09)
 

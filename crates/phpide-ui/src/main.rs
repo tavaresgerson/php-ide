@@ -419,7 +419,6 @@ struct PhpIdeApp {
     pub scheme_open: bool,
     pub goto_line_open: bool,
     goto_line_input: String,
-    pub debug_listen: bool,
     git: services::git::GitService,
     files: services::files::ProjectFiles,
     rss_cache: Option<(Instant, u64)>,
@@ -474,8 +473,6 @@ struct PhpIdeApp {
     blame_revision: Option<(PathBuf, u64)>,
     /// Cache de markers Git para a scrollbar (UI-ED-006-01).
     git_markers: Option<GitMarkerCache>,
-    /// Resumo de inspeções do arquivo ativo (widget UI-ED-006-03).
-    inspections: lens::InspectionsSummary,
     /// Language Servers de frontend (FE-001/FE-002): TS, HTML, CSS.
     fe: fe_servers::FeServers,
     /// Undo coeso de refatorações/auto-import (PHP-021-01/PHP-003-05).
@@ -644,7 +641,6 @@ impl PhpIdeApp {
         {
             self.ws.message.clear();
         }
-        self.debug_listen = self.rd.is_listening();
         self.debug_keys(ctx);
         self.ctrl_wheel_zoom(ctx);
 
@@ -832,6 +828,9 @@ impl PhpIdeApp {
                 tool_panels::show(self, ui, tw);
             }
         }
+        // Toasts go in the editor's corner: never over the status bar, the
+        // tool window bars or an open tool window (P-23).
+        self.toasts.keep_inside(ui.available_rect_before_wrap());
         self.editor(ui);
         self.dirty_close_modal(ctx);
         self.fe_install_dialog(ctx);
@@ -905,6 +904,8 @@ mod gate_run;
 mod gate_save;
 #[cfg(test)]
 mod gate_sql_console;
+#[cfg(test)]
+mod gate_status_bar;
 #[cfg(test)]
 mod gate_ui_ed;
 

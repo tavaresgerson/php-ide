@@ -13,6 +13,23 @@ use phpide_icons::IconId;
 
 mod encoding;
 
+/// Draws a status bar item under an id of its own. Items appear and
+/// disappear before others ("Indexing…", progress of save actions, the Git
+/// branch), which would shift the automatic ids of the items after them:
+/// a click in that frame would be lost, and an open menu would close (P-22).
+fn item<R>(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let id = egui::Id::new(("status-bar-item", name));
+    ui.scope_builder(egui::UiBuilder::new().id(id), add).inner
+}
+
+/// The menu of a status bar item, under an id of its own too (see [`item`]).
+fn item_menu<'a>(
+    response: &'a egui::Response,
+    name: impl std::hash::Hash + std::fmt::Debug,
+) -> egui::Popup<'a> {
+    egui::Popup::menu(response).id(egui::Id::new(("status-bar-menu", name)))
+}
+
 const PHP_LEVELS: [&str; 8] = ["5.3", "7.0", "7.4", "8.0", "8.1", "8.2", "8.3", "8.4"];
 const INDENTS: [&str; 4] = ["2 spaces", "4 spaces", "8 spaces", "Tab"];
 
@@ -23,8 +40,10 @@ pub fn status_bar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if app.files.indexing() {
-                crate::design::components::Spinner::show(ui, 14.0);
-                StatusItem::new("Indexing…").show(ui);
+                item(ui, "indexing", |ui| {
+                    crate::design::components::Spinner::show(ui, 14.0);
+                    StatusItem::new("Indexing…").show(ui);
+                });
             }
             let msg = app.ws.message.clone();
             let message = if msg.is_empty() {
@@ -41,52 +60,63 @@ pub fn status_bar(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             } else {
                 tone.icon()
             };
-            if StatusItem::new(message)
-                .icon(icon)
-                .max_width((ui.available_width() * 0.45).max(120.0))
-                .tone(tone)
-                .tooltip("Event Log — Notifications")
-                .show(ui)
-                .clicked()
-            {
-                app.tw.toggle(ToolWindow::Notifications);
-            }
-            // Widget de inspeções do arquivo ativo (UI-ED-006-03): abre o
-            // Problems no escopo do arquivo.
-            let insp = app.inspections.label();
-            if !insp.is_empty()
-                && StatusItem::new(insp)
-                    .icon(IconId::Problems)
-                    .tooltip("Inspections — open Problems for this file")
+            let max_width = (ui.available_width() * 0.45).max(120.0);
+            let clicked = item(ui, "message", |ui| {
+                StatusItem::new(message)
+                    .icon(icon)
+                    .max_width(max_width)
+                    .tone(tone)
+                    .tooltip("Event Log — Notifications")
                     .show(ui)
                     .clicked()
+            });
+            if clicked {
+                app.tw.toggle(ToolWindow::Notifications);
+            }
+            // The active file's problems by severity (UI-ED-006-03); a
+            // click opens Problems on this file.
+            let active = app.ws.active_buffer().and_then(|b| b.path.clone());
+            let insp = crate::lens::InspectionsSummary::of(
+                app.ws
+                    .current_diagnostics()
+                    .filter(|d| active.as_deref() == Some(d.path.as_path())),
+            )
+            .label();
+            if !insp.is_empty()
+                && item(ui, "inspections", |ui| {
+                    StatusItem::new(insp)
+                        .icon(IconId::Problems)
+                        .tooltip("Inspections — open Problems for this file")
+                        .show(ui)
+                        .clicked()
+                })
             {
                 app.problems_scope = 1;
                 app.tw.toggle(ToolWindow::Problems);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                memory_widget(app, ui);
+                item(ui, "memory", |ui| memory_widget(app, ui));
                 let frontend = app
                     .ws
                     .active_buffer()
                     .and_then(|b| b.path.clone())
                     .filter(|p| crate::fe_servers::is_frontend_file(p));
-                match frontend {
+                item(ui, "language-server", |ui| match frontend {
                     Some(path) => frontend_server_widget(app, ui, &path),
                     None => language_server_widget(app, ui),
-                }
-                save_actions_widget(app, ui);
-                imports_widget(app, ui);
-                fe_install_widget(app, ui);
-                debug_listen_widget(app, ui);
-                readonly_widget(app, ui);
-                branch_widget(app, ui);
-                indent_widget(app, ui);
-                encoding_widget(app, ui);
-                line_ending_widget(app, ui);
-                caret_widget(app, ui);
-                file_type_widget(app, ui);
-                php_level_widget(app, ui);
+                });
+                item(ui, "save-actions", |ui| save_actions_widget(app, ui));
+                item(ui, "imports", |ui| imports_widget(app, ui));
+                item(ui, "fe-install", |ui| fe_install_widget(app, ui));
+                item(ui, "debug-listen", |ui| debug_listen_widget(app, ui));
+                item(ui, "readonly", |ui| readonly_widget(app, ui));
+                item(ui, "branch", |ui| branch_widget(app, ui));
+                item(ui, "indent", |ui| indent_widget(app, ui));
+                item(ui, "encoding", |ui| encoding_widget(app, ui));
+                item(ui, "line-ending", |ui| line_ending_widget(app, ui));
+                item(ui, "caret", |ui| caret_widget(app, ui));
+                item(ui, "file-type", |ui| file_type_widget(app, ui));
+                item(ui, "php-level", |ui| php_level_widget(app, ui));
             });
         });
         if navigation_bottom {
@@ -155,7 +185,7 @@ fn navigation_bar_contents(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
                     }))
                     .frame(false),
                 );
-                egui::Popup::menu(&response).show(|ui| {
+                item_menu(&response, ("navigation", &dir)).show(|ui| {
                     folder_menu(app, ui, &parent, &dir);
                 });
             }
@@ -191,7 +221,7 @@ fn file_type_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let response = StatusItem::new(current.clone())
         .tooltip("File type: highlighting and language support")
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "file-type").show(|ui| {
         ui.set_min_width(180.0);
         ui.label(egui::RichText::new("File type of this file").weak().small());
         if menu_radio_item(ui, "Auto-detect", !overridden, true).clicked() {
@@ -278,7 +308,7 @@ fn php_level_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let response = StatusItem::new(format!("PHP {current}"))
         .tooltip("PHP Language Level")
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "php-level").show(|ui| {
         ui.set_min_width(120.0);
         for level in PHP_LEVELS {
             if menu_radio_item(ui, &format!("PHP {level}"), level == current, true).clicked() {
@@ -324,7 +354,7 @@ fn line_ending_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let response = StatusItem::new(current.label())
         .tooltip("Line Separator")
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "line-ending").show(|ui| {
         ui.set_min_width(220.0);
         for (ending, label) in [
             (LineEnding::Lf, "LF - Unix and macOS (\\n)"),
@@ -350,7 +380,7 @@ fn indent_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     let response = StatusItem::new(current.clone())
         .tooltip("Indent style")
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "indent").show(|ui| {
         ui.set_min_width(160.0);
         for option in INDENTS {
             if menu_radio_item(ui, option, option == current, true).clicked() {
@@ -400,25 +430,41 @@ fn readonly_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Listening for Xdebug without a debug run (P-17): on while the IDE takes
+/// connections from a browser or a `php` started elsewhere.
 fn debug_listen_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
-    let on = app.debug_listen;
+    let port = app.rd.debug_port();
+    let listening = app.rd.listen_mode;
+    let in_run = !listening && app.rd.status.is_active();
+    let tooltip = if listening {
+        format!("Listening for PHP debug connections on port {port} — click to stop")
+    } else if in_run {
+        format!("A debug run is listening for Xdebug on port {port}")
+    } else {
+        format!("Start listening for PHP debug connections (port {port})")
+    };
     let item = StatusItem::new("")
         .icon(IconId::Debug)
-        .tone(if on { Tone::Success } else { Tone::Neutral })
-        .tooltip(if on {
-            "Listening for PHP debug connections — click to stop"
+        .tone(if listening || in_run {
+            Tone::Success
         } else {
-            "Listen for PHP debug connections"
-        });
-    if item.show(ui).clicked() {
-        app.debug_listen = !on;
-        app.ws.message = if app.debug_listen {
-            "listening for Xdebug connections"
-        } else {
-            "stopped listening for Xdebug connections"
-        }
-        .to_string();
+            Tone::Neutral
+        })
+        .tooltip(tooltip);
+    if !item.show(ui).clicked() {
+        return;
     }
+    app.ws.message = if listening {
+        app.rd.stop_listening();
+        "Stopped listening for PHP debug connections".to_string()
+    } else if in_run {
+        "The debug run uses the listener: stop it in the Debug tool window".to_string()
+    } else {
+        match app.rd.start_listening(&app.ws.root) {
+            Ok(()) => format!("Listening for PHP debug connections on port {port}"),
+            Err(error) => format!("could not listen for PHP debug connections: {error}"),
+        }
+    };
 }
 
 /// The frontend servers of the active file (its language server and
@@ -511,7 +557,7 @@ fn frontend_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui, path: &std::pa
         .tone(tone)
         .tooltip(format!("Language servers (Beta) — {}", lines.join("; ")))
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "frontend-servers").show(|ui| {
         ui.set_min_width(260.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Frontend language servers").strong());
@@ -589,7 +635,7 @@ fn save_actions_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .show(ui);
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "save-actions").show(|ui| {
         if menu_item(ui, Some(IconId::Close), "Cancel (save as is)", "", true).clicked() {
             app.cancel_save_actions();
             ui.close();
@@ -617,7 +663,7 @@ fn imports_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
             .show(ui);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
-        egui::Popup::menu(&response).show(|ui| {
+        item_menu(&response, "imports-progress").show(|ui| {
             if menu_item(
                 ui,
                 Some(IconId::Close),
@@ -641,7 +687,7 @@ fn imports_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .tone(Tone::Info)
         .tooltip(pending.question())
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "imports-pending").show(|ui| {
         if menu_item(ui, Some(IconId::Success), "Update Imports", "", true).clicked() {
             app.answer_moved_outside(true);
             ui.close();
@@ -678,7 +724,7 @@ fn fe_install_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .show(ui);
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(200));
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "fe-install").show(|ui| {
         if menu_item(ui, Some(IconId::Close), "Cancel Install", "", true).clicked() {
             app.cancel_fe_install();
             ui.close();
@@ -749,7 +795,7 @@ fn language_server_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .tone(tone)
         .tooltip(format!("Language server — {tip}"))
         .show(ui);
-    egui::Popup::menu(&response).show(|ui| {
+    item_menu(&response, "language-server").show(|ui| {
         ui.set_min_width(240.0);
         ui.label(egui::RichText::new(tip).weak().small());
         menu_separator(ui);

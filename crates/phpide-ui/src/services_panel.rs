@@ -27,6 +27,8 @@ pub(crate) enum ServiceAction {
     RerunRun(phpide_run::SessionId),
     ShowRun(phpide_run::SessionId),
     StopDebug,
+    StartListening,
+    StopListening,
     StopCommand,
     Disconnect(String),
     ShowDatabase,
@@ -192,21 +194,26 @@ pub(crate) fn groups(app: &PhpIdeApp) -> Vec<(&'static str, Vec<ServiceRow>)> {
     groups.push(("Run", runs));
 
     // Debugging.
-    // The listener starts with a debug run (Shift+F9) and ends with it.
+    // The listener runs with a debug run (Shift+F9), or on its own while
+    // listening for connections (the status bar's debug item, P-17).
     let listening = app.rd.is_listening();
     let mut debug = vec![ServiceRow {
         name: "Xdebug listener".to_string(),
         state: if listening {
             format!("listening on port {}", app.rd.debug_port())
         } else {
-            "stopped (starts with a debug run)".to_string()
+            "stopped".to_string()
         },
         health: if listening {
             Health::Running
         } else {
             Health::Stopped
         },
-        actions: if listening && app.rd.status == crate::run_debug::DebugStatus::Listening {
+        actions: if app.rd.listen_mode {
+            vec![("Stop", ServiceAction::StopListening)]
+        } else if !listening {
+            vec![("Start", ServiceAction::StartListening)]
+        } else if app.rd.status == crate::run_debug::DebugStatus::Listening {
             vec![("Stop", ServiceAction::StopDebug)]
         } else {
             Vec::new()
@@ -387,6 +394,12 @@ pub(crate) fn run(app: &mut PhpIdeApp, action: ServiceAction) {
             app.tw.set_visible(ToolWindow::Run, true);
         }
         ServiceAction::StopDebug => app.rd.stop(),
+        ServiceAction::StartListening => {
+            if let Err(error) = app.rd.start_listening(&app.ws.root) {
+                app.ws.message = format!("could not listen for PHP debug connections: {error}");
+            }
+        }
+        ServiceAction::StopListening => app.rd.stop_listening(),
         ServiceAction::StopCommand => app.exec.stop(),
         ServiceAction::Disconnect(id) => app.db.disconnect(&id),
         ServiceAction::ShowDatabase => app.tw.set_visible(ToolWindow::Database, true),
@@ -426,11 +439,27 @@ mod tests {
         );
         // No run, no data source: empty groups, said so.
         assert!(groups[1].1.is_empty() && groups[3].1.is_empty());
-        // The listener only runs with a debug session: nothing to stop.
+        // The listener can start on its own (P-17), and then stop.
         let listener = &groups[2].1[0];
         assert!(listener.state.starts_with("stopped"));
-        assert!(listener.actions.is_empty());
+        assert_eq!(listener.actions, [("Start", ServiceAction::StartListening)]);
         assert!(groups[4].1[0].name == "File watcher");
+        app.rd.port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        run(&mut app, ServiceAction::StartListening);
+        let groups = super::groups(&app);
+        let listener = &groups[2].1[0];
+        assert!(
+            listener.state.starts_with("listening on port"),
+            "{}",
+            listener.state
+        );
+        assert_eq!(listener.actions, [("Stop", ServiceAction::StopListening)]);
+        run(&mut app, ServiceAction::StopListening);
+        assert!(!app.rd.is_listening());
 
         run(&mut app, ServiceAction::ShowLog(None));
         assert!(app.intel.log_open && app.intel.log_server.is_none());

@@ -27,10 +27,7 @@ pub(super) fn encoding_widget(app: &mut PhpIdeApp, ui: &mut egui::Ui) {
         .tooltip("File Encoding")
         .show(ui);
     let mut pick = None;
-    // A fixed id: items to the right come and go (save actions' progress),
-    // which shifts this item's automatic id and would close the menu.
-    let menu = egui::Popup::menu(&response).id(egui::Id::new("status-bar-encoding"));
-    menu.show(|ui| {
+    super::item_menu(&response, "encoding").show(|ui| {
         ui.set_min_width(200.0);
         menu_submenu(ui, None, "Reopen with Encoding", on_disk, |ui| {
             choices(ui, current, &mut pick, Pick::Reopen);

@@ -30,6 +30,21 @@ pub struct InspectionsSummary {
 }
 
 impl InspectionsSummary {
+    /// Counts `diagnostics` by severity.
+    pub fn of<'a>(diagnostics: impl IntoIterator<Item = &'a phpide_core::Diagnostic>) -> Self {
+        use phpide_core::Severity;
+        let mut summary = InspectionsSummary::default();
+        for diagnostic in diagnostics {
+            match diagnostic.severity {
+                Severity::Error => summary.errors += 1,
+                Severity::Warning => summary.warnings += 1,
+                Severity::Information => summary.infos += 1,
+                Severity::Hint => summary.hints += 1,
+            }
+        }
+        summary
+    }
+
     #[allow(dead_code)]
     pub fn total(&self) -> usize {
         self.errors + self.warnings + self.infos + self.hints

@@ -114,7 +114,12 @@ pub struct RunDebugState {
     /// its own here; changing the environment would move the debugger of
     /// every app running in the same process.
     pub port: u16,
+    /// Listening for Xdebug without a debug run (the status bar's debug
+    /// item, see [`listen`]): the listener stays up between connections.
+    pub listen_mode: bool,
 }
+
+mod listen;
 
 impl Default for RunDebugState {
     fn default() -> Self {
@@ -151,6 +156,7 @@ impl Default for RunDebugState {
             new_watch: String::new(),
             test_seen: HashMap::new(),
             port: Self::configured_port(),
+            listen_mode: false,
         }
     }
 }
@@ -239,7 +245,10 @@ impl RunDebugState {
         ctx: &BuildContext,
         config: RunConfig,
     ) -> Result<(), String> {
-        if self.status.is_active() {
+        // A listener already waiting (listen mode) takes this run's
+        // connection too.
+        let waiting = self.listen_mode && self.status == DebugStatus::Listening;
+        if self.status.is_active() && !waiting {
             return Err("a debug session is already active".to_string());
         }
         let port = self.port;
@@ -265,17 +274,19 @@ impl RunDebugState {
             };
             self.bp_store.lock().unwrap().add_line(file, 1);
         }
-        let engine = DebugEngine::start(
-            ListenerConfig {
-                port,
-                ide_key: Some(DEFAULT_IDE_KEY.to_string()),
-                ..Default::default()
-            },
-            PathMappings::new(root.to_path_buf()),
-            self.bp_store.clone(),
-        )
-        .map_err(|e| format!("could not listen for Xdebug connections: {e}"))?;
-        self.engine = Some(engine);
+        if !waiting {
+            let engine = DebugEngine::start(
+                ListenerConfig {
+                    port,
+                    ide_key: Some(DEFAULT_IDE_KEY.to_string()),
+                    ..Default::default()
+                },
+                PathMappings::new(root.to_path_buf()),
+                self.bp_store.clone(),
+            )
+            .map_err(|e| format!("could not listen for Xdebug connections: {e}"))?;
+            self.engine = Some(engine);
+        }
         self.status = DebugStatus::Listening;
         let id = self.manager.start(config, built.spec, built.plan);
         self.debug_session = Some(id);
@@ -411,7 +422,6 @@ impl RunDebugState {
                     self.frames.clear();
                 }
                 EngineEvent::Ended(end) => {
-                    self.status = DebugStatus::Idle;
                     let _ = end;
                     if let Some(id) = self.debug_session.take() {
                         self.manager.stop(id);
@@ -419,8 +429,14 @@ impl RunDebugState {
                     self.frames.clear();
                     self.variables.clear();
                     self.watch_values.clear();
-                    if let Some(engine) = self.engine.take() {
-                        drop(engine);
+                    if self.listen_mode {
+                        // Waits for the next connection (a page reload).
+                        self.status = DebugStatus::Listening;
+                    } else {
+                        self.status = DebugStatus::Idle;
+                        if let Some(engine) = self.engine.take() {
+                            drop(engine);
+                        }
                     }
                 }
                 EngineEvent::Error(message) => {
@@ -514,6 +530,7 @@ impl RunDebugState {
             engine.shutdown();
         }
         self.status = DebugStatus::Idle;
+        self.listen_mode = false;
     }
 
     pub fn is_listening(&self) -> bool {

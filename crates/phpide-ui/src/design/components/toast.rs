@@ -67,12 +67,25 @@ impl Toast {
     }
 }
 
+/// Space under the toasts while there is no area to keep them in.
+const DEFAULT_BOTTOM: f32 = 40.0;
+
 #[derive(Debug, Default)]
 pub struct Toasts {
     items: Vec<Toast>,
+    /// The area the toasts stay in (see [`Toasts::keep_inside`]).
+    area: Option<egui::Rect>,
 }
 
 impl Toasts {
+    /// Keeps the toasts in the bottom-right corner of `area` — the editor's
+    /// — so they never cover the status bar, the tool window bars or an
+    /// open tool window: an error toast stays until closed, and it must not
+    /// hide the item its message asks to use (P-23).
+    pub fn keep_inside(&mut self, area: egui::Rect) {
+        self.area = Some(area);
+    }
+
     pub fn push(&mut self, mut toast: Toast) {
         toast.created = f64::NAN;
         self.items.push(toast);
@@ -116,8 +129,13 @@ impl Toasts {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         let mut used = None;
+        let corner = match self.area {
+            Some(area) => area.right_bottom() - egui::vec2(space::S6, space::S4),
+            None => ctx.content_rect().right_bottom() - egui::vec2(space::S6, DEFAULT_BOTTOM),
+        };
         egui::Area::new(egui::Id::new("phpide-toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-space::S6, -40.0))
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(corner)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = space::S4;
