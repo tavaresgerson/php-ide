@@ -758,7 +758,7 @@ impl Workspace {
         self.open_file_ex(path, true);
     }
 
-    /// [`open_file`] com controle de preview (aberturas internas de navegação,
+    /// [`Self::open_file`] com controle de preview (aberturas internas de navegação,
     /// ex.: F2/F12, também viram preview; edições promovem a aba a permanente).
     ///
     /// The file is read by [`Workspace::io`]: on a slow disk the tab

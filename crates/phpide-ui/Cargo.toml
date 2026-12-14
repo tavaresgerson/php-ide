@@ -56,3 +56,6 @@ png = "0.18"
 [[bench]]
 name = "search_large"
 harness = false
+
+[lints]
+workspace = true

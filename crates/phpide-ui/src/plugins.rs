@@ -14,7 +14,7 @@
 //!
 //! Pastas varridas: `<projeto>/.phpide/plugins/*/plugin.json` e
 //! `~/.config/phpide/plugins/*/plugin.json`. Comandos aparecem na palette
-//! (Ctrl+P) como "Plugin <nome>: <label>" e rodam no painel Execução.
+//! (Ctrl+P) como `"Plugin <nome>: <label>"` e rodam no painel Execução.
 //! Plugins WASM (estilo Lapce) ficam para o futuro — scripts cobrem a maior
 //! parte das automações de projeto.
 
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct PluginCommand {
-    /// Identificador único: "plugin:<nome>:<cmd>".
+    /// Identificador único: `"plugin:<nome>:<cmd>"`.
     pub id: String,
     pub label: String,
     pub command: String,

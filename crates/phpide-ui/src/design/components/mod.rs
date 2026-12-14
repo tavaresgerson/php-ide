@@ -1,5 +1,5 @@
 //! Components of the design system. Every component reads colors and sizes
-//! from the active [`Theme`](crate::design::Theme); none takes a color
+//! from the active [`Theme`]; none takes a color
 //! literal. Builders accept `force(State)` so the gallery can show every
 //! interaction state side by side.
 

@@ -25,3 +25,6 @@ unicode-width = "0.1"
 [[bench]]
 name = "editor_pipeline"
 harness = false
+
+[lints]
+workspace = true

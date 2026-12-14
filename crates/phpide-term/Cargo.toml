@@ -9,3 +9,6 @@ description = "Integrated terminal: a pseudo-terminal running the user's shell a
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

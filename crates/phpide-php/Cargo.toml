@@ -12,3 +12,6 @@ serde_json = "1"
 
 [dev-dependencies]
 phpide-lsp = { path = "../phpide-lsp" }
+
+[lints]
+workspace = true

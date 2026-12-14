@@ -8,3 +8,6 @@ description = "Análise estrutural PHP via tree-sitter: blocos, saltos e erros d
 [dependencies]
 tree-sitter = "0.25"
 tree-sitter-php = "0.23"
+
+[lints]
+workspace = true

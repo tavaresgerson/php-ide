@@ -1,5 +1,9 @@
 # Architecture
 
+What the parts are and how they talk. How code is written — the
+Model–View–Update shape of a component, the patterns, the size limits and
+the comments — is in [CODE-GUIDE.md](CODE-GUIDE.md).
+
 ## Workspace
 
 | Crate | Responsibility |
@@ -69,6 +73,9 @@ an `EditorStyle` built from its theme and a `Decorations` value per frame.
   it; the next Help › Report a Problem carries it.
 
 ## `phpide-ui` layout
+
+Today's layout, mostly flat; Phase 35 moves it to one folder per area
+([CODE-GUIDE.md](CODE-GUIDE.md#folders)).
 
 | Module | Role |
 |---|---|

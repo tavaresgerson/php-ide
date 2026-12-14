@@ -32,6 +32,19 @@ jobs:
       # baseline only goes down (step 32.1).
       - name: Unwrap ratchet
         run: python3 scripts/unwrap-ratchet.py --check
+      # The limits of docs/CODE-GUIDE.md (Phase 33): file and function
+      # size, parameters, docs, test modules, comments in English, loose
+      # files. No new case and none bigger; the baseline only goes down.
+      - name: Code limits (the ratchet's own tests, then the ratchet)
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 scripts/code_limits.py --check
+      - name: Documentation without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc --workspace --no-deps --locked --features phpide-ui/experimental
 
   test:
     runs-on: ubuntu-24.04

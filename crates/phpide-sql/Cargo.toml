@@ -6,3 +6,6 @@ license.workspace = true
 description = "SQL as a language: statement splitting by dialect, shared by the database drivers and the editor"
 
 [dependencies]
+
+[lints]
+workspace = true

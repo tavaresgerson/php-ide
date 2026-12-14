@@ -8,3 +8,6 @@ description = "Cliente DBGp mínimo (Xdebug): escuta TCP, breakpoints, run, pilh
 [dependencies]
 phpide-core = { path = "../phpide-core" }
 roxmltree = "0.20"
+
+[lints]
+workspace = true

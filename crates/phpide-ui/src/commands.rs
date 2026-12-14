@@ -219,7 +219,7 @@ impl CommandSpec {
 ///
 /// IntelliJ rule: an icon where one means something; menus keep the icon
 /// column for the others, so items line up. Commands listed in a menu
-/// without an icon are in [`NO_ICON`], which a test keeps in step.
+/// without an icon are in `NO_ICON`, which a test keeps in step.
 pub fn icon(id: Command) -> Option<IconId> {
     use Command as K;
     use IconId as I;

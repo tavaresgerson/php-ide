@@ -1138,13 +1138,45 @@ production code, no outside users yet.
     on the Home screen — which indexed the whole home folder. Left: the
     corpus green for 14 nights in a row and the first weekly session
     within its limits.
-- [ ] **Phase 33 — Code rules and CI ratchet (S):** `docs/CODE-GUIDE.md`
-      (MVU with a small component end to end, the patterns, the limits,
-      the comment rules, the folder layout); a script that measures file
-      and function size, parameters, Portuguese comments and loose files,
-      with a baseline that may only shrink; `[workspace.lints]`,
-      `clippy.toml`, `missing_docs` and `cargo doc` without warnings in
-      the CI.
+- [x] **Phase 33 — Code rules and CI ratchet (S) — done (2026-12-14):**
+      `docs/CODE-GUIDE.md` (MVU with a small component end to end, the
+      patterns, the limits, the comment rules, the folder layout); a
+      script that measures file and function size, parameters, Portuguese
+      comments and loose files, with a baseline that may only shrink;
+      `[workspace.lints]`, `clippy.toml`, `missing_docs` and `cargo doc`
+      without warnings in the CI.
+  - **Progress (2026-12-14):** `docs/CODE-GUIDE.md`, with the Report a
+    Problem dialog as the component end to end, linked from
+    `CONTRIBUTING.md` and `ARCHITECTURE.md`. `scripts/code_limits.py`
+    measures files over 500 lines of production code, functions over 60
+    lines or 7 parameters (Clippy with `--force-warn`, so an `#[allow]`
+    does not hide them, with and without the frozen features), public
+    items of the library crates without docs, modules without `//!`, test
+    modules inside production files, comment lines in Portuguese and loose
+    files in `phpide-ui`; the exceptions are read from the guide (none
+    yet). Baseline of 2026-12-14 (`scripts/code-limits-baseline.txt`,
+    1,173 cases): 120 files over 500 lines (6 over 2,000), 455 functions
+    over 60 lines (193 over 100), 18 over 7 parameters, 2,362 public items
+    without docs, 8 modules without `//!`, 228 files with inline tests,
+    1,637 comment lines in Portuguese in 75 files, 120 loose files (tests
+    and gates included). The
+    `lint` job runs the script's own tests (`scripts/test_code_limits.py`,
+    a 501-line file fails) and `--check`, and `cargo doc` with
+    `-D warnings` in both builds (about 20 broken links and tags fixed).
+    `[workspace.lints]` in `Cargo.toml` (every crate has
+    `lints.workspace = true`) and `clippy.toml` with the thresholds;
+    `scripts/rust_source.py` is what the two ratchets share.
+  - **The weekly two-hour session failed (heap 1.6 → 1.8 MB, over the
+    10 % allowed) and is fixed here.** Found with a probe that kept the
+    call stack of every allocation made in ten cycles and listed those
+    still alive five cycles later: the run log kept the last 1,000 lines
+    (now 100; nothing in the IDE reads them); egui kept the scroll
+    position of every run's output and test tree, and an animation for
+    each of their scroll bars, after the run was gone (now dropped with
+    the run; a UI test checks the scroll position); and the session
+    counted its own bookkeeping — every process of every cycle, kept for
+    the orphan check — as the IDE's heap (now only those still running).
+    The heap is printed to the kilobyte.
 - [ ] **Phase 34 — Model–View–Update in the UI (L):** the shared MVU
       types (from the modeler); the Project view as the pilot and the
       reference; `PhpIdeApp` (115 fields) as the composition root; one

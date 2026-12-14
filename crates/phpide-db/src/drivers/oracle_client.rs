@@ -297,7 +297,7 @@ fn load(path: &Path) -> bool {
 }
 
 /// Linux: what the Oracle Client in `folder` needs before it loads —
-/// `libaio.so.1` (see [`preload_libaio`]), then its own `libclntshcore`
+/// `libaio.so.1` (see `preload_libaio`), then its own `libclntshcore`
 /// and `libnnz`. Nothing elsewhere.
 pub fn preload(folder: Option<&Path>) {
     #[cfg(target_os = "linux")]

@@ -1135,7 +1135,7 @@ pub fn lsp_range(start: (usize, usize), end: (usize, usize)) -> Value {
 
 impl LspClient {
     /// Incremental `didChange`: `changes` are `TextDocumentContentChangeEvent`s
-    /// built by [`sync::content_changes`].
+    /// built by [`sync::Mirror::changes_to`].
     pub fn did_change_events(&self, path: &Path, version: u64, changes: Vec<Value>) {
         self.notify(
             "textDocument/didChange",

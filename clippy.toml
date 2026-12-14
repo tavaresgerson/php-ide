@@ -1,0 +1,6 @@
+# The size limits of docs/CODE-GUIDE.md (D34). `too_many_lines` is off
+# in the lints (Cargo.toml) while hundreds of functions are longer;
+# scripts/code_limits.py measures them with these thresholds and keeps
+# them from growing.
+too-many-lines-threshold = 60
+too-many-arguments-threshold = 7

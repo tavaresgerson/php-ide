@@ -2,6 +2,23 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased]
+
+### Fixed
+
+- The IDE's memory no longer grows a little with every run in a long
+  session: the run log kept a thousand lines, and the scroll position and
+  scroll-bar animations of each run's output and test tree stayed behind
+  after the run was gone. Found by the weekly two-hour session in the CI.
+
+### Changed (for contributors)
+
+- `docs/CODE-GUIDE.md` sets the code rules (MVU, patterns, size limits,
+  comments in English, folders), and the CI holds a ratchet on them: files
+  over 500 lines, functions over 60 lines or 7 parameters, public items
+  without docs, comments in Portuguese and loose files may only become
+  fewer (`scripts/code_limits.py`). `cargo doc` runs without warnings.
+
 ## [0.31.0] — sturdier under load (2026-12-10)
 
 The second release of the stabilization. Files are opened and saved off

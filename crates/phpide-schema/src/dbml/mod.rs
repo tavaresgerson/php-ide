@@ -2,7 +2,7 @@
 //! of dbdiagram.io, also read and written by ChartDB.
 //!
 //! [`parse`] reads a file into a [`Document`]: the [`Model`] and, for each
-//! top-level block, its original text. [`write`] writes the model back
+//! top-level block, its original text. [`write()`] writes the model back
 //! with the smallest change: a block whose content did not change comes
 //! back byte for byte, with its comments; a changed one is written again
 //! in the canonical form; new ones go at the end. Blocks the modeler does

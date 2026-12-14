@@ -86,7 +86,7 @@ pub(crate) struct NewModel {
     pub(crate) name: String,
     /// Relative to the root.
     pub(crate) folder: String,
-    /// Into [`dialects`]; for SQL, 0 detects it from the text.
+    /// Into `dialects`; for SQL, 0 detects it from the text.
     pub(crate) dialect: usize,
     pub(crate) start: Start,
     /// The SQL or DBML file.

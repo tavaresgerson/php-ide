@@ -7,3 +7,6 @@ description = "Iconografia da IDE: conjunto visual pr√≥prio, manifesto de licen√
 
 [dependencies]
 roxmltree = "0.20"
+
+[lints]
+workspace = true

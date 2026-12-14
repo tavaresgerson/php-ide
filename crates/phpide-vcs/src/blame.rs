@@ -3,7 +3,7 @@
 //! Parse do `git blame --porcelain` (estável entre versões, diferente do
 //! formato humano). Cada entrada cobre um intervalo de linhas do arquivo
 //! corrente; entradas consecutivas com mesmo commit são agregadas. A
-//! navegação ao commit usa `sha` + [`crate::log`] com `LogFilter::rev`.
+//! navegação ao commit usa `sha` + [`crate::log`](mod@crate::log) com `LogFilter::rev`.
 
 use std::path::Path;
 

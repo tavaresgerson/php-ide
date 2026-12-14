@@ -39,7 +39,7 @@ pub fn definitions() -> FontDefinitions {
     definitions_with(None)
 }
 
-/// [`definitions`] with another face first in the code families. Without a
+/// The bundled faces and egui's, with another face first in the code families. Without a
 /// bold file, bold code uses the regular face so columns stay aligned.
 pub fn definitions_with(editor: Option<EditorFont>) -> FontDefinitions {
     let mut fonts = base_definitions();

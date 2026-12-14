@@ -2,7 +2,7 @@
 //! embedded QuickJS — `db.users.find({…}).sort(…)`, `insertOne`,
 //! `updateMany`, `aggregate`, `use`, `show dbs`, `it`, variables kept from
 //! one command to the next, printing as mongosh prints. The shell
-//! ([`mongosh_prelude.js`]) turns every call into a database command and
+//! (`mongosh_prelude.js`) turns every call into a database command and
 //! runs it through `__command`; a read-only data source runs only the
 //! commands that read.
 

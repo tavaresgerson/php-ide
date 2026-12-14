@@ -6,13 +6,13 @@
 //! UI dispara em background/polling (NFR-001-02).
 //!
 //! - [`repo`]: detecção de worktree, branch, detached HEAD e repo inválido;
-//! - [`status`]: status por arquivo (staged/unstaged) em porcelain v1;
-//! - [`diff`]: diff de working tree e staged com parser unified;
+//! - [`status`](mod@status): status por arquivo (staged/unstaged) em porcelain v1;
+//! - [`diff`](mod@diff): diff de working tree e staged com parser unified;
 //! - [`ops`]: stage/unstage por arquivo e commit com hooks e preservação
 //!   do índice em falha;
-//! - [`log`]: log de commits com arquivos (`--name-status`) e filtros;
-//! - [`markers`]: line markers derivados do diff (added/modified/removed);
-//! - [`blame`]: blame por revisão (porcelain) e navegação ao commit.
+//! - [`log`](mod@log): log de commits com arquivos (`--name-status`) e filtros;
+//! - [`markers`](mod@markers): line markers derivados do diff (added/modified/removed);
+//! - [`blame`](mod@blame): blame por revisão (porcelain) e navegação ao commit.
 
 pub mod blame;
 pub mod branches;

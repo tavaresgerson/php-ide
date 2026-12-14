@@ -2,7 +2,7 @@
 //!
 //! XML sobre TCP, mensagens terminadas em `\0`, validado por `roxmltree`.
 //! Referência:
-//! https://xdebug.org/docs/dbgp
+//! <https://xdebug.org/docs/dbgp>
 
 use std::io::{self, BufRead, Write};
 use std::net::{TcpListener, TcpStream};

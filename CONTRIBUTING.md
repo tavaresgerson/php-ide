@@ -20,7 +20,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features phpide-ui/experimental -- -D warnings
 cargo test --workspace
 cargo test -p phpide-ui --features experimental
+python3 scripts/unwrap-ratchet.py --check
+python3 scripts/code_limits.py --check
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
+
+The two ratchets keep what [docs/CODE-GUIDE.md](docs/CODE-GUIDE.md) asks
+for — no new `.unwrap()` outside the tests, and no file, function or
+missing doc over the limits — from getting worse; after an improvement,
+`--update` lowers the baseline in the same change.
 
 Tests run in parallel. The DBGp tests bind free ports and the UI tests keep
 their state (recovery, crash reports, keymap) per process or per thread.
@@ -84,6 +92,9 @@ comes from the tags (`scripts/release-version.sh`):
    default build.
 5. No placeholder presented as a working feature: hide it until it works.
 6. UI text is in English.
+7. New code follows [docs/CODE-GUIDE.md](docs/CODE-GUIDE.md):
+   Model–View–Update in the interface, the size limits, comments in
+   English and one folder per area.
 
 ## Database tests against real servers
 

@@ -92,7 +92,7 @@ pub(crate) fn details_text(facts: &Facts) -> String {
     text
 }
 
-/// "Crash: <panic message>" from a crash report's `Panic:` line, at most
+/// `"Crash: <panic message>"` from a crash report's `Panic:` line, at most
 /// 80 characters.
 pub(crate) fn crash_title(report: &str) -> String {
     let message = report

@@ -12,3 +12,6 @@ phpide-dbgp = { path = "../phpide-dbgp" }
 phpide-lsp = { path = "../phpide-lsp" }
 phpide-sql = { path = "../phpide-sql" }
 serde_json = "1"
+
+[lints]
+workspace = true

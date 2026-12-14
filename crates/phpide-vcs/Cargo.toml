@@ -10,3 +10,6 @@ phpide-core = { path = "../phpide-core" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

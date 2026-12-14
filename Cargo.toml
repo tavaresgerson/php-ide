@@ -2,6 +2,21 @@
 resolver = "2"
 members = ["crates/phpide-core", "crates/phpide-editor", "crates/phpide-fuzz", "crates/phpide-db", "crates/phpide-dbgp", "crates/phpide-exec", "crates/phpide-php", "crates/phpide-lsp", "crates/phpide-run", "crates/phpide-syntax", "crates/phpide-sql", "crates/phpide-schema", "crates/phpide-http", "crates/phpide-term", "crates/phpide-icons", "crates/phpide-ui", "crates/phpide-vcs"]
 
+# One place for the lint levels: every crate has `[lints] workspace = true`.
+# The size limits and the docs (docs/CODE-GUIDE.md) are measured by
+# scripts/code_limits.py — which also counts what an `#[allow]` hides and
+# fails the CI when a case appears or grows — until there are few enough
+# to turn these into warnings.
+[workspace.lints.rust]
+# Phase 36: "warn" once every public item says what it does.
+missing_docs = "allow"
+
+[workspace.lints.clippy]
+# Phase 35: "warn" once no function is over 60 lines (clippy.toml).
+too_many_lines = "allow"
+# Up to 7 parameters; the functions over it today have an `#[allow]`.
+too_many_arguments = "warn"
+
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
