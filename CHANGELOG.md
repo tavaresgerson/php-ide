@@ -2,7 +2,14 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
-## [Unreleased]
+## [0.32.0] — steady through long sessions (2026-12-14)
+
+The third release of the stabilization. The IDE's memory now stays level
+through a long session: the weekly two-hour run in the CI found it growing
+a little with every run, and a probe that kept the call stack of every
+allocation showed where. For contributors, the code now has written rules
+and a CI ratchet that only lets the cases outside them become fewer. 1.0
+comes when the stabilization ends.
 
 ### Fixed
 
