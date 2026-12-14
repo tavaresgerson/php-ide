@@ -155,6 +155,81 @@ fn composer_json_is_announced_only_when_it_changes() {
     );
 }
 
+/// A run's output keeps its scroll position while the run is in the Run
+/// tool window, and the position goes with the run: each run used to leave
+/// it in egui's memory for the rest of the session (found by the long
+/// session).
+#[test]
+fn a_run_that_goes_away_takes_its_scroll_position_along() {
+    use std::sync::Arc;
+    let (_dir, root) = project();
+    let mut harness = harness(&root, vec![]);
+    harness.run_steps(2);
+    let task: phpide_run::session::TaskStarter = Arc::new(|| {
+        phpide_exec::spawn_task("echo", |out| {
+            out.line("ran");
+            0
+        })
+    });
+    let config = phpide_run::RunConfig::new(
+        "collection",
+        "A collection",
+        phpide_run::RunKind::HttpCollection {
+            collection: PathBuf::from("http/api"),
+            folder: None,
+            environment: None,
+            delay_ms: 0,
+            bail: false,
+            requests: vec![],
+            data_file: None,
+            iterations: 0,
+            reports: Default::default(),
+            parallel: false,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            tests_only: false,
+            report_options: Default::default(),
+        },
+    );
+    let id = {
+        let app = harness.state_mut();
+        app.tw
+            .set_visible(crate::toolwindows::ToolWindow::Run, true);
+        let id = app.rd.manager.start_task(config, "echo", task);
+        app.rd.selected = Some(id);
+        id
+    };
+    step_until(&mut harness, "the run's output", |h| {
+        h.query_by_label("exit code 0").is_some()
+    });
+    let scroll = harness
+        .state()
+        .rd
+        .ui_ids
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!scroll.is_empty(), "the output's scroll area is remembered");
+    let kept = |h: &Harness<'static, PhpIdeApp>| {
+        h.ctx.memory_mut(|m| {
+            scroll.iter().any(|id| {
+                m.data
+                    .get_persisted::<egui::scroll_area::State>(*id)
+                    .is_some()
+            })
+        })
+    };
+    assert!(kept(&harness));
+    let ctx = harness.ctx.clone();
+    harness.state_mut().close_project(&ctx);
+    harness.run_steps(2);
+    assert!(
+        !kept(&harness),
+        "the run is gone, and its scroll position too"
+    );
+    assert!(harness.state().rd.ui_ids.is_empty());
+}
+
 #[test]
 fn closing_right_after_a_change_leaves_the_home_folder_alone() {
     let (_dir, root) = project();

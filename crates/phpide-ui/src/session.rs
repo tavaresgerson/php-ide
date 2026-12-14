@@ -147,6 +147,12 @@ fn xdebug_request(port: u16) {
     let _ = stream.read_to_end(&mut rest);
 }
 
+/// Whether process `pid` still runs as `name` (not a pid since reused).
+fn still_running(pid: u32, name: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .is_ok_and(|comm| comm.trim() == name.trim())
+}
+
 fn active_is(ide: &Headless, path: &Path) -> bool {
     ide.app.ws.active_buffer().and_then(|b| b.path.as_deref()) == Some(path)
 }
@@ -327,8 +333,12 @@ fn long_session() {
     ide.app.logger = Logger::new(Box::new(log.clone()));
 
     let started = Instant::now();
-    let mut samples: Vec<Sample> = Vec::new();
+    // What the session keeps for itself is in the heap it measures: room
+    // for every sample from the start, and only the processes still
+    // running (two hours of them would grow like a leak of the IDE's).
+    let mut samples: Vec<Sample> = Vec::with_capacity((minutes * 4.0) as usize + 16);
     let mut started_processes: BTreeSet<(u32, String)> = BTreeSet::new();
+    let mut started_count = 0;
     let mut n = 0;
     while started.elapsed().as_secs_f64() < minutes * 60.0 || n < 10 {
         n += 1;
@@ -353,6 +363,7 @@ fn long_session() {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             watcher.join().unwrap_or_default()
         });
+        started_count += watch.len();
         started_processes.extend(watch);
         // What the project started ends with it (a few frames to go).
         let closing = Instant::now();
@@ -372,10 +383,11 @@ fn long_session() {
             ide.step();
             std::thread::sleep(Duration::from_millis(20));
         }
+        started_processes.retain(|(pid, name)| still_running(*pid, name));
         let now = sample();
         let widgets = ide.ctx.memory(|m| m.data.len());
         eprintln!(
-            "MEASURE session cycle {n} at {:.1} min: heap {:.2} MB ({widgets} widget states, {} runs), resident {:.0} MB, {} open files, {} threads, frames p95 {}",
+            "MEASURE session cycle {n} at {:.1} min: heap {:.3} MB ({widgets} widget states, {} runs), resident {:.0} MB, {} open files, {} threads, frames p95 {}",
             started.elapsed().as_secs_f64() / 60.0,
             now.heap,
             ide.app.rd.manager.sessions().len(),
@@ -391,10 +403,7 @@ fn long_session() {
     // Orphans: nothing the IDE started is still running.
     let alive: Vec<_> = started_processes
         .iter()
-        .filter(|(pid, name)| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|comm| comm.trim() == name.trim())
-        })
+        .filter(|(pid, name)| still_running(*pid, name))
         .collect();
     assert!(alive.is_empty(), "orphan processes: {alive:?}");
 
@@ -424,7 +433,7 @@ fn long_session() {
         files.1,
         threads.0,
         threads.1,
-        started_processes.len()
+        started_count
     );
     let errors = log.errors();
     assert!(errors.is_empty(), "errors in the IDE's log: {errors:#?}");

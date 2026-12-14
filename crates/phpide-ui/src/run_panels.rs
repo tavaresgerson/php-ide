@@ -352,7 +352,7 @@ fn output_view(app: &mut PhpIdeApp, ui: &mut egui::Ui, id: SessionId) {
     let font = egui::FontId::monospace(crate::design::tokens::typography::BODY);
     let row_height = ui.ctx().fonts_mut(|f| f.row_height(&font));
     let mut open: Option<(String, usize)> = None;
-    egui::ScrollArea::both()
+    let output = egui::ScrollArea::both()
         .id_salt(("run-output", id))
         .stick_to_bottom(true)
         .auto_shrink([false, false])
@@ -394,6 +394,7 @@ fn output_view(app: &mut PhpIdeApp, ui: &mut egui::Ui, id: SessionId) {
                 });
             }
         });
+    app.rd.remember_ui(id, output.id);
     if let Some((path, line)) = open {
         app.open_reported_location(&path, line);
     }
@@ -454,10 +455,11 @@ fn test_view(app: &mut PhpIdeApp, ui: &mut egui::Ui, id: SessionId) {
     });
     ui.separator();
     let height = ui.available_height();
+    let mut scrolls = Vec::new();
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() * 0.45).max(220.0));
-            egui::ScrollArea::vertical()
+            let tree_view = egui::ScrollArea::vertical()
                 .id_salt(("test-tree", id))
                 .max_height(height)
                 .auto_shrink([false, false])
@@ -467,16 +469,21 @@ fn test_view(app: &mut PhpIdeApp, ui: &mut egui::Ui, id: SessionId) {
                         test_row(app, ui, root, 0);
                     }
                 });
+            scrolls.push(tree_view.id);
         });
         ui.separator();
         ui.vertical(|ui| {
-            egui::ScrollArea::vertical()
+            let details = egui::ScrollArea::vertical()
                 .id_salt(("test-details", id))
                 .max_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| test_details(app, ui, &tree, id));
+            scrolls.push(details.id);
         });
     });
+    for scroll in scrolls {
+        app.rd.remember_ui(id, scroll);
+    }
 }
 
 fn status_icon(node: &TestNode, p: &crate::design::tokens::Palette) -> (IconId, egui::Color32) {

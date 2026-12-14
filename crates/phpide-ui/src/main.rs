@@ -668,6 +668,7 @@ impl PhpIdeApp {
         // Estágio 8: sessões de execução + engine DBGp (eventos, testes,
         // cobertura) e sync do widget de listener na status bar.
         self.rd.poll();
+        self.rd.forget_gone_runs(ctx);
         if let Some(notice) = self.rd.notice.take() {
             self.ws.message = notice;
         }

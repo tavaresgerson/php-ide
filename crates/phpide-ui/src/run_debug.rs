@@ -119,6 +119,12 @@ pub struct RunDebugState {
     pub listen_mode: bool,
     /// Something the status bar should say (taken by the app each frame).
     pub notice: Option<String>,
+    /// The egui ids (scroll positions) of each run's views: a run that is
+    /// gone takes them along through `ui_to_forget`, instead of leaving
+    /// them in egui's memory for the rest of the session.
+    pub ui_ids: HashMap<SessionId, Vec<eframe::egui::Id>>,
+    /// Of runs gone since the last frame (see `forget_gone_runs`).
+    ui_to_forget: Vec<eframe::egui::Id>,
 }
 
 mod listen;
@@ -160,6 +166,8 @@ impl Default for RunDebugState {
             port: Self::configured_port(),
             listen_mode: false,
             notice: None,
+            ui_ids: HashMap::new(),
+            ui_to_forget: Vec::new(),
         }
     }
 }
@@ -300,6 +308,7 @@ impl RunDebugState {
     /// Drena eventos: sessões de execução + parser de testes + engine DBGp.
     pub fn poll(&mut self) {
         self.manager.poll();
+        self.prune_ui_ids();
         self.poll_test_parsers();
         self.poll_engine();
         if self.breakpoints_dirty {
@@ -308,6 +317,44 @@ impl RunDebugState {
                 engine.send(EngineCommand::UpdateBreakpoints);
             }
         }
+    }
+
+    /// Remembers an egui id of run `session`'s views (see `ui_ids`).
+    pub fn remember_ui(&mut self, session: SessionId, id: eframe::egui::Id) {
+        let ids = self.ui_ids.entry(session).or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    /// Drops from egui what the runs gone since the last frame left there:
+    /// their scroll positions and, as egui cannot forget one alone, every
+    /// animation (a run's scroll bars keep one each). One still moving
+    /// just ends at once.
+    pub fn forget_gone_runs(&mut self, ctx: &eframe::egui::Context) {
+        if self.ui_to_forget.is_empty() {
+            return;
+        }
+        let forget = std::mem::take(&mut self.ui_to_forget);
+        ctx.memory_mut(|m| {
+            for id in forget {
+                m.data.remove::<eframe::egui::scroll_area::State>(id);
+            }
+        });
+        ctx.clear_animations();
+    }
+
+    /// Hands the egui ids of the runs that are gone to `ui_to_forget`.
+    fn prune_ui_ids(&mut self) {
+        let manager = &self.manager;
+        let forget = &mut self.ui_to_forget;
+        self.ui_ids.retain(|session, ids| {
+            let alive = manager.session(*session).is_some();
+            if !alive {
+                forget.append(ids);
+            }
+            alive
+        });
     }
 
     fn poll_test_parsers(&mut self) {
@@ -551,6 +598,7 @@ impl RunDebugState {
             .retain(|id, _| manager.session(*id).is_some());
         self.test_seen
             .retain(|id, _| manager.session(*id).is_some());
+        self.prune_ui_ids();
         if self
             .selected
             .is_some_and(|id| self.manager.session(id).is_none())
