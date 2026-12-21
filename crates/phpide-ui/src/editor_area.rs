@@ -3,6 +3,7 @@
 //! and the syntax state shared by all views of a buffer.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use phpide_core::{Buffer, Workspace};
@@ -42,6 +43,8 @@ pub(crate) struct EditorArea {
     pub focus: Pane,
     /// Screen rect of the focused caret (completion popup anchor).
     pub caret_rect: Option<egui::Rect>,
+    /// The lines of the active file drawn last frame: `(file, first, last)`.
+    pub visible: Option<(PathBuf, usize, usize)>,
     /// An editor pane had keyboard focus last frame (editor shortcuts only
     /// apply then, or when nothing else is focused).
     pub editor_focused: bool,
@@ -63,6 +66,7 @@ impl Default for EditorArea {
             split: None,
             focus: Pane::Primary,
             caret_rect: None,
+            visible: None,
             editor_focused: false,
             focus_request: false,
             last_active: None,
@@ -72,6 +76,45 @@ impl Default for EditorArea {
 }
 
 impl EditorArea {
+    /// Notes what `pane` drew: whether it has the keyboard and, when it is
+    /// the focused pane (which it returns), the caret's rect and the lines
+    /// in view of the active file (`active`).
+    pub fn shown(
+        &mut self,
+        pane: Pane,
+        active: bool,
+        path: &Option<PathBuf>,
+        output: &phpide_editor::EditorOutput,
+    ) -> bool {
+        if output.focused {
+            self.focus = pane;
+            self.editor_focused = true;
+        }
+        let focused = self.split.is_none() || self.focus == pane;
+        if focused {
+            self.caret_rect = output.caret_rect;
+            if active {
+                self.visible = path
+                    .clone()
+                    .map(|p| (p, output.first_visible_line, output.last_visible_line));
+            }
+        }
+        focused
+    }
+
+    /// The lines of `path` worth decorating or resolving now: those drawn
+    /// last frame and a screen above and below (`None` before it is drawn).
+    /// A large file has a thousand inlay hints and a hundred code lenses;
+    /// working on all of them every frame held the window while paging.
+    pub fn near_view(&self, path: Option<&Path>) -> Option<std::ops::RangeInclusive<usize>> {
+        let (file, first, last) = self.visible.as_ref()?;
+        if Some(file.as_path()) != path {
+            return None;
+        }
+        let screen = last.saturating_sub(*first) + 1;
+        Some(first.saturating_sub(screen)..=last + screen)
+    }
+
     /// Moves keyboard focus to the focused pane on its next frame.
     pub fn request_focus(&mut self) {
         self.focus_request = true;

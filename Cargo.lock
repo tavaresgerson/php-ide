@@ -4867,6 +4867,7 @@ dependencies = [
 name = "phpide-lsp"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "phpide-core",
  "serde",
  "serde_json",

@@ -21,7 +21,7 @@ file-lines crates/phpide-dbgp/src/engine.rs 578
 file-lines crates/phpide-editor/src/edit.rs 821
 file-lines crates/phpide-editor/src/syntax.rs 833
 file-lines crates/phpide-editor/src/view/mod.rs 562
-file-lines crates/phpide-editor/src/view/widget.rs 1989
+file-lines crates/phpide-editor/src/view/widget.rs 1949
 file-lines crates/phpide-http/src/aws.rs 1341
 file-lines crates/phpide-http/src/bru.rs 860
 file-lines crates/phpide-http/src/bru_map.rs 1285
@@ -61,9 +61,9 @@ file-lines crates/phpide-sql/src/scope.rs 710
 file-lines crates/phpide-term/src/term.rs 1019
 file-lines crates/phpide-ui/src/app_actions.rs 929
 file-lines crates/phpide-ui/src/app_completion.rs 615
-file-lines crates/phpide-ui/src/app_editor.rs 874
+file-lines crates/phpide-ui/src/app_editor.rs 864
 file-lines crates/phpide-ui/src/app_intel.rs 1877
-file-lines crates/phpide-ui/src/app_lsp.rs 1521
+file-lines crates/phpide-ui/src/app_lsp.rs 1515
 file-lines crates/phpide-ui/src/app_panels.rs 695
 file-lines crates/phpide-ui/src/app_project.rs 1256
 file-lines crates/phpide-ui/src/app_vcs.rs 518
@@ -99,7 +99,7 @@ file-lines crates/phpide-ui/src/http_client/response_view.rs 932
 file-lines crates/phpide-ui/src/http_client/session.rs 669
 file-lines crates/phpide-ui/src/http_client/tabs.rs 931
 file-lines crates/phpide-ui/src/http_client/transport.rs 773
-file-lines crates/phpide-ui/src/lsp_features.rs 756
+file-lines crates/phpide-ui/src/lsp_features.rs 615
 file-lines crates/phpide-ui/src/main.rs 998
 file-lines crates/phpide-ui/src/markdown_doc.rs 863
 file-lines crates/phpide-ui/src/markdown_view.rs 940
@@ -325,9 +325,9 @@ fn-lines crates/phpide-ui/src/app_actions.rs::handle_shortcuts 127
 fn-lines crates/phpide-ui/src/app_completion.rs::accept_completion 98
 fn-lines crates/phpide-ui/src/app_completion.rs::completion_popup 154
 fn-lines crates/phpide-ui/src/app_completion.rs::completion_row 78
-fn-lines crates/phpide-ui/src/app_editor.rs::decorations 136
+fn-lines crates/phpide-ui/src/app_editor.rs::decorations 128
 fn-lines crates/phpide-ui/src/app_editor.rs::editor 163
-fn-lines crates/phpide-ui/src/app_editor.rs::editor_pane_inner 122
+fn-lines crates/phpide-ui/src/app_editor.rs::editor_pane_inner 119
 fn-lines crates/phpide-ui/src/app_intel.rs::context_actions_popup 78
 fn-lines crates/phpide-ui/src/app_intel.rs::file_structure_popup 88
 fn-lines crates/phpide-ui/src/app_intel.rs::hover_popup 80
@@ -338,7 +338,7 @@ fn-lines crates/phpide-ui/src/app_intel.rs::poll_rename 69
 fn-lines crates/phpide-ui/src/app_intel.rs::rename_dialog 77
 fn-lines crates/phpide-ui/src/app_intel.rs::signature_popup 88
 fn-lines crates/phpide-ui/src/app_lsp.rs::handle_usages_result 62
-fn-lines crates/phpide-ui/src/app_lsp.rs::poll_active_file 220
+fn-lines crates/phpide-ui/src/app_lsp.rs::poll_active_file 209
 fn-lines crates/phpide-ui/src/app_lsp.rs::poll_lsp 97
 fn-lines crates/phpide-ui/src/app_lsp.rs::poll_routed_requests 78
 fn-lines crates/phpide-ui/src/app_lsp.rs::poll_syntax 78
@@ -491,7 +491,6 @@ fn-lines crates/phpide-ui/src/http_client/transport.rs::proxy_editor 73
 fn-lines crates/phpide-ui/src/http_client/transport.rs::show 318
 fn-lines crates/phpide-ui/src/keymap_page.rs::recorder 88
 fn-lines crates/phpide-ui/src/keymap_page.rs::show 86
-fn-lines crates/phpide-ui/src/lsp_features.rs::poll_code_lenses 82
 fn-lines crates/phpide-ui/src/main.rs::frame_body 291
 fn-lines crates/phpide-ui/src/main.rs::main 85
 fn-lines crates/phpide-ui/src/markdown_doc.rs::inlines_into 187
@@ -662,7 +661,7 @@ missing-docs crates/phpide-editor/src/view/folds.rs 7
 missing-docs crates/phpide-editor/src/view/layout.rs 14
 missing-docs crates/phpide-editor/src/view/minimap.rs 11
 missing-docs crates/phpide-editor/src/view/mod.rs 32
-missing-docs crates/phpide-editor/src/view/widget.rs 16
+missing-docs crates/phpide-editor/src/view/widget.rs 9
 missing-docs crates/phpide-exec/src/discover.rs 6
 missing-docs crates/phpide-exec/src/process.rs 9
 missing-docs crates/phpide-http/src/aws.rs 13
@@ -946,7 +945,7 @@ inline-tests crates/phpide-ui/src/http_client/settings.rs 35
 inline-tests crates/phpide-ui/src/intelligence.rs 152
 inline-tests crates/phpide-ui/src/lens.rs 47
 inline-tests crates/phpide-ui/src/lsp_engine.rs 101
-inline-tests crates/phpide-ui/src/lsp_features.rs 95
+inline-tests crates/phpide-ui/src/lsp_features.rs 62
 inline-tests crates/phpide-ui/src/markdown.rs 25
 inline-tests crates/phpide-ui/src/markdown_doc.rs 165
 inline-tests crates/phpide-ui/src/markdown_view.rs 14
@@ -1015,7 +1014,7 @@ pt-comments crates/phpide-exec/src/process.rs 37
 pt-comments crates/phpide-exec/src/stream.rs 28
 pt-comments crates/phpide-http/src/collection.rs 1
 pt-comments crates/phpide-lsp/src/edits.rs 2
-pt-comments crates/phpide-lsp/src/lib.rs 36
+pt-comments crates/phpide-lsp/src/lib.rs 34
 pt-comments crates/phpide-php/src/composer.rs 23
 pt-comments crates/phpide-php/src/lib.rs 8
 pt-comments crates/phpide-run/src/config.rs 57
@@ -1029,7 +1028,7 @@ pt-comments crates/phpide-syntax/src/folding.rs 22
 pt-comments crates/phpide-syntax/src/lib.rs 20
 pt-comments crates/phpide-ui/src/app_actions.rs 21
 pt-comments crates/phpide-ui/src/app_editor.rs 7
-pt-comments crates/phpide-ui/src/app_lsp.rs 19
+pt-comments crates/phpide-ui/src/app_lsp.rs 17
 pt-comments crates/phpide-ui/src/app_panels.rs 11
 pt-comments crates/phpide-ui/src/app_project.rs 17
 pt-comments crates/phpide-ui/src/blame_gutter.rs 19
@@ -1041,7 +1040,7 @@ pt-comments crates/phpide-ui/src/header.rs 3
 pt-comments crates/phpide-ui/src/hints.rs 28
 pt-comments crates/phpide-ui/src/intelligence.rs 33
 pt-comments crates/phpide-ui/src/lens.rs 1
-pt-comments crates/phpide-ui/src/main.rs 56
+pt-comments crates/phpide-ui/src/main.rs 55
 pt-comments crates/phpide-ui/src/palette.rs 3
 pt-comments crates/phpide-ui/src/plugins.rs 7
 pt-comments crates/phpide-ui/src/run_debug.rs 43

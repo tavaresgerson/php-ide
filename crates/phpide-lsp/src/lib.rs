@@ -13,6 +13,7 @@ pub mod edits;
 pub mod engine;
 pub mod fixture;
 pub mod glob;
+mod priority;
 pub mod snippet;
 pub mod sync;
 
@@ -472,8 +473,7 @@ pub struct LspClient {
     pub shared: Arc<Shared>,
     /// The server process; `None` for an in-process transport (tests).
     child: Arc<Mutex<Option<Child>>>,
-    /// Parada voluntária (stop/troca de projeto): o fim do stdio neste
-    /// estado NÃO é crash — não deve virar `Failed` (T-PHP-001-02).
+    /// Stopped on purpose (closed, project switched): its end is no crash.
     stopping: Arc<AtomicBool>,
 }
 
@@ -501,7 +501,7 @@ impl LspClient {
         cmd.envs(options.env.iter().map(|(key, value)| (key, value)));
         // intelephense and phpactor are the user's; the bundled PHPantom
         // (under /app in the Flatpak) stays in the sandbox.
-        let mut child = phpide_core::host::on_host(cmd)
+        let mut child = priority::below_the_window(phpide_core::host::on_host(cmd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

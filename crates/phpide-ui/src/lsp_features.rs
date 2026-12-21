@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use phpide_core::{Document, PositionEncoding};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::*;
 use phpide_lsp::Location;
@@ -32,95 +32,7 @@ pub fn char_range(doc: &Document, range: &Value) -> Option<(usize, usize)> {
 // Code lenses
 // ---------------------------------------------------------------------------
 
-/// A code lens of the active file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Lens {
-    pub line0: usize,
-    /// Empty until resolved.
-    pub title: String,
-    /// The LSP `Command`, when there is one.
-    pub command: Option<Value>,
-    /// The lens as the server sent it (for `codeLens/resolve`).
-    pub raw: Value,
-}
-
-/// Lenses from a `textDocument/codeLens` answer, by line.
-pub fn parse_lenses(value: &Value) -> Vec<Lens> {
-    let mut lenses: Vec<Lens> = value
-        .as_array()
-        .map(|a| a.iter().filter_map(lens_of).collect())
-        .unwrap_or_default();
-    lenses.sort_by_key(|l| (l.line0, l.raw["range"]["start"]["character"].as_u64()));
-    lenses
-}
-
-fn lens_of(value: &Value) -> Option<Lens> {
-    let line0 = value["range"]["start"]["line"].as_u64()? as usize;
-    let command = value.get("command").filter(|c| c.is_object()).cloned();
-    let title = command
-        .as_ref()
-        .and_then(|c| c["title"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    Some(Lens {
-        line0,
-        title,
-        command,
-        raw: value.clone(),
-    })
-}
-
-/// The code lenses of the active file.
-#[derive(Default)]
-pub struct CodeLensState {
-    /// `(file, revision, lenses)` shown now.
-    pub current: Option<(PathBuf, u64, Vec<Lens>)>,
-    pending: Option<(PathBuf, u64, mpsc::Receiver<Value>)>,
-    /// Resolves in flight, by lens index.
-    resolving: Vec<(usize, mpsc::Receiver<Value>)>,
-    /// The server asked for a refresh.
-    pub stale: bool,
-}
-
-impl CodeLensState {
-    pub fn clear(&mut self) {
-        *self = CodeLensState::default();
-    }
-}
-
-/// What a click on a lens does.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LensAction {
-    /// Jump to the only location.
-    Open(Location),
-    /// List the locations (Find tool window), with the lens title.
-    List(String, Vec<Location>),
-    /// `workspace/executeCommand` on the server.
-    Execute(Value),
-    None,
-}
-
-/// The action of a lens command. `editor.action.showReferences` carries
-/// `(uri, position, locations)`, the shape VS Code established and PHPantom
-/// sends to clients without `window.showDocument`.
-pub fn lens_action(command: &Value) -> LensAction {
-    let name = command["command"].as_str().unwrap_or_default();
-    match name {
-        "" => LensAction::None,
-        "editor.action.showReferences" => {
-            let locations = phpide_lsp::parse_locations(&command["arguments"][2]);
-            match locations.len() {
-                0 => LensAction::None,
-                1 => LensAction::Open(locations[0].clone()),
-                _ => LensAction::List(
-                    command["title"].as_str().unwrap_or("Locations").to_string(),
-                    locations,
-                ),
-            }
-        }
-        _ => LensAction::Execute(command.clone()),
-    }
-}
+pub use crate::intelligence::code_lens::{lens_action, LensAction};
 
 // ---------------------------------------------------------------------------
 // Selection ranges
@@ -386,76 +298,23 @@ impl PhpIdeApp {
             self.code_lens.clear();
             return;
         }
-        let state = &mut self.code_lens;
-        if let Some((path, revision, rx)) = &state.pending {
-            match rx.try_recv() {
-                Ok(result) => {
-                    let mut lenses = parse_lenses(&result);
-                    // Until they are resolved, lenses keep the title they
-                    // had, so they do not blink while typing.
-                    if let Some((old_path, _, old)) = &state.current {
-                        if old_path == path {
-                            for lens in lenses.iter_mut().filter(|l| l.command.is_none()) {
-                                if let Some(before) = old.iter().find(|o| {
-                                    o.line0 == lens.line0
-                                        && o.raw["data"]["kind"] == lens.raw["data"]["kind"]
-                                }) {
-                                    lens.title = before.title.clone();
-                                }
-                            }
-                        }
-                    }
-                    state.current = Some((path.clone(), *revision, lenses));
-                    state.pending = None;
-                    state.resolving.clear();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => state.pending = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        // Lenses of another file are resolved by their own server only.
-        if let Some((_, _, lenses)) = state
-            .current
-            .as_mut()
-            .filter(|(p, _, _)| Some(p) == active_path.as_ref())
-        {
-            state.resolving.retain(|(index, rx)| match rx.try_recv() {
-                Ok(resolved) => {
-                    if let (Some(lens), Some(new)) = (lenses.get_mut(*index), lens_of(&resolved)) {
-                        lens.title = new.title;
-                        lens.command = new.command;
-                    }
-                    false
-                }
-                Err(mpsc::TryRecvError::Empty) => true,
-                Err(mpsc::TryRecvError::Disconnected) => false,
-            });
-            if caps.code_lens_resolve {
-                for (index, lens) in lenses.iter_mut().enumerate() {
-                    if lens.command.is_none() && !lens.raw["resolving"].as_bool().unwrap_or(false) {
-                        let rx = lsp.code_lens_resolve(&lens.raw);
-                        lens.raw["resolving"] = json!(true);
-                        state.resolving.push((index, rx));
-                    }
-                }
-            }
-        }
-        let Some((path, revision, _, _)) = active else {
-            return;
-        };
-        let state = &mut self.code_lens;
-        let fresh = state
-            .current
+        // Lenses are resolved near the view only, once it stands still:
+        // resolving all of a large file at once kept the server counting
+        // references in every core while the window paged.
+        let view = self
+            .editors
+            .visible
             .as_ref()
-            .is_some_and(|(p, r, _)| *p == path && *r == revision)
-            && !state.stale;
-        let asked = state
-            .pending
-            .as_ref()
-            .is_some_and(|(p, r, _)| *p == path && *r == revision);
-        if !fresh && !asked {
-            state.stale = false;
-            state.pending = Some((path.clone(), revision, lsp.code_lens(&path)));
+            .map(|(p, line, _)| (p.clone(), *line));
+        let near = self.editors.near_view(active_path.as_deref());
+        let resolve = caps
+            .code_lens_resolve
+            .then_some(|raw: &Value| lsp.code_lens_resolve(raw));
+        self.code_lens
+            .resolve(active_path.as_deref(), view, near, resolve);
+        if let Some((path, revision, _, _)) = active {
+            self.code_lens
+                .request(&path, revision, || lsp.code_lens(&path));
         }
     }
 
@@ -757,43 +616,10 @@ fn first_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn slice(doc: &Document, (a, b): (usize, usize)) -> String {
         doc.text().chars().skip(a).take(b - a).collect()
-    }
-
-    #[test]
-    fn lenses_and_their_actions() {
-        let refs = json!([
-            { "uri": "file:///p/a.php", "range": { "start": { "line": 3, "character": 1 }, "end": { "line": 3, "character": 4 } } },
-            { "uri": "file:///p/b.php", "range": { "start": { "line": 8, "character": 0 }, "end": { "line": 8, "character": 3 } } }
-        ]);
-        let answer = json!([
-            { "range": { "start": { "line": 5, "character": 4 }, "end": { "line": 5, "character": 9 } },
-              "command": { "title": "2 references", "command": "editor.action.showReferences",
-                           "arguments": ["file:///p/a.php", { "line": 5, "character": 4 }, refs] } },
-            { "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 5 } },
-              "data": { "id": 7 } }
-        ]);
-        let lenses = parse_lenses(&answer);
-        assert_eq!(lenses.len(), 2);
-        assert_eq!((lenses[0].line0, lenses[0].title.as_str()), (1, ""));
-        assert!(lenses[0].command.is_none());
-        assert_eq!(lenses[1].title, "2 references");
-        match lens_action(lenses[1].command.as_ref().unwrap()) {
-            LensAction::List(title, locations) => {
-                assert_eq!(title, "2 references");
-                assert_eq!(locations.len(), 2);
-            }
-            other => panic!("{other:?}"),
-        }
-        let one = json!({ "title": "1 implementation", "command": "editor.action.showReferences",
-                          "arguments": ["file:///p/a.php", { "line": 0, "character": 0 }, [refs[0]]] });
-        assert!(matches!(lens_action(&one), LensAction::Open(l) if l.line0 == 3));
-        let pending = json!({ "title": "- references", "command": "" });
-        assert_eq!(lens_action(&pending), LensAction::None);
-        let custom = json!({ "title": "Run", "command": "phpantom.run", "arguments": [1] });
-        assert!(matches!(lens_action(&custom), LensAction::Execute(_)));
     }
 
     #[test]

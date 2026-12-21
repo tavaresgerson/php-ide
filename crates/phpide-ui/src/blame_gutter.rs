@@ -29,6 +29,8 @@ pub struct BlameCache {
     entries: Vec<BlameEntry>,
     /// Hash simples do texto salvo usado como "revisão" (FNV-1a 64).
     text_hash: u64,
+    /// `(path, revision, hash)` of the text last hashed.
+    hashed: Option<(String, u64, u64)>,
 }
 
 impl BlameCache {
@@ -37,6 +39,19 @@ impl BlameCache {
         self.loaded
             .as_ref()
             .is_none_or(|(p, h)| p != path || *h != text_hash)
+    }
+
+    /// The hash of `path`'s text at `revision`, computed once per revision:
+    /// hashing a large file on every frame cost a millisecond.
+    pub fn hash_at(&mut self, path: &str, revision: u64, hash: impl FnOnce() -> u64) -> u64 {
+        match &self.hashed {
+            Some((p, r, h)) if p == path && *r == revision => *h,
+            _ => {
+                let h = hash();
+                self.hashed = Some((path.to_string(), revision, h));
+                h
+            }
+        }
     }
 
     /// Registra resultado fresco do `phpide_vcs::blame`.

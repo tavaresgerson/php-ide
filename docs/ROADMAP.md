@@ -1045,7 +1045,7 @@ production code, no outside users yet.
     IDE. Eight `update` tests without egui, `gate_report.rs` (the browser
     is recorded, not opened) and `report_screenshots`. 30.2 written:
     `docs/RELEASE-CHECKLIST.md`.
-- [ ] **Phase 31 — File and editor integrity (M):** property tests of the
+- [x] **Phase 31 — File and editor integrity (M) — done (2026-12-21):** property tests of the
       text model and the editor (edits, multiple carets, Unicode, CRLF,
       undo/redo); nightly fuzzing of file reading, change sets, LSP and
       DBGp messages and the SQL splitter; saving keeps the file's mode,
@@ -1083,8 +1083,9 @@ production code, no outside users yet.
     language server frames and results, Xdebug packets, SQL splitting)
     under libFuzzer in `fuzz/` every night (the `Fuzz` workflow) and on
     3,000 inputs per push; it found that a huge `Content-Length` from a
-    language server aborted the IDE. Left: a week of nightly fuzzing with
-    nothing open; multiple carets in the property tests.
+    language server aborted the IDE. Done on 2026-12-21: eleven nights of
+    fuzzing in a row with nothing found. Not in the criterion, left for
+    later: multiple carets in the property tests.
 - [ ] **Phase 32 — Robustness (L):** a CI ratchet on `unwrap`/`expect`
       outside tests, zero in `phpide-core`, `phpide-editor`, `phpide-lsp`
       and `phpide-dbgp`; background jobs catch their panics and report
@@ -1139,6 +1140,27 @@ production code, no outside users yet.
     on the Home screen — which indexed the whole home folder. Left: the
     corpus green for 14 nights in a row and the first weekly session
     within its limits.
+  - **Progress (2026-12-21):** the first weekly session (12/12) failed
+    and the second (19/12) passed, after the fixes of 2026-12-14. The
+    corpus failed on eight nights of eleven, every time on the 95th
+    percentile frame on the CI's slower machine — WordPress mostly, at 16
+    to 31 ms. Measured frame by frame, paging through WordPress's
+    `formatting.php` with PHPantom: the IDE asked again for the whole
+    file's semantic tokens on every frame while an answer was on its way
+    (and dropped each answer); code lenses were resolved for the whole
+    file at once, each answer carrying every reference (250 KB for one of
+    1,360), and the server counted them in every core while the window
+    paged; and the 1,300 inlay hints and the semantic colors of the whole
+    file were rebuilt on every frame, the whole text hashed for the blame.
+    Fixed: one question per revision; lenses resolved near the view once
+    it stands still (200 ms), the answer moved instead of copied; hints
+    near the view; colors built once per answer; the hash once per
+    revision; language servers at nice 10, below the window. Locally the
+    95th percentile of WordPress went from 8–12 to 5 ms (the slowest page
+    from 27–55 to 7–16 ms). The weekly round of flaky tests failed on a
+    timing taken as the worst of three with four copies at once (SQL
+    completion in 500 tables): now the fastest of five. Left: 14 green
+    nights from 2026-12-22.
 - [x] **Phase 33 — Code rules and CI ratchet (S) — done (2026-12-14):**
       `docs/CODE-GUIDE.md` (MVU with a small component end to end, the
       patterns, the limits, the comment rules, the folder layout); a

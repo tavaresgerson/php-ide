@@ -114,12 +114,12 @@ use serde_json::Value;
 use toolwindows::ToolWindow;
 use welcome::WelcomeState;
 
-/// Cache de semantic tokens: (path, revisão, tokens, spans de byte).
+/// Semantic tokens: path, revision, tokens and what the editor paints.
 type SemanticCache = (
     PathBuf,
     u64,
     Vec<intelligence::SemanticToken>,
-    Vec<(usize, usize, String)>,
+    std::sync::Arc<[(usize, usize, phpide_php::SyntaxRole)]>,
 );
 
 /// What a Composer discovery finds: composer.json's time, and what it
@@ -487,7 +487,7 @@ struct PhpIdeApp {
     /// Code Vision (lenses) por arquivo/revisão.
     code_vision: hints::CodeVision,
     /// Code lenses of the active file (server).
-    code_lens: lsp_features::CodeLensState,
+    code_lens: intelligence::code_lens::CodeLensState,
     /// Extend/Shrink Selection.
     selection_ranges: lsp_features::SelectionRanges,
     /// Document links of the active file.

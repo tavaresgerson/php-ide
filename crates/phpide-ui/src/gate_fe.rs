@@ -416,6 +416,9 @@ fn gate_typescript_7_every_feature() {
             structure.folds
         );
     }
+    // The lines in view, as the editor draws them: lenses are resolved
+    // near the view only.
+    app.editors.visible = Some((math.clone(), 0, 40));
     wait_app("code lenses", Duration::from_secs(15), &mut app, |app| {
         app.code_lens
             .current

@@ -689,28 +689,18 @@ impl PhpIdeApp {
                     .find(|b| b.path.as_deref() == Some(req_path.as_path()));
                 if let Some(buf) = current {
                     if buf.document.revision() == req_revision {
-                        if let Some(data) = result["data"].as_array() {
-                            let flat: Vec<u32> = data
-                                .iter()
-                                .filter_map(|v| v.as_u64().map(|n| n as u32))
-                                .collect();
-                            let tokens =
-                                intelligence::decode_semantic_tokens(&buf.document, &legend, &flat);
-                            // Spans de byte uma vez por revisão: char absoluto
-                            // = início da linha + coluna, convertido pela rope.
-                            let spans: Vec<(usize, usize, String)> = tokens
-                                .iter()
-                                .map(|t| {
-                                    let abs = t.start_char.min(buf.document.len_chars());
-                                    let start = buf.document.char_to_byte(abs);
-                                    let end = buf.document.char_to_byte(
-                                        (abs + t.len_chars).min(buf.document.len_chars()),
-                                    );
-                                    (start, end, t.token_type.clone())
-                                })
-                                .collect();
-                            self.semantic = Some((req_path, req_revision, tokens, spans));
-                        }
+                        // An answer without tokens is kept too: asked again,
+                        // it would be asked on every frame.
+                        let flat: Vec<u32> = result["data"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_u64().map(|n| n as u32))
+                            .collect();
+                        let tokens =
+                            intelligence::decode_semantic_tokens(&buf.document, &legend, &flat);
+                        let spans = intelligence::semantic_spans(&tokens, buf.document.len_chars());
+                        self.semantic = Some((req_path, req_revision, tokens, spans));
                     }
                 }
             }
@@ -747,12 +737,16 @@ impl PhpIdeApp {
                 .as_ref()
                 .map(|(cp, cr, _, _)| *cp != path || *cr != revision)
                 .unwrap_or(true);
-            let pending_stale = self
+            // Asked already: the answer to a large file takes longer than a
+            // frame, and asking again on every frame dropped each answer
+            // for the next question — the server tokenized the whole file
+            // over and over (eight seconds of its CPU in a minute of paging
+            // through WordPress's formatting.php) and nothing was painted.
+            let asked = self
                 .pending_semantic
                 .as_ref()
-                .map(|(pp, pr, _)| *pp != path || *pr != revision)
-                .unwrap_or(false);
-            if cached_stale && !pending_stale {
+                .is_some_and(|(pp, pr, _)| *pp == path && *pr == revision);
+            if cached_stale && !asked {
                 let rx = lsp.semantic_tokens_full(&path);
                 self.pending_semantic = Some((path.clone(), revision, rx));
             }

@@ -2,6 +2,20 @@
 
 All notable changes to PHP IDE. Dates are UTC.
 
+## [Unreleased]
+
+### Fixed
+
+- Paging through a large file with the language server on no longer
+  stutters. While the answer with a file's semantic tokens was on its way,
+  the IDE asked for them again on every frame and dropped each answer;
+  code lenses were resolved for the whole file at once, each answer
+  carrying every reference; and the inlay hints and semantic colors of the
+  whole file were rebuilt on every frame. Lenses are now resolved near the
+  view once it stops, and language servers run at a lower priority than
+  the window. Found by the nightly runs on real projects (WordPress's
+  `formatting.php`).
+
 ## [0.32.0] — steady through long sessions (2026-12-14)
 
 The third release of the stabilization. The IDE's memory now stays level

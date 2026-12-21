@@ -9,6 +9,8 @@ use phpide_core::{PositionEncoding, Severity};
 use serde_json::Value;
 use std::path::PathBuf;
 
+pub mod code_lens;
+
 /// Passo de sincronização a enviar ao servidor, na ordem exata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOp {
@@ -77,6 +79,26 @@ pub struct SemanticToken {
     pub start_char: usize,
     pub len_chars: usize,
     pub token_type: String,
+}
+
+/// What the editor paints of `tokens`, once per answer: char ranges in a
+/// text of `len` chars with their role, sorted (the editor looks lines up
+/// in it on every frame).
+pub fn semantic_spans(
+    tokens: &[SemanticToken],
+    len: usize,
+) -> std::sync::Arc<[(usize, usize, phpide_php::SyntaxRole)]> {
+    let mut spans: Vec<(usize, usize, phpide_php::SyntaxRole)> = tokens
+        .iter()
+        .filter_map(|t| {
+            let role = phpide_php::SyntaxRole::from_semantic_token(&t.token_type)?;
+            let start = t.start_char.min(len);
+            let end = (t.start_char + t.len_chars).min(len);
+            (start < end).then_some((start, end, role))
+        })
+        .collect();
+    spans.sort_by_key(|t| t.0);
+    spans.into()
 }
 
 /// Decodifica `textDocument/semanticTokens/full` (T-PHP-005-01): o campo

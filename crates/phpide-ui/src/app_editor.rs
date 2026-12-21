@@ -157,7 +157,8 @@ impl PhpIdeApp {
                 pass_by_reference: self.settings.hint_pass_by_reference,
                 exclude: self.settings.hint_exclude.clone(),
             };
-            for hint in settings.filter(self.hints.hints()) {
+            let near = self.editors.near_view(Some(&path));
+            for hint in settings.filter_near(self.hints.hints(), near.as_ref()) {
                 line_hints.push((hint.line0, hint.label));
             }
         }
@@ -175,16 +176,7 @@ impl PhpIdeApp {
         }
         if let Some((p, revision, _, spans)) = &self.semantic {
             if p == &path && *revision == doc.revision() {
-                let len = rope.len_bytes();
-                deco.semantic = spans
-                    .iter()
-                    .filter(|(s, e, _)| s < e && *e <= len)
-                    .filter_map(|(s, e, ty)| {
-                        let role = phpide_php::SyntaxRole::from_semantic_token(ty)?;
-                        Some((rope.byte_to_char(*s), rope.byte_to_char(*e), role))
-                    })
-                    .collect();
-                deco.semantic.sort_by_key(|t| t.0);
+                deco.semantic = std::sync::Arc::clone(spans);
             }
         }
         if let Some((p, revision, _, ranges)) = &self.occurrences {
@@ -204,16 +196,17 @@ impl PhpIdeApp {
         let Some(path) = buffer.path.clone() else {
             return;
         };
-        let text = buffer.document.text();
-        let saved_hash = blame_gutter::text_hash(&text);
         let dirty = buffer.dirty;
         let rev = buffer.document.revision();
-        if self.settings.blame_gutter
-            && !dirty
-            && self.blame.is_stale(&path.to_string_lossy(), saved_hash)
-        {
-            self.git
-                .request_blame(&self.jobs, ctx, &path, saved_hash, rev);
+        if self.settings.blame_gutter && !dirty {
+            let key = path.to_string_lossy();
+            let saved_hash = self.blame.hash_at(&key, rev, || {
+                blame_gutter::text_hash(&buffer.document.text())
+            });
+            if self.blame.is_stale(&key, saved_hash) {
+                self.git
+                    .request_blame(&self.jobs, ctx, &path, saved_hash, rev);
+            }
         }
         if self
             .git_markers
@@ -343,19 +336,16 @@ impl PhpIdeApp {
         let path = buffer.path.clone();
         let has_selection = view.selection.ranges().iter().any(|r| !r.is_empty());
         let readonly = buffer.readonly;
-        if output.focused {
-            self.editors.focus = pane;
-            self.editors.editor_focused = true;
-        }
         if is_markdown {
             self.markdown
                 .editor_line
                 .insert(buffer_id, output.first_visible_line);
         }
-        let focused_pane = self.editors.split.is_none() || self.editors.focus == pane;
+        let focused_pane = self
+            .editors
+            .shown(pane, index == self.ws.active, &path, &output);
         if focused_pane {
             self.cursor_char = caret;
-            self.editors.caret_rect = output.caret_rect;
         }
         if output.blocked_edit {
             self.ws.message = "the file is read-only (unlock it in the status bar)".to_string();

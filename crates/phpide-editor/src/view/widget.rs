@@ -22,6 +22,9 @@ use crate::style::EditorStyle;
 use crate::syntax::Syntax;
 use crate::textutil::{line_end, line_text, word_at};
 
+mod output;
+pub use output::{ContextTarget, EditorOutput, GutterClick};
+
 const SCROLLBAR_WIDTH: f32 = 12.0;
 const TEXT_PADDING: f32 = 6.0;
 const BLINK: Duration = Duration::from_millis(530);
@@ -71,49 +74,6 @@ impl Default for EditorOptions {
             minimap: MinimapOptions::default(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GutterClick {
-    /// Click on a line number (toggle a breakpoint there).
-    LineNumber(usize),
-}
-
-/// Where a right click landed, for the host's context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextTarget {
-    /// In the text, at this char (the caret is already there, unless the
-    /// click fell inside the selection, which is kept).
-    Text(usize),
-    /// On the gutter, at this line.
-    Gutter(usize),
-}
-
-#[derive(Default)]
-pub struct EditorOutput {
-    pub response: Option<Response>,
-    /// The document changed this frame (in this view).
-    pub edited: bool,
-    /// Text typed this frame (completion triggers).
-    pub typed: String,
-    pub selection_changed: bool,
-    pub gutter_click: Option<GutterClick>,
-    /// Ctrl+click on a char (go to declaration).
-    pub ctrl_click: Option<usize>,
-    /// Click on a code lens: its index in the decorations.
-    pub lens_click: Option<usize>,
-    /// Right click this frame: the host opens its context menu.
-    pub context: Option<ContextTarget>,
-    /// Char under the pointer in the text area.
-    pub hover: Option<usize>,
-    /// Screen rect of the primary caret (completion popup anchor).
-    pub caret_rect: Option<Rect>,
-    /// Line under the pointer on the vertical scrollbar.
-    pub scrollbar_hover_line: Option<usize>,
-    /// The user tried to edit a read-only buffer.
-    pub blocked_edit: bool,
-    pub focused: bool,
-    pub first_visible_line: usize,
 }
 
 /// One pane of code. Build it every frame and call [`Editor::show`].
@@ -875,7 +835,7 @@ impl<'a> Editor<'a> {
             let line = map.line_of_row(row);
             visible.push((row, line, self.layout_line(&ctx, style_key, line)));
         }
-        output.first_visible_line = visible.first().map(|v| v.1).unwrap_or(0);
+        (output.first_visible_line, output.last_visible_line) = output::drawn_lines(&visible);
         let max_width = visible.iter().map(|v| v.2.width()).fold(0.0, f32::max);
         let max_x = (max_width + g.char_width * 8.0 - (g.text.width() - TEXT_PADDING)).max(0.0);
         self.view.scroll.x = self.view.scroll.x.clamp(0.0, max_x);

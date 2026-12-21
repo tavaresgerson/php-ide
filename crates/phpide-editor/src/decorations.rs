@@ -83,7 +83,8 @@ pub struct Decorations<'a> {
     /// pointer is over them with Ctrl held.
     pub links: Vec<(usize, usize)>,
     /// Semantic tokens `(start, end, role)`, sorted, painted over syntax.
-    pub semantic: Vec<(usize, usize, SyntaxRole)>,
+    /// Shared: built once when the server answers, not on every frame.
+    pub semantic: std::sync::Arc<[(usize, usize, SyntaxRole)]>,
     /// Occurrences of the symbol under the caret.
     pub occurrences: Vec<(usize, usize)>,
     /// Line where the debugger is paused.

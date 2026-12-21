@@ -97,6 +97,22 @@ impl Default for HintSettings {
 
 impl HintSettings {
     /// Filtro aplicado sobre os hints do provedor.
+    /// [`filter`](Self::filter) of the hints on `near` lines (all of them
+    /// when `None`, before the file is drawn): a large file has a thousand
+    /// hints, and building every one on every frame held the window.
+    pub fn filter_near(
+        &self,
+        hints: &[InlayHint],
+        near: Option<&std::ops::RangeInclusive<usize>>,
+    ) -> Vec<InlayHint> {
+        let in_view: Vec<InlayHint> = hints
+            .iter()
+            .filter(|h| near.is_none_or(|lines| lines.contains(&h.line0)))
+            .cloned()
+            .collect();
+        self.filter(&in_view)
+    }
+
     pub fn filter(&self, hints: &[InlayHint]) -> Vec<InlayHint> {
         if !self.enabled {
             return Vec::new();
