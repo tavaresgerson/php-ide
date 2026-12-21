@@ -12,10 +12,10 @@ use phpide_schema::dbmodel::Model;
 
 use super::live::{Live, LiveEffect};
 use super::state::{ModelTab, Notice};
-use crate::modeler::mvu::Router;
 use crate::modeler::table_dialog::update::{Action as DialogAction, ForeignKeyEdit};
 use crate::modeler::table_dialog::TableDialog;
 use crate::modeler::tabs::ModelerTab;
+use crate::mvu::Router;
 use crate::PhpIdeApp;
 
 /// `name` as a part of a file name.

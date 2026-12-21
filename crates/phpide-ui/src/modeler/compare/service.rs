@@ -10,9 +10,9 @@ use super::state::{CompareTab, Side, SideSpec};
 use super::update::{Effect, Event};
 use super::view::{self, Choices};
 use crate::database::DatabaseState;
-use crate::modeler::mvu::Router;
 use crate::modeler::script_runner::ScriptFailure;
 use crate::modeler::tabs::ModelerTab;
+use crate::mvu::Router;
 use crate::PhpIdeApp;
 
 /// Compare With… on a schema: it is the source; the target starts as

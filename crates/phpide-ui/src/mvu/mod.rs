@@ -1,16 +1,22 @@
-//! The common Model–View–Update types (D33), born with the table dialog
-//! (25.1) and meant for the rest of the interface (Phase 34.1).
+//! The Model–View–Update types every component of the interface shares
+//! (D33; born with the modeler's table dialog, common since Phase 34.1).
 //!
 //! A component is its state plus an `update` that takes a [`Msg`] — an
 //! [`Msg::Action`] the view produced or an [`Msg::Event`] a service sent
 //! back — and returns the effects services must run. The view only draws the
 //! state and returns actions; `update` never touches egui, so it is tested
 //! without an interface. [`Router`] is the loop between them.
+//!
+//! The state type itself implements [`Component`]: `update` is a method of
+//! the state, which is the shape of D33 (`update(&mut State, Msg)`), with
+//! no wrapper type to go through.
 
 /// What reaches `update`: the user's intent or a service's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Msg<A, E> {
+    /// From the view.
     Action(A),
+    /// From a service.
     Event(E),
 }
 
@@ -24,6 +30,7 @@ pub(crate) trait Component {
     /// Asked of a service (run SQL, open a tab, close the dialog).
     type Effect;
 
+    /// Applies `msg` to the state; the effects for the services to run.
     fn update(&mut self, msg: Msg<Self::Action, Self::Event>) -> Vec<Self::Effect>;
 }
 

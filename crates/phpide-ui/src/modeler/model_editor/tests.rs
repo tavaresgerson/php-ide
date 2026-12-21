@@ -11,7 +11,7 @@ use phpide_schema::Dialect;
 use super::inspect::Field;
 use super::state::{Cardinality, Item, ModelTab, Tool};
 use super::update::{Action, Canvas, Effect, Event};
-use crate::modeler::mvu::{Component, Msg};
+use crate::mvu::{Component, Msg};
 
 fn empty() -> ModelTab {
     let doc = Document::new(Model::named("shop", Dialect::PostgreSql));

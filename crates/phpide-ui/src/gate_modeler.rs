@@ -445,7 +445,7 @@ fn model_screenshots() {
 #[ignore = "measurement; run in release"]
 fn model_frame_cost_with_500_tables() {
     use crate::modeler::model_editor::update::{Action, Canvas};
-    use crate::modeler::mvu::{Component, Msg};
+    use crate::mvu::{Component, Msg};
     use std::time::{Duration, Instant};
     let mut text = String::from("Project big {\n  database_type: 'PostgreSQL'\n}\n");
     for n in 0..500 {

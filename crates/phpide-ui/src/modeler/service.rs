@@ -7,10 +7,10 @@ use phpide_db::DriverKind;
 use phpide_schema::catalog::table_from_catalog;
 use phpide_schema::Dialect;
 
-use super::mvu::Router;
 use super::script_runner::ScriptFailure;
 use super::table_dialog::{view, Effect, Event, TableDialog};
 use crate::database::{DatabaseState, Link};
+use crate::mvu::Router;
 use crate::PhpIdeApp;
 
 /// The modeler's dialect for a data source (D24), MariaDB told apart from

@@ -6,8 +6,8 @@ use phpide_schema::{
 };
 
 use super::state::{Phase, Tab, TableDialog};
-use crate::modeler::mvu::{Component, Msg};
 use crate::modeler::script_runner::ScriptFailure;
+use crate::mvu::{Component, Msg};
 
 /// What the user did in the dialog.
 #[derive(Debug, Clone, PartialEq)]

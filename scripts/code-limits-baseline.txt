@@ -1040,7 +1040,7 @@ pt-comments crates/phpide-ui/src/header.rs 3
 pt-comments crates/phpide-ui/src/hints.rs 28
 pt-comments crates/phpide-ui/src/intelligence.rs 33
 pt-comments crates/phpide-ui/src/lens.rs 1
-pt-comments crates/phpide-ui/src/main.rs 55
+pt-comments crates/phpide-ui/src/main.rs 53
 pt-comments crates/phpide-ui/src/palette.rs 3
 pt-comments crates/phpide-ui/src/plugins.rs 7
 pt-comments crates/phpide-ui/src/run_debug.rs 43

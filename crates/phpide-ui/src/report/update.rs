@@ -5,7 +5,7 @@
 use std::convert::Infallible;
 
 use super::state::{Kind, ReportDialog, REPOSITORY};
-use crate::modeler::mvu::{Component, Msg};
+use crate::mvu::{Component, Msg};
 
 /// The longest issue URL the dialog opens. GitHub refuses much longer ones;
 /// above it, the long texts go to the clipboard and the form says to paste

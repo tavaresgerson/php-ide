@@ -15,10 +15,10 @@ use super::update::{Effect, Event};
 use super::view;
 use crate::database::DatabaseState;
 use crate::design::components::{ButtonKind, Confirm, ConfirmKind};
-use crate::modeler::mvu::Router;
 use crate::modeler::table_dialog::state::ModelTarget;
 use crate::modeler::table_dialog::TableDialog;
 use crate::modeler::tabs::ModelerTab;
+use crate::mvu::Router;
 use crate::PhpIdeApp;
 
 fn modified(path: &Path) -> Option<SystemTime> {

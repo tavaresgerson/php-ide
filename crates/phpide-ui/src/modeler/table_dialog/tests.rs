@@ -6,8 +6,8 @@ use super::state::{Phase, TableDialog};
 use super::update::{
     self, Action, CheckEdit, ColumnEdit, Effect, Event, ForeignKeyEdit, IndexEdit,
 };
-use crate::modeler::mvu::{Component, Msg};
 use crate::modeler::script_runner::ScriptFailure;
+use crate::mvu::{Component, Msg};
 
 fn act(dialog: &mut TableDialog, action: Action) -> Vec<Effect> {
     dialog.update(Msg::Action(action))

@@ -21,9 +21,9 @@ fits the frame loop instead. Each component has four parts:
 | **Update** (`update.rs`) | applies an `Action` or a service `Event` to the state, returns `Effect`s | egui, I/O |
 | **Service** (`service.rs`) | runs the effects (files, processes, network, clipboard) and sends events back | — |
 
-The common types are in `crates/phpide-ui/src/modeler/mvu.rs` — `Msg`
-(an action or an event), `Component` (the update) and `Router` (the
-loop) — and move to a module of their own in Phase 34.
+The common types are in `crates/phpide-ui/src/mvu/` — `Msg` (an action
+or an event), `Component` (the update) and `Router` (the loop). The state
+type implements `Component` itself: `update` is a method of the state.
 
 ### A component end to end: Help › Report a Problem…
 
@@ -179,9 +179,10 @@ column += c.len_utf16();
 `crates/phpide-ui/src` moves, area by area in Phase 35, to one folder per
 area: `shell/`, `editor/`, `project/`, `intelligence/`, `run/`, `vcs/`,
 `settings/`, `database/`, `http_client/`, `frontend/`, `design/`,
-`modeler/`, `report/` and `services/`. An area's interaction tests and
-gates go to its own tests folder. A new file goes to the folder of its
-area, even before its neighbours have moved.
+`modeler/`, `report/` and `services/` — and `mvu/`, the types every
+component shares. An area's interaction tests and gates go to its own
+tests folder. A new file goes to the folder of its area, even before its
+neighbours have moved.
 
 ## The ratchets
 

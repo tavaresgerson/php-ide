@@ -5,8 +5,8 @@ use phpide_schema::{Column, Dialect, PrimaryKey, Table};
 
 use super::state::{CompareTab, Phase, Side, SideSpec};
 use super::update::{script_from_text, Action, Effect, Event};
-use crate::modeler::mvu::{Component, Msg};
 use crate::modeler::script_runner::ScriptFailure;
+use crate::mvu::{Component, Msg};
 
 fn table(name: &str, columns: &[(&str, &str)]) -> Table {
     let mut table = Table::named(name);

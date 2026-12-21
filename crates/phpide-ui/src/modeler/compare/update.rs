@@ -7,8 +7,8 @@ use phpide_schema::compare::{compare, migration, Picked, Status, TableComparison
 use phpide_schema::{generator, Dialect, Script, Table};
 
 use super::state::{CompareTab, DdlRow, Phase, SideSpec};
-use crate::modeler::mvu::{Component, Msg};
 use crate::modeler::script_runner::ScriptFailure;
+use crate::mvu::{Component, Msg};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {

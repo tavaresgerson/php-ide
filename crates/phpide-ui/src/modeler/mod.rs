@@ -7,7 +7,6 @@
 
 pub(crate) mod compare;
 pub(crate) mod model_editor;
-pub(crate) mod mvu;
 pub(crate) mod script_runner;
 pub(crate) mod service;
 pub(crate) mod table_dialog;

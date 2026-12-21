@@ -13,7 +13,7 @@ use phpide_schema::{Dialect, Table};
 
 use super::inspect::Field;
 use super::state::{Cardinality, Item, ModelTab, Notice, Tool, MAX_ZOOM, MIN_ZOOM};
-use crate::modeler::mvu::{Component, Msg};
+use crate::mvu::{Component, Msg};
 
 pub(crate) use super::kinds::{Align, Canvas, ExportKind};
 

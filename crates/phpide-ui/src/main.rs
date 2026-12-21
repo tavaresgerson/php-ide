@@ -49,6 +49,7 @@ mod markdown;
 mod markdown_doc;
 mod markdown_view;
 mod modeler;
+mod mvu;
 mod notifications;
 mod palette;
 mod plugins;
@@ -665,8 +666,7 @@ impl PhpIdeApp {
         for path in self.db.take_open_requests() {
             self.open_file_tab(&path, false);
         }
-        // Estágio 8: sessões de execução + engine DBGp (eventos, testes,
-        // cobertura) e sync do widget de listener na status bar.
+        // Runs, the debugger's engine and the status bar's listener widget.
         self.rd.poll();
         self.rd.forget_gone_runs(ctx);
         if let Some(notice) = self.rd.notice.take() {

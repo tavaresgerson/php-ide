@@ -9,7 +9,7 @@ use eframe::egui;
 use super::state::{Facts, Kind, ReportDialog, LOG_LINES};
 use super::update::Effect;
 use super::view;
-use crate::modeler::mvu::Router;
+use crate::mvu::Router;
 use crate::PhpIdeApp;
 
 impl PhpIdeApp {

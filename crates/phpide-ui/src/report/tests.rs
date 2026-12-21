@@ -2,7 +2,7 @@
 
 use super::state::{crash_title, details_text, Facts, Kind, ReportDialog, REPOSITORY};
 use super::update::{encode, Action, Effect, MAX_URL, PASTE_HERE};
-use crate::modeler::mvu::{Component, Msg};
+use crate::mvu::{Component, Msg};
 
 fn facts() -> Facts {
     Facts {
